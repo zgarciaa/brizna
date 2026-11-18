@@ -16,8 +16,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Console::{
-    CONSOLE_MODE, ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, SetConsoleMode,
-    SetConsoleOutputCP,
+    CONSOLE_MODE, CONSOLE_SCREEN_BUFFER_INFO, ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+    GetConsoleMode, GetConsoleScreenBufferInfo, SetConsoleMode, SetConsoleOutputCP,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -458,7 +458,9 @@ fn wait_for_file(path: &Path) {
     }
 }
 
-/// The shell of the scrollback scenario: waits for `<dir>/start`, prints
+/// The shell of the scrollback scenario: draws and erases one screen of
+/// corpus text (warming the renderer for the idle sample), waits for
+/// `<dir>/start`, prints
 /// `lines` corpus lines, sets the title `bench:done`, waits for
 /// `<dir>/clear`, clears screen and scrollback, sets `bench:cleared` and
 /// then stays alive until killed.
@@ -469,9 +471,30 @@ fn emit_corpus(args: &[String]) -> Result<(), String> {
     let mut out = open_console().map_err(|e| format!("open CONOUT$: {e}"))?;
     let io = |e: std::io::Error| format!("write: {e}");
 
-    wait_for_file(&dir.join("start"));
     let mut corpus = brizna_term::corpus::Corpus::new(1);
     let mut buf = String::with_capacity(128 * 1024);
+
+    // Warm the renderer before the idle sample: draw one screen of corpus
+    // text (no scrollback) and erase it. The instance buffer and the
+    // driver's upload memory then exist both at idle and after the clear, so
+    // the clear compares like with like.
+    let rows = {
+        use std::os::windows::io::AsRawHandle;
+        let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
+        let _ = unsafe { GetConsoleScreenBufferInfo(HANDLE(out.as_raw_handle()), &mut info) };
+        (info.srWindow.Bottom - info.srWindow.Top + 1).max(1) as usize
+    };
+    for _ in 0..rows - 1 {
+        corpus.line(&mut buf);
+    }
+    out.write_all(buf.as_bytes()).map_err(io)?;
+    out.flush().map_err(io)?;
+    std::thread::sleep(Duration::from_millis(500));
+    out.write_all(b"\x1b[H\x1b[2J").map_err(io)?;
+    out.flush().map_err(io)?;
+    buf.clear();
+
+    wait_for_file(&dir.join("start"));
     for i in 0..lines {
         corpus.line(&mut buf);
         if i % 1024 == 1023 {
