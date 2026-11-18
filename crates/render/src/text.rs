@@ -76,6 +76,13 @@ impl Text {
     }
 }
 
+/// Cell metrics for the embedded font, without creating a renderer (lets
+/// the app size the grid and spawn the shell while the GPU initializes).
+pub fn cell_metrics(px: f32, line_height: f32) -> CellMetrics {
+    let font = FontRef::from_index(HACK[0], 0).expect("embedded Hack font is valid");
+    compute_metrics(&font, px, line_height)
+}
+
 fn compute_metrics(font: &FontRef<'_>, px: f32, line_height: f32) -> CellMetrics {
     let m = font.metrics(&[]).scale(px);
     let gm = font.glyph_metrics(&[]).scale(px);
