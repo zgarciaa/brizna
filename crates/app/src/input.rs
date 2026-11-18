@@ -39,7 +39,7 @@ pub struct Win32Key {
 /// `CSI Vk ; Sc ; Uc ; Kd ; Cs ; Rc _` (Windows Terminal's
 /// win32-input-mode spec). Repeats arrive as separate events, so `Rc` is 1.
 pub fn encode_win32(k: Win32Key, out: &mut Vec<u8>) {
-    let _ = write!(out, "[{};{};{};{};{};1_", k.vk, k.sc, k.uc, k.down as u8, k.cs);
+    let _ = write!(out, "\x1b[{};{};{};{};{};1_", k.vk, k.sc, k.uc, k.down as u8, k.cs);
 }
 
 /// The key only changes modifier or lock state: pressing it does not
@@ -335,17 +335,17 @@ mod tests {
     fn win32_input_mode_records() {
         // 'a' down and up.
         let a = Win32Key { vk: 0x41, sc: 0x1e, uc: 'a' as u16, down: true, cs: 0 };
-        assert_eq!(win32(a), b"[65;30;97;1;0;1_");
-        assert_eq!(win32(Win32Key { uc: 0, down: false, ..a }), b"[65;30;0;0;0;1_");
+        assert_eq!(win32(a), b"\x1b[65;30;97;1;0;1_");
+        assert_eq!(win32(Win32Key { uc: 0, down: false, ..a }), b"\x1b[65;30;0;0;0;1_");
         // Ctrl+Backspace: the case plain VT cannot tell from Backspace.
         let k = Win32Key { vk: 0x08, sc: 0x0e, uc: 0x7f, down: true, cs: cs::LEFT_CTRL };
-        assert_eq!(win32(k), b"[8;14;127;1;8;1_");
+        assert_eq!(win32(k), b"\x1b[8;14;127;1;8;1_");
         // Left arrow is an enhanced key, with NumLock on.
         let k = Win32Key { vk: 0x25, sc: 0x4b, uc: 0, down: true, cs: cs::ENHANCED | cs::NUMLOCK };
-        assert_eq!(win32(k), b"[37;75;0;1;288;1_");
+        assert_eq!(win32(k), b"\x1b[37;75;0;1;288;1_");
         // AltGr+Q = '@' (Latin American layout): Windows reports LCtrl + RAlt.
         let k = Win32Key { vk: 0x51, sc: 0x10, uc: '@' as u16, down: true, cs: cs::LEFT_CTRL | cs::RIGHT_ALT };
-        assert_eq!(win32(k), b"[81;16;64;1;9;1_");
+        assert_eq!(win32(k), b"\x1b[81;16;64;1;9;1_");
     }
 
     #[test]

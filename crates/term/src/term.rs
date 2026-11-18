@@ -1327,26 +1327,26 @@ mod tests {
     fn mouse_modes() {
         let mut t = Term::new(10, 3, 100);
         assert_eq!(t.modes().mouse, MouseMode::Off);
-        t.advance(b"[?1000h");
+        t.advance(b"\x1b[?1000h");
         assert_eq!(t.modes().mouse, MouseMode::Click);
         // The last mode set wins, together with the SGR encoding.
-        t.advance(b"[?1002;1006h");
+        t.advance(b"\x1b[?1002;1006h");
         assert_eq!(t.modes().mouse, MouseMode::Drag);
         assert!(t.modes().sgr_mouse);
-        t.advance(b"[?1003h");
+        t.advance(b"\x1b[?1003h");
         assert_eq!(t.modes().mouse, MouseMode::Motion);
         // Resetting any tracking mode turns reporting off (as xterm does).
-        t.advance(b"[?1000l");
+        t.advance(b"\x1b[?1000l");
         assert_eq!(t.modes().mouse, MouseMode::Off);
         assert!(t.modes().sgr_mouse);
-        t.advance(b"[?1006l");
+        t.advance(b"\x1b[?1006l");
         assert!(!t.modes().sgr_mouse);
         // Modes survive the alt screen and go away on RIS.
-        t.advance(b"[?1002;1006h[?1049h");
+        t.advance(b"\x1b[?1002;1006h\x1b[?1049h");
         assert_eq!(t.modes().mouse, MouseMode::Drag);
-        t.advance(b"[?1049l");
+        t.advance(b"\x1b[?1049l");
         assert_eq!(t.modes().mouse, MouseMode::Drag);
-        t.advance(b"c");
+        t.advance(b"\x1bc");
         assert_eq!(t.modes().mouse, MouseMode::Off);
         assert!(!t.modes().sgr_mouse);
     }
@@ -1356,12 +1356,12 @@ mod tests {
         let mut t = Term::new(10, 3, 100);
         assert!(!t.modes().win32_input);
         // What ConPTY sends at startup.
-        t.advance(b"[?9001h[?1004h");
+        t.advance(b"\x1b[?9001h\x1b[?1004h");
         assert!(t.modes().win32_input);
         assert!(t.modes().focus_events);
-        t.advance(b"[?9001l");
+        t.advance(b"\x1b[?9001l");
         assert!(!t.modes().win32_input);
-        t.advance(b"[?9001hc");
+        t.advance(b"\x1b[?9001h\x1bc");
         assert!(!t.modes().win32_input);
     }
 
