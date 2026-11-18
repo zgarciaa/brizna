@@ -114,15 +114,21 @@ grapheme shaping with `rustybuzz`, font/emoji fallback, sampled theme.
 - `PagePool`: 64 KiB pages, recycled; keeps at most ~4 free pages and gives
   the rest back to the allocator (memory is returned after `clear` / ED 3).
 - A page's cells grow from the front of its buffer and its segment headers
-  (`start, len, cols, rows, wrapped`, one 8-byte word each) from the back, so
-  an empty line costs 8 B. A *segment* is a run of rows of one logical line
-  at one width; soft-wrapped rows extend it, and a logical line spans several
-  segments only across a page or a width change. Wrapped rows keep all their
-  cells and the last row is trimmed, so cutting every `cols` cells gives the
-  original rows back (no reflow until milestone 5).
-- Stores **logical lines** (soft-wrapped rows joined), not physical rows. Each
-  page caches how many physical rows its lines take at the current width, so
-  reflowing the scrollback means recounting, not copying cells.
+  (`start, len, rows, wide, wrapped`, one 8-byte word each) from the back, so
+  an empty line costs 8 B. A *segment* is the content of one logical line:
+  every cell of its soft-wrapped rows plus the last row trimmed, without the
+  *pads* a wide char leaves in the last column when it wraps (a `SPACER`
+  whose left neighbor is not `WIDE`).
+- Stores **logical lines** (soft-wrapped rows joined), not physical rows. Rows
+  are a greedy layout of each segment at the scrollback's width (a row takes
+  `cols` cells, one less before a wide char that would be cut); each header
+  caches its row count and the `wide` bit says whether the layout must scan
+  or can divide. Laying out content written at `cols` gives the same rows.
+- A line that continues past a full page moves to the next page whole if it
+  is at most 1/4 page; only longer lines are split, and each segment is laid
+  out on its own (a short row at the split after a resize).
+- An empty last row of a wrapped line becomes a line of its own, so it does
+  not vanish into the line it follows.
 - **Hot:** the newest ~2k lines as trimmed cells (per-line header: offset,
   length, width).
 - **Cold:** once the hot part passes the threshold, its oldest page is
@@ -134,12 +140,27 @@ grapheme shaping with `rustybuzz`, font/emoji fallback, sampled theme.
   overhead ≈ 8–9 MB, under the 15 MB budget.
 
 ### Reflow
-- The primary screen rewraps logical lines (including the tail that continues
-  from the scrollback) and follows the cursor. The alt screen is not reflowed
-  (like Alacritty / Windows Terminal). `display_offset` stays anchored to the
-  same logical line.
-- ConPTY repaints the screen after a resize, so the own reflow matters mostly
-  for the scrollback. Check live that pwsh does not end up double-wrapped.
+- **Scrollback:** `set_width` recounts every segment's rows; no cell is
+  copied. Rows past the cap after narrowing are evicted.
+- **Primary screen:** its logical lines are collected (pads dropped) and laid
+  out again, together with the scrollback segment that its first row
+  continues (popped back with ids reinterned in the terminal's tables, no GC
+  meanwhile). The cursor becomes a (line, offset) pair and is placed again;
+  right after a full row it becomes a pending wrap. Rows leave from the top
+  only as needed to keep the cursor visible, the rest is cut at the bottom or
+  padded; growing never pulls history back (ConPTY keeps its content at the
+  top too). While the alt screen is active the primary follows its saved
+  cursor.
+- The alt screen is cut or padded, not rewrapped (like Alacritty / Windows
+  Terminal).
+- `display_offset` stays on the same scrollback row (an anchor on the cell
+  that starts it, found again after the recount).
+- Erasing the primary's first row from column 0, or inserting/deleting lines
+  at the top, ends the newest scrollback line, so unrelated text never joins
+  it.
+- Checked live with pwsh: long output and a long PSReadLine input survive
+  narrow/wide/narrow resizes with no double wrap (ConPTY's repaint agrees
+  with the own reflow).
 
 ### Selection and clipboard
 - `Selection { anchor, head, kind: Simple | Word | Line | Block }` in
@@ -265,6 +286,14 @@ Paged scrollback, hot only (milestone 4, 2026-11-18), same scenario:
 The terminal's style/grapheme GC no longer scans the scrollback (pages own
 their tables). The post-`clear` residue is roughly fixed and does not come
 from pages (the pool keeps 256 KiB); to be found before the Phase 1 gate.
+
+Reflow on resize (milestone 5, 2026-11-18): same scenario, **51.0 MB**
+(493 B/line), 3.3 MB above idle after `clear`; the layout change costs no
+memory. Idle: 9.0 MB private. A randomized test rewraps 80 lines with wide
+chars through 8 resizes and checks every row against a fresh greedy layout.
+First frame measured 200–250 ms on this run, but the milestone 4 build
+measures the same today (D3D11 device ~200 ms), so it is the machine state,
+not this change.
 
 The unit-level twin is `corpus::tests::scrollback_100k_lines_budget`
 (`cargo test -p brizna-term --release -- --ignored --nocapture`), ignored
