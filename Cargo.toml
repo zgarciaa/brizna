@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+wisp-config = { path = "crates/config" }
+wisp-pty = { path = "crates/pty" }
+wisp-term = { path = "crates/term" }
+wisp-render = { path = "crates/render" }
+wisp-theme = { path = "crates/theme" }
+
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+windows = "0.62"
+vte = { version = "0.15", default-features = false }
+swash = { version = "0.2", default-features = false, features = ["scale", "render"] }
+etagere = "0.3"
+unicode-width = { version = "0.2", default-features = false }
+parking_lot = "0.13"
+serde = { version = "1", features = ["derive"] }
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+
+# Optimized build with symbols for profiling (Tracy/WPA).
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
