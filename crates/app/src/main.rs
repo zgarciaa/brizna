@@ -1,0 +1,22 @@
+// Release builds are GUI-subsystem (no console window); debug builds keep
+// the console for logs.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod input;
+mod session;
+mod snapshot;
+
+use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+use windows::core::HSTRING;
+
+fn main() {
+    let start = std::time::Instant::now();
+    if let Err(e) = app::run(start) {
+        eprintln!("brizna: {e}");
+        unsafe {
+            MessageBoxW(None, &HSTRING::from(e.as_str()), &HSTRING::from("brizna"), MB_OK | MB_ICONERROR);
+        }
+        std::process::exit(1);
+    }
+}

@@ -1,0 +1,23 @@
+[package]
+name = "brizna-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "brizna"
+path = "src/main.rs"
+
+[dependencies]
+brizna-config.workspace = true
+brizna-pty.workspace = true
+brizna-term.workspace = true
+brizna-render.workspace = true
+brizna-theme.workspace = true
+winit.workspace = true
+parking_lot.workspace = true
+
+[dependencies.windows]
+workspace = true
+features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"]

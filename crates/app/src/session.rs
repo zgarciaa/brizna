@@ -1,0 +1,114 @@
+//! A session = PTY + terminal state + its two threads.
+//!
+//! The reader thread parses PTY output into the shared `Term` and wakes the
+//! UI at most once per frame (the `wakeup_pending` flag coalesces wakeups;
+//! the UI clears it when it starts drawing). The writer thread forwards
+//! input bytes and the terminal's replies (DSR, DA) to the PTY.
+
+use crate::app::UserEvent;
+use brizna_config::Config;
+use brizna_pty::{Pty, PtyConfig};
+use brizna_term::Term;
+use parking_lot::FairMutex;
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use winit::event_loop::EventLoopProxy;
+
+const THREAD_STACK: usize = 256 * 1024;
+const READ_BUF: usize = 64 * 1024;
+
+pub struct Session {
+    pub term: Arc<FairMutex<Term>>,
+    pub wakeup_pending: Arc<AtomicBool>,
+    tx: mpsc::Sender<Vec<u8>>,
+    pty: Pty,
+}
+
+fn shell_candidates(cfg: &Config) -> Vec<(String, Vec<String>)> {
+    match &cfg.shell.program {
+        Some(p) => vec![(p.clone(), cfg.shell.args.clone())],
+        None => vec![
+            ("pwsh.exe".into(), vec!["-NoLogo".into()]),
+            ("powershell.exe".into(), vec!["-NoLogo".into()]),
+        ],
+    }
+}
+
+impl Session {
+    pub fn spawn(cfg: &Config, cols: usize, rows: usize, proxy: EventLoopProxy<UserEvent>) -> io::Result<Self> {
+        let cwd = cfg.shell.cwd.clone().or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from));
+        let mut last_err = None;
+        let mut spawned = None;
+        for (program, args) in shell_candidates(cfg) {
+            let pc = PtyConfig { program, args, cwd: cwd.clone(), cols: cols as u16, rows: rows as u16 };
+            match Pty::spawn(&pc) {
+                Ok(s) => {
+                    spawned = Some(s);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let Some((mut pty, mut reader, mut writer)) = spawned else {
+            return Err(last_err.unwrap_or_else(|| io::Error::other("no shell configured")));
+        };
+
+        let term = Arc::new(FairMutex::new(Term::new(cols, rows, cfg.scrollback.lines)));
+        let wakeup_pending = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+
+        std::thread::Builder::new().name("pty-writer".into()).stack_size(THREAD_STACK).spawn(move || {
+            for buf in rx {
+                if writer.write_all(&buf).is_err() {
+                    break;
+                }
+            }
+        })?;
+
+        {
+            let term = term.clone();
+            let wake = wakeup_pending.clone();
+            let tx = tx.clone();
+            let proxy = proxy.clone();
+            std::thread::Builder::new().name("pty-reader".into()).stack_size(THREAD_STACK).spawn(move || {
+                let mut buf = vec![0u8; READ_BUF];
+                let mut replies = Vec::new();
+                loop {
+                    let n = match reader.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    {
+                        let mut t = term.lock();
+                        t.advance(&buf[..n]);
+                        t.take_responses(&mut replies);
+                    }
+                    if !replies.is_empty() {
+                        let _ = tx.send(std::mem::take(&mut replies));
+                    }
+                    if !wake.swap(true, Ordering::AcqRel) {
+                        let _ = proxy.send_event(UserEvent::Wakeup);
+                    }
+                }
+            })?;
+        }
+
+        pty.on_exit(move |code| {
+            let _ = proxy.send_event(UserEvent::ChildExited(code));
+        })?;
+
+        Ok(Self { term, wakeup_pending, tx, pty })
+    }
+
+    pub fn write(&self, bytes: Vec<u8>) {
+        let _ = self.tx.send(bytes);
+    }
+
+    pub fn resize(&self, cols: usize, rows: usize) {
+        self.term.lock().resize(cols, rows);
+        let _ = self.pty.resize(cols as u16, rows as u16);
+    }
+}
