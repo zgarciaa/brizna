@@ -25,7 +25,7 @@ const U16: u64 = 0xffff;
 pub const WIDE: u8 = 0b001;
 /// Second half of a wide char.
 pub const SPACER: u8 = 0b010;
-/// `codepoint` is an index into the grapheme table (Phase 1).
+/// `codepoint` is an index into the grapheme table (`GraphemeTable`).
 pub const GRAPHEME: u8 = 0b100;
 
 impl Cell {
@@ -45,6 +45,13 @@ impl Cell {
         Self((style as u64) << STYLE_SHIFT)
     }
 
+    /// Cell holding grapheme cluster `id` (see `GraphemeTable`). `id` must be
+    /// non-zero and fit in 21 bits.
+    #[inline]
+    pub const fn cluster(id: u32, style: StyleId) -> Self {
+        Self((id as u64 & CP_MASK) | (GRAPHEME as u64) << FLAG_SHIFT | (style as u64) << STYLE_SHIFT)
+    }
+
     #[inline]
     pub const fn with_flags(self, flags: u8) -> Self {
         Self(self.0 & !(FLAG_MASK << FLAG_SHIFT) | ((flags as u64 & FLAG_MASK) << FLAG_SHIFT))
@@ -55,12 +62,15 @@ impl Cell {
         Self(self.0 & !(U16 << LINK_SHIFT) | (link as u64) << LINK_SHIFT)
     }
 
+    /// The codepoint, or the cluster index for `GRAPHEME` cells (resolve
+    /// those through `Tables`).
     #[inline]
     pub const fn codepoint(self) -> u32 {
         (self.0 & CP_MASK) as u32
     }
 
-    /// Char to draw (`' '` when empty).
+    /// Char to draw (`' '` when empty). Not meaningful for `GRAPHEME` cells:
+    /// use `Tables::base` / `Tables::push_text`.
     #[inline]
     pub fn ch(self) -> char {
         match self.codepoint() {
@@ -92,6 +102,11 @@ impl Cell {
     #[inline]
     pub const fn is_spacer(self) -> bool {
         self.flags() & SPACER != 0
+    }
+
+    #[inline]
+    pub const fn is_grapheme(self) -> bool {
+        self.flags() & GRAPHEME != 0
     }
 
     #[inline]
@@ -139,6 +154,15 @@ mod tests {
         assert_eq!(c.style(), u16::MAX);
         assert_eq!(c.link(), u16::MAX);
         assert_eq!(c.flags(), 0b111);
+    }
+
+    #[test]
+    fn cluster_cell() {
+        let c = Cell::cluster(0x1f_ffff, 9).with_flags(WIDE | GRAPHEME);
+        assert!(c.is_grapheme() && c.is_wide());
+        assert_eq!(c.codepoint(), 0x1f_ffff);
+        assert_eq!(c.style(), 9);
+        assert_ne!(Cell::cluster(1, 0), Cell::EMPTY);
     }
 
     #[test]

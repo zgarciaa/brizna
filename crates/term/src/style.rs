@@ -1,7 +1,9 @@
 //! Deduplicated styles. Each cell stores only a 16-bit `StyleId`.
 //!
-//! Phase 0: one table per terminal, never collected. Phase 1 moves to a
-//! per-page table with refcounts so styles no cell uses anymore are freed.
+//! The terminal's table is garbage-collected by mark-and-sweep (see
+//! `State::collect` in `term.rs`): once the live count reaches a threshold,
+//! the owner marks every id still referenced and calls `sweep`, which frees
+//! the rest for reuse. Writing a cell never touches a refcount.
 
 use std::collections::HashMap;
 
@@ -66,9 +68,22 @@ impl Style {
     }
 }
 
+/// Live count at which the first collection runs.
+const MIN_GC_AT: usize = 256;
+const CAPACITY: usize = StyleId::MAX as usize + 1;
+
+/// Next collection threshold after a sweep left `live` entries: twice the
+/// survivors, so collections stay amortized O(1) per insert.
+pub(crate) fn next_gc_at(live: usize, min: usize, max: usize) -> usize {
+    (live * 2).clamp(min, max)
+}
+
 pub struct StyleTable {
+    /// Slot 0 is the default style. Freed slots are listed in `free`.
     styles: Vec<Style>,
     lookup: HashMap<Style, StyleId>,
+    free: Vec<StyleId>,
+    gc_at: usize,
 }
 
 impl Default for StyleTable {
@@ -79,23 +94,32 @@ impl Default for StyleTable {
 
 impl StyleTable {
     pub fn new() -> Self {
-        Self { styles: vec![Style::default()], lookup: HashMap::new() }
+        Self { styles: vec![Style::default()], lookup: HashMap::new(), free: Vec::new(), gc_at: MIN_GC_AT }
+    }
+
+    /// Id of an already interned style.
+    #[inline]
+    pub fn find(&self, style: &Style) -> Option<StyleId> {
+        if *style == Style::default() { Some(0) } else { self.lookup.get(style).copied() }
     }
 
     /// Returns the style id, inserting it if needed. Id 0 is always the
     /// default style. Returns 0 when the table is full.
     pub fn intern(&mut self, style: Style) -> StyleId {
-        if style == Style::default() {
-            return 0;
-        }
-        if let Some(&id) = self.lookup.get(&style) {
+        if let Some(id) = self.find(&style) {
             return id;
         }
-        if self.styles.len() > StyleId::MAX as usize {
-            return 0;
-        }
-        let id = self.styles.len() as StyleId;
-        self.styles.push(style);
+        let id = match self.free.pop() {
+            Some(id) => {
+                self.styles[id as usize] = style;
+                id
+            }
+            None if self.styles.len() < CAPACITY => {
+                self.styles.push(style);
+                (self.styles.len() - 1) as StyleId
+            }
+            None => return 0,
+        };
         self.lookup.insert(style, id);
         id
     }
@@ -105,18 +129,63 @@ impl StyleTable {
         self.styles.get(id as usize).unwrap_or(&self.styles[0])
     }
 
+    /// Live styles, the default one included.
     pub fn len(&self) -> usize {
-        self.styles.len()
+        self.lookup.len() + 1
     }
 
     pub fn is_empty(&self) -> bool {
         false
+    }
+
+    /// Number of slots (live + free): the size a mark bitset must cover.
+    pub(crate) fn slots(&self) -> usize {
+        self.styles.len()
+    }
+
+    /// The live count reached the threshold: collect before inserting more.
+    #[inline]
+    pub(crate) fn needs_gc(&self) -> bool {
+        self.len() >= self.gc_at
+    }
+
+    /// Frees every id whose bit in `marked` is clear (id 0 always stays),
+    /// returns trailing free slots to the allocator and resets the threshold.
+    pub(crate) fn sweep(&mut self, marked: &[u64]) {
+        let is_marked = |id: usize| marked.get(id / 64).is_some_and(|w| w & (1 << (id % 64)) != 0);
+        for id in 1..self.styles.len() {
+            let st = self.styles[id];
+            if !is_marked(id) && self.lookup.get(&st) == Some(&(id as StyleId)) {
+                self.lookup.remove(&st);
+            }
+        }
+        // Rebuild the slot list: drop trailing dead slots, list the rest as free.
+        let live = |t: &Self, id: usize| t.lookup.get(&t.styles[id]) == Some(&(id as StyleId));
+        while self.styles.len() > 1 && !live(self, self.styles.len() - 1) {
+            self.styles.pop();
+        }
+        self.free.clear();
+        for id in (1..self.styles.len()).rev() {
+            if !live(self, id) {
+                self.free.push(id as StyleId);
+            }
+        }
+        if self.styles.capacity() > 2 * self.styles.len() + 64 {
+            self.styles.shrink_to_fit();
+            self.free.shrink_to_fit();
+        }
+        self.lookup.shrink_to_fit();
+        self.gc_at = next_gc_at(self.len(), MIN_GC_AT, CAPACITY);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn red(i: u8) -> Style {
+        Style { fg: Color::Rgb(i, 0, 0), ..Default::default() }
+    }
 
     #[test]
     fn dedup() {
@@ -128,6 +197,38 @@ mod tests {
         assert_ne!(a, 0);
         assert_eq!(t.intern(Style::default()), 0);
         assert_eq!(*t.get(a), red);
+        assert_eq!(t.len(), 2);
+    }
+
+    #[test]
+    fn sweep_frees_unmarked_and_reuses_ids() {
+        let mut t = StyleTable::new();
+        let ids: Vec<_> = (0..10).map(|i| t.intern(red(i))).collect();
+        assert_eq!(t.len(), 11);
+        // Keep ids[2] and ids[9] only.
+        let mut marked = vec![0u64; 1];
+        marked[0] |= 1 << ids[2] | 1 << ids[9];
+        t.sweep(&marked);
+        assert_eq!(t.len(), 3);
+        assert_eq!(*t.get(ids[2]), red(2));
+        assert_eq!(*t.get(ids[9]), red(9));
+        assert_eq!(t.find(&red(3)), None);
+        // A new style reuses a freed slot instead of growing.
+        let n = t.intern(red(100));
+        assert!(n < ids[9]);
+        assert_eq!(t.slots(), 11);
+    }
+
+    #[test]
+    fn sweep_trims_trailing_slots() {
+        let mut t = StyleTable::new();
+        let a = t.intern(red(1));
+        for i in 2..50 {
+            t.intern(red(i));
+        }
+        let marked = [1u64 << a];
+        t.sweep(&marked);
+        assert_eq!(t.slots(), 2);
         assert_eq!(t.len(), 2);
     }
 }

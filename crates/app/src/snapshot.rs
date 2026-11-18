@@ -4,7 +4,7 @@
 
 use brizna_config::CursorShape as CfgCursor;
 use brizna_render::{CursorShape, Frame, FrameCell, FrameCursor, cell_flags};
-use brizna_term::{Attrs, Cell, Color, CursorStyle, StyleTable, Term};
+use brizna_term::{Attrs, Cell, Color, CursorStyle, Tables, Term};
 use brizna_theme::{Rgba, Theme};
 
 fn resolve(color: Color, default: Rgba, theme: &Theme) -> Rgba {
@@ -16,8 +16,8 @@ fn resolve(color: Color, default: Rgba, theme: &Theme) -> Rgba {
 }
 
 #[inline]
-fn frame_cell(cell: Cell, styles: &StyleTable, theme: &Theme) -> FrameCell {
-    let st = styles.get(cell.style());
+fn frame_cell(cell: Cell, tables: Tables<'_>, theme: &Theme) -> FrameCell {
+    let st = tables.style(cell);
     let a = st.attrs;
     let mut fg = resolve(st.fg, theme.foreground, theme);
     let mut bg = resolve(st.bg, theme.background, theme);
@@ -49,7 +49,8 @@ fn frame_cell(cell: Cell, styles: &StyleTable, theme: &Theme) -> FrameCell {
     if cell.is_spacer() {
         flags |= cell_flags::SPACER;
     }
-    let ch = if a.has(Attrs::HIDDEN) { 0 } else { cell.codepoint() };
+    // Grapheme clusters draw their base char until complex shaping lands.
+    let ch = if a.has(Attrs::HIDDEN) { 0 } else { tables.base(cell) };
     FrameCell { ch, fg: fg.0, bg: bg.0, flags }
 }
 
@@ -58,13 +59,12 @@ pub fn update(frame: &mut Frame, term: &Term, theme: &Theme, cursor_cfg: CfgCurs
     // A size change always comes with full damage in `Term` (resize marks
     // everything dirty), so every row gets refilled below.
     frame.resize(term.cols(), term.lines());
-    let styles = term.styles();
-    let empty = frame_cell(Cell::EMPTY, styles, theme);
-    term.for_each_dirty_row(|r, cells| {
+    let empty = frame_cell(Cell::EMPTY, term.tables(), theme);
+    term.for_each_dirty_row(|r, cells, tables| {
         let row = frame.row_mut(r);
         for (i, out) in row.iter_mut().enumerate() {
             *out = match cells.get(i) {
-                Some(&c) => frame_cell(c, styles, theme),
+                Some(&c) => frame_cell(c, tables, theme),
                 None => empty,
             };
         }

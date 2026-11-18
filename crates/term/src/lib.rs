@@ -3,10 +3,14 @@
 
 pub mod cell;
 pub mod corpus;
+pub mod grapheme;
 pub mod grid;
 pub mod style;
+mod tables;
 mod term;
 
 pub use cell::Cell;
+pub use grapheme::GraphemeTable;
 pub use style::{Attrs, Color, Style, StyleId, StyleTable};
+pub use tables::Tables;
 pub use term::{CursorStyle, Modes, MouseMode, Term};

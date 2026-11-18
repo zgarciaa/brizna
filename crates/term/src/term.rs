@@ -5,13 +5,15 @@
 //! autowrap and wide characters, cursor movement, erasing, line/char
 //! insertion and deletion, scroll regions, alternate screen, full SGR
 //! (16/256/truecolor, underline styles), DSR/DA, tab stops, the DEC special
-//! graphics charset and the window title via OSC 0/2.
-//! Pending for Phase 1: reflow, grapheme clusters, OSC 8/52/133, mouse and
-//! selection.
+//! graphics charset, the window title via OSC 0/2 and grapheme clusters
+//! (zero-width codepoints join the previous cell, see `grapheme.rs`).
+//! Pending for Phase 1: reflow, OSC 52, mouse and selection.
 
-use crate::cell::{Cell, SPACER, WIDE};
+use crate::cell::{Cell, GRAPHEME, SPACER, WIDE};
+use crate::grapheme::{GraphemeTable, MAX_CLUSTER_BYTES};
 use crate::grid::{Row, Screen, Scrollback};
 use crate::style::{Attrs, Color, Style, StyleId, StyleTable};
+use crate::tables::Tables;
 use unicode_width::UnicodeWidthChar;
 use vte::{Params, Perform};
 
@@ -107,6 +109,11 @@ struct State {
     style: Style,
     style_id: StyleId,
     styles: StyleTable,
+    graphemes: GraphemeTable,
+    /// Scratch: mark bitsets for `collect` (styles, then graphemes).
+    gc_marks: Vec<u64>,
+    /// Scratch: the cluster being built when a zero-width codepoint arrives.
+    cluster_buf: String,
     top: usize,
     bottom: usize,
     tabs: Vec<bool>,
@@ -140,6 +147,9 @@ impl Term {
                 style: Style::default(),
                 style_id: 0,
                 styles: StyleTable::new(),
+                graphemes: GraphemeTable::new(),
+                gc_marks: Vec::new(),
+                cluster_buf: String::new(),
                 top: 0,
                 bottom: lines - 1,
                 tabs: default_tabs(cols),
@@ -176,6 +186,11 @@ impl Term {
 
     pub fn styles(&self) -> &StyleTable {
         &self.s.styles
+    }
+
+    /// Tables for cells of the screens (and, for now, the scrollback).
+    pub fn tables(&self) -> Tables<'_> {
+        Tables::new(&self.s.styles, &self.s.graphemes)
     }
 
     pub fn cursor_style(&self) -> CursorStyle {
@@ -225,11 +240,12 @@ impl Term {
         self.s.title.take()
     }
 
-    /// Visits the visible rows that changed since the last `clear_damage`.
-    /// Scrollback rows may be shorter than `cols` (they are trimmed): the
-    /// rest is implicitly empty.
-    pub fn for_each_dirty_row(&self, mut f: impl FnMut(usize, &[Cell])) {
+    /// Visits the visible rows that changed since the last `clear_damage`,
+    /// with the `Tables` that resolve their cells. Scrollback rows may be
+    /// shorter than `cols` (they are trimmed): the rest is implicitly empty.
+    pub fn for_each_dirty_row(&self, mut f: impl FnMut(usize, &[Cell], Tables<'_>)) {
         let s = &self.s;
+        let tables = Tables::new(&s.styles, &s.graphemes);
         let off = s.view_offset();
         let full = s.full_damage || off > 0;
         let scr = &s.screens[s.alt as usize];
@@ -237,12 +253,12 @@ impl Term {
         for i in 0..s.lines {
             if i < off {
                 if let Some(line) = s.scrollback.get(sb_len - off + i) {
-                    f(i, &line.cells);
+                    f(i, &line.cells, tables);
                 }
             } else {
                 let r = i - off;
                 if full || scr.dirty[r] {
-                    f(i, &scr.rows[r].cells);
+                    f(i, &scr.rows[r].cells, tables);
                 }
             }
         }
@@ -346,7 +362,7 @@ impl State {
 
     fn set_style(&mut self, style: Style) {
         self.style = style;
-        self.style_id = self.styles.intern(style);
+        self.style_id = self.intern_style(style);
     }
 
     /// Fill cell for erase operations: keeps the current background (BCE).
@@ -354,8 +370,102 @@ impl State {
         if self.style.bg == Color::Default {
             Cell::EMPTY
         } else {
-            Cell::blank(self.styles.intern(self.style.blank_of()))
+            Cell::blank(self.intern_style(self.style.blank_of()))
         }
+    }
+
+    fn intern_style(&mut self, style: Style) -> StyleId {
+        if let Some(id) = self.styles.find(&style) {
+            return id;
+        }
+        if self.styles.needs_gc() {
+            self.collect();
+        }
+        self.styles.intern(style)
+    }
+
+    fn intern_cluster(&mut self, cluster: &str) -> Option<u32> {
+        if self.graphemes.needs_gc() {
+            self.collect();
+        }
+        self.graphemes.intern(cluster)
+    }
+
+    /// Mark-and-sweep of the style and grapheme tables: frees every entry no
+    /// cell (nor the current pen) references anymore.
+    fn collect(&mut self) {
+        let sw = self.styles.slots().div_ceil(64);
+        let gw = self.graphemes.slots().div_ceil(64);
+        self.gc_marks.clear();
+        self.gc_marks.resize(sw + gw, 0);
+        let (sm, gm) = self.gc_marks.split_at_mut(sw);
+        let mut mark = |c: Cell| {
+            let st = c.style() as usize;
+            if let Some(w) = sm.get_mut(st / 64) {
+                *w |= 1 << (st % 64);
+            }
+            if c.is_grapheme() {
+                let g = c.codepoint() as usize;
+                if let Some(w) = gm.get_mut(g / 64) {
+                    *w |= 1 << (g % 64);
+                }
+            }
+        };
+        mark(Cell::blank(self.style_id));
+        for scr in &self.screens {
+            for row in &scr.rows {
+                row.cells.iter().for_each(|&c| mark(c));
+            }
+        }
+        // Until scrollback pages own their tables, scrollback cells use these.
+        for i in 0..self.scrollback.len() {
+            if let Some(line) = self.scrollback.get(i) {
+                line.cells.iter().for_each(|&c| mark(c));
+            }
+        }
+        self.styles.sweep(sm);
+        self.graphemes.sweep(gm);
+    }
+
+    /// Appends a zero-width codepoint (combining mark, ZWJ, variation
+    /// selector) to the cluster of the previous cell: the one under the
+    /// cursor while a wrap is pending (last column), else the one to its
+    /// left; for a wide char, its left half. Dropped at the start of a line.
+    fn attach_zero_width(&mut self, c: char) {
+        let row = self.cursor.row;
+        let mut col = if self.cursor.pending_wrap {
+            self.cursor.col
+        } else {
+            match self.cursor.col.checked_sub(1) {
+                Some(col) => col,
+                None => return,
+            }
+        };
+        let cells = &self.screens[self.alt as usize].rows[row].cells;
+        if cells[col].is_spacer() {
+            match col.checked_sub(1) {
+                Some(c) => col = c,
+                None => return,
+            }
+        }
+        let prev = cells[col];
+        let mut buf = std::mem::take(&mut self.cluster_buf);
+        buf.clear();
+        if prev.is_grapheme() {
+            buf.push_str(self.graphemes.get(prev.codepoint()));
+        } else {
+            buf.push(prev.ch());
+        }
+        if buf.len() + c.len_utf8() <= MAX_CLUSTER_BYTES {
+            buf.push(c);
+            if let Some(id) = self.intern_cluster(&buf) {
+                let cell = Cell::cluster(id, prev.style()).with_flags(prev.flags() | GRAPHEME).with_link(prev.link());
+                let scr = self.scr();
+                scr.rows[row].cells[col] = cell;
+                scr.mark(row);
+            }
+        }
+        self.cluster_buf = buf;
     }
 
     fn goto(&mut self, row: usize, col: usize) {
@@ -575,6 +685,7 @@ impl State {
         self.cursor = Cursor::default();
         self.saved = [None, None];
         self.styles = StyleTable::new();
+        self.graphemes = GraphemeTable::new();
         self.set_style(Style::default());
         self.top = 0;
         self.bottom = lines - 1;
@@ -785,7 +896,7 @@ impl Perform for State {
         let c = if self.charset == Charset::DecSpecial { dec_special(c) } else { c };
         let Some(w) = c.width() else { return };
         if w == 0 {
-            // Combining marks / ZWJ: grapheme table comes in Phase 1.
+            self.attach_zero_width(c);
             return;
         }
         let cols = self.cols;
@@ -1083,7 +1194,14 @@ mod tests {
 
     fn row_text(t: &Term, row: usize) -> String {
         let cells = &t.s.screens[t.s.alt as usize].rows[row].cells;
-        cells.iter().filter(|c| !c.is_spacer()).map(|c| c.ch()).collect::<String>().trim_end().to_string()
+        let tables = t.tables();
+        let mut s = String::new();
+        cells.iter().for_each(|&c| tables.push_text(c, &mut s));
+        s.trim_end().to_string()
+    }
+
+    fn cell(t: &Term, row: usize, col: usize) -> Cell {
+        t.s.screens[t.s.alt as usize].rows[row].cells[col]
     }
 
     fn sb_text(t: &Term, idx: usize) -> String {
@@ -1295,7 +1413,7 @@ mod tests {
         t.clear_damage();
         t.advance(b"\x1b[2;1Hx");
         let mut rows = Vec::new();
-        t.for_each_dirty_row(|r, _| rows.push(r));
+        t.for_each_dirty_row(|r, _, _| rows.push(r));
         assert_eq!(rows, [1]);
     }
 
@@ -1305,10 +1423,135 @@ mod tests {
         t.advance(b"a\r\nb\r\nc\r\nd");
         t.scroll_display(1);
         let mut seen = Vec::new();
-        t.for_each_dirty_row(|r, cells| seen.push((r, cells.first().map(|c| c.ch()).unwrap_or(' '))));
+        t.for_each_dirty_row(|r, cells, _| seen.push((r, cells.first().map(|c| c.ch()).unwrap_or(' '))));
         assert_eq!(seen, [(0, 'b'), (1, 'c')]);
         assert_eq!(t.cursor(), None);
         t.scroll_to_bottom();
         assert_eq!(t.cursor(), Some((1, 1)));
+    }
+
+    #[test]
+    fn combining_mark_joins_previous_cell() {
+        let mut t = Term::new(10, 2, 0);
+        t.advance("e\u{301}x".as_bytes());
+        assert_eq!(t.cursor(), Some((0, 2)));
+        let c = cell(&t, 0, 0);
+        assert!(c.is_grapheme());
+        assert_eq!(t.tables().cluster(c), "e\u{301}");
+        assert_eq!(t.tables().base(c), 'e' as u32);
+        assert_eq!(row_text(&t, 0), "e\u{301}x");
+        // Further marks extend the same cluster.
+        t.advance("\u{308}".as_bytes());
+        assert_eq!(t.tables().cluster(cell(&t, 0, 1)), "x\u{308}");
+        t.advance("\u{323}".as_bytes());
+        assert_eq!(t.tables().cluster(cell(&t, 0, 1)), "x\u{308}\u{323}");
+    }
+
+    #[test]
+    fn zero_width_after_wide_char_and_on_pending_wrap() {
+        let mut t = Term::new(4, 2, 0);
+        // Joins the left half of the wide char, not the spacer.
+        t.advance("日\u{301}".as_bytes());
+        let c = cell(&t, 0, 0);
+        assert!(c.is_grapheme() && c.is_wide());
+        assert!(cell(&t, 0, 1).is_spacer());
+        assert_eq!(t.tables().cluster(c), "日\u{301}");
+        // Last column with a pending wrap: joins it and does not wrap.
+        t.advance("ab\u{301}".as_bytes());
+        assert_eq!(row_text(&t, 0), "日\u{301}ab\u{301}");
+        assert_eq!(row_text(&t, 1), "");
+        assert_eq!(t.cursor(), Some((0, 3)));
+    }
+
+    #[test]
+    fn zwj_sequence_keeps_codepoint_widths() {
+        // man ZWJ woman: ZWJ joins the man; the woman is her own wide cell,
+        // as wcwidth-based programs (and ConPTY) expect.
+        let mut t = Term::new(10, 1, 0);
+        t.advance("\u{1f468}\u{200d}\u{1f469}".as_bytes());
+        assert_eq!(t.cursor(), Some((0, 4)));
+        assert_eq!(t.tables().cluster(cell(&t, 0, 0)), "\u{1f468}\u{200d}");
+        assert!(cell(&t, 0, 2).is_wide() && !cell(&t, 0, 2).is_grapheme());
+        assert_eq!(row_text(&t, 0), "\u{1f468}\u{200d}\u{1f469}");
+        // VS16 does not widen a narrow base.
+        t.advance("\r\x1b[K\u{2764}\u{fe0f}x".as_bytes());
+        assert_eq!(t.cursor(), Some((0, 2)));
+        assert_eq!(row_text(&t, 0), "\u{2764}\u{fe0f}x");
+    }
+
+    #[test]
+    fn zero_width_at_line_start_is_dropped() {
+        let mut t = Term::new(5, 1, 0);
+        t.advance("\u{301}a".as_bytes());
+        assert_eq!(row_text(&t, 0), "a");
+        assert!(!cell(&t, 0, 0).is_grapheme());
+        assert_eq!(t.cursor(), Some((0, 1)));
+    }
+
+    #[test]
+    fn cluster_length_is_capped() {
+        let mut t = Term::new(5, 1, 0);
+        let mut zalgo = String::from("a");
+        zalgo.extend(std::iter::repeat_n('\u{301}', 100));
+        t.advance(zalgo.as_bytes());
+        let text = t.tables().cluster(cell(&t, 0, 0));
+        assert!(text.len() <= MAX_CLUSTER_BYTES);
+        assert!(text.starts_with('a'));
+        assert_eq!(t.cursor(), Some((0, 1)));
+    }
+
+    #[test]
+    fn combining_on_blank_cell_keeps_style() {
+        let mut t = Term::new(5, 1, 0);
+        t.advance("\x1b[41m \u{301}".as_bytes());
+        let c = cell(&t, 0, 0);
+        assert_eq!(t.tables().cluster(c), " \u{301}");
+        assert_eq!(t.tables().base(c), 0);
+        assert_eq!(t.tables().style(c).bg, Color::Indexed(1));
+    }
+
+    #[test]
+    fn style_gc_frees_overwritten_styles() {
+        let mut t = Term::new(4, 2, 0);
+        for i in 0..5000u32 {
+            t.advance(format!("\x1b[38;2;{};{};0mX\r", i % 256, i / 256).as_bytes());
+        }
+        assert!(t.styles().len() <= 256, "{} live styles", t.styles().len());
+        let last = 4999u32;
+        let st = t.tables().style(cell(&t, 0, 0));
+        assert_eq!(st.fg, Color::Rgb((last % 256) as u8, (last / 256) as u8, 0));
+    }
+
+    #[test]
+    fn style_gc_keeps_styles_in_use() {
+        let mut t = Term::new(40, 4, 1000);
+        for i in 0..300u32 {
+            t.advance(format!("\x1b[38;2;{};{};1mL\x1b[0m\r\n", i % 256, i / 256).as_bytes());
+        }
+        // Churn through more styles in a cell that keeps being overwritten.
+        for j in 0..3000u32 {
+            t.advance(format!("\x1b[1;1H\x1b[38;2;{};{};2mX\x1b[0m", j % 256, j / 256).as_bytes());
+        }
+        assert!(t.styles().len() < 1000, "{} live styles", t.styles().len());
+        // 297 lines went to the scrollback; 297 and 298 are on rows 0 (now
+        // overwritten by the churn) and 1, 299 on row 2.
+        let fg = |c: Cell| t.tables().style(c).fg;
+        let rgb = |i: u32| Color::Rgb((i % 256) as u8, (i / 256) as u8, 1);
+        for i in 0..297u32 {
+            assert_eq!(fg(t.s.scrollback.get(i as usize).unwrap().cells[0]), rgb(i), "line {i}");
+        }
+        assert_eq!(fg(cell(&t, 1, 0)), rgb(298));
+        assert_eq!(fg(cell(&t, 2, 0)), rgb(299));
+    }
+
+    #[test]
+    fn grapheme_gc_frees_overwritten_clusters() {
+        let mut t = Term::new(4, 1, 0);
+        let cluster = |i: u32| format!("{}{}", char::from(b'a' + (i % 26) as u8), char::from_u32(0x300 + i / 26).unwrap());
+        for i in 0..2000u32 {
+            t.advance(format!("{}\r", cluster(i)).as_bytes());
+        }
+        assert!(t.s.graphemes.len() <= 64, "{} live clusters", t.s.graphemes.len());
+        assert_eq!(t.tables().cluster(cell(&t, 0, 0)), cluster(1999));
     }
 }

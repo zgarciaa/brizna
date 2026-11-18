@@ -1,0 +1,163 @@
+//! Grapheme clusters: a base char plus the zero-width codepoints that follow
+//! it (combining marks, ZWJ, variation selectors). A cell with the
+//! `GRAPHEME` flag stores an index into this table instead of a codepoint.
+//!
+//! Only zero-width codepoints join a cluster, so a cluster is exactly as wide
+//! as its base char. Everything reaches us through ConPTY, which lays text
+//! out per codepoint (wcwidth style); widening a cluster (VS16, flags,
+//! skin tones) would make the cursor drift from where the shell thinks it is.
+//! Alacritty follows the same rule.
+//!
+//! Collected by mark-and-sweep together with the style table.
+
+use crate::style::next_gc_at;
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+/// Longest cluster kept, in UTF-8 bytes; further zero-width codepoints are
+/// dropped (e.g. "zalgo" text).
+pub const MAX_CLUSTER_BYTES: usize = 64;
+
+const MIN_GC_AT: usize = 64;
+/// Indices must fit in the 21-bit codepoint field of a `Cell`.
+const CAPACITY: usize = 1 << 21;
+
+fn hash(s: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+pub struct GraphemeTable {
+    /// Slot 0 is never used (a zero codepoint field means "empty cell").
+    /// Freed slots hold `""` and are listed in `free`.
+    entries: Vec<Box<str>>,
+    /// Content hash -> index. On a (rare) hash collision the second cluster
+    /// is stored without deduplication.
+    lookup: HashMap<u64, u32>,
+    free: Vec<u32>,
+    gc_at: usize,
+}
+
+impl Default for GraphemeTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GraphemeTable {
+    pub fn new() -> Self {
+        Self { entries: vec![Box::from("")], lookup: HashMap::new(), free: Vec::new(), gc_at: MIN_GC_AT }
+    }
+
+    /// Index of `cluster`, inserting it if needed. `None` when full.
+    pub fn intern(&mut self, cluster: &str) -> Option<u32> {
+        debug_assert!(!cluster.is_empty());
+        let h = hash(cluster);
+        if let Some(&id) = self.lookup.get(&h)
+            && *self.entries[id as usize] == *cluster
+        {
+            return Some(id);
+        }
+        let id = match self.free.pop() {
+            Some(id) => {
+                self.entries[id as usize] = cluster.into();
+                id
+            }
+            None if self.entries.len() < CAPACITY => {
+                self.entries.push(cluster.into());
+                (self.entries.len() - 1) as u32
+            }
+            None => return None,
+        };
+        self.lookup.entry(h).or_insert(id);
+        Some(id)
+    }
+
+    /// The cluster text (`""` for an unknown index).
+    #[inline]
+    pub fn get(&self, id: u32) -> &str {
+        self.entries.get(id as usize).map_or("", |s| s)
+    }
+
+    /// Live clusters.
+    pub fn len(&self) -> usize {
+        self.entries.len() - 1 - self.free.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub(crate) fn slots(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub(crate) fn needs_gc(&self) -> bool {
+        self.len() >= self.gc_at
+    }
+
+    /// Frees every index whose bit in `marked` is clear.
+    pub(crate) fn sweep(&mut self, marked: &[u64]) {
+        let is_marked = |id: usize| marked.get(id / 64).is_some_and(|w| w & (1 << (id % 64)) != 0);
+        for id in 1..self.entries.len() {
+            if !is_marked(id) && !self.entries[id].is_empty() {
+                let h = hash(&self.entries[id]);
+                if self.lookup.get(&h) == Some(&(id as u32)) {
+                    self.lookup.remove(&h);
+                }
+                self.entries[id] = Box::from("");
+            }
+        }
+        while self.entries.len() > 1 && self.entries.last().is_some_and(|s| s.is_empty()) {
+            self.entries.pop();
+        }
+        self.free.clear();
+        for id in (1..self.entries.len()).rev() {
+            if self.entries[id].is_empty() {
+                self.free.push(id as u32);
+            }
+        }
+        if self.entries.capacity() > 2 * self.entries.len() + 16 {
+            self.entries.shrink_to_fit();
+            self.free.shrink_to_fit();
+        }
+        self.lookup.shrink_to_fit();
+        self.gc_at = next_gc_at(self.len(), MIN_GC_AT, CAPACITY);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dedup_and_get() {
+        let mut t = GraphemeTable::new();
+        let a = t.intern("e\u{301}").unwrap();
+        let b = t.intern("e\u{301}").unwrap();
+        let c = t.intern("a\u{308}").unwrap();
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(a, 0);
+        assert_eq!(t.get(a), "e\u{301}");
+        assert_eq!(t.len(), 2);
+    }
+
+    #[test]
+    fn sweep_frees_and_reuses() {
+        let mut t = GraphemeTable::new();
+        let ids: Vec<_> = (0..20u32).map(|i| t.intern(&format!("{}\u{301}", char::from(b'a' + i as u8))).unwrap()).collect();
+        let marked = [1u64 << ids[3]];
+        t.sweep(&marked);
+        assert_eq!(t.len(), 1);
+        assert_eq!(t.get(ids[3]), "d\u{301}");
+        assert_eq!(t.slots(), ids[3] as usize + 1);
+        let n = t.intern("z\u{302}").unwrap();
+        assert!(n < ids[3]);
+        // Re-interning a freed cluster gets a fresh, valid id.
+        let again = t.intern("a\u{301}").unwrap();
+        assert_eq!(t.get(again), "a\u{301}");
+    }
+}
