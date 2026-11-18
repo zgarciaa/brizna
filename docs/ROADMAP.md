@@ -109,12 +109,17 @@ grapheme shaping with `rustybuzz`, font/emoji fallback, sampled theme.
   lays text out per codepoint (wcwidth style), and diverging from it makes
   the cursor drift. Alacritty does the same. Phase 1 renders the base
   codepoint; the full cluster is kept for copy.
-- Until scrollback pages own their tables (milestone 4), the mark phase also
-  scans the scrollback.
 
 ### Paged scrollback
 - `PagePool`: 64 KiB pages, recycled; keeps at most ~4 free pages and gives
   the rest back to the allocator (memory is returned after `clear` / ED 3).
+- A page's cells grow from the front of its buffer and its segment headers
+  (`start, len, cols, rows, wrapped`, one 8-byte word each) from the back, so
+  an empty line costs 8 B. A *segment* is a run of rows of one logical line
+  at one width; soft-wrapped rows extend it, and a logical line spans several
+  segments only across a page or a width change. Wrapped rows keep all their
+  cells and the last row is trimmed, so cutting every `cols` cells gives the
+  original rows back (no reflow until milestone 5).
 - Stores **logical lines** (soft-wrapped rows joined), not physical rows. Each
   page caches how many physical rows its lines take at the current width, so
   reflowing the scrollback means recounting, not copying cells.
@@ -247,6 +252,19 @@ lines, 40–80 cols each, 132-col window):
 | `Term` heap accounting | 48.8 MB (511 B/line) | — |
 | Private Bytes after `clear` (ED 2 + ED 3) | 3.3 MB above idle (not fully returned) | ~0 |
 | Ingest through ConPTY | 1.4 s, no lines lost | — |
+
+Paged scrollback, hot only (milestone 4, 2026-11-18), same scenario:
+
+| Metric | Result | Budget |
+|---|---|---|
+| Private Bytes added by the scrollback | **51.0 MB** (−1.5 MB) | < 15 MB |
+| `Term` heap accounting | 47.0 MB (493 B/line) | — |
+| Private Bytes after `clear` | 3.2 MB above idle (2.1 MB at 5k lines) | ~0 |
+| Ingest through ConPTY | 1.6 s, no lines lost | — |
+
+The terminal's style/grapheme GC no longer scans the scrollback (pages own
+their tables). The post-`clear` residue is roughly fixed and does not come
+from pages (the pool keeps 256 KiB); to be found before the Phase 1 gate.
 
 The unit-level twin is `corpus::tests::scrollback_100k_lines_budget`
 (`cargo test -p brizna-term --release -- --ignored --nocapture`), ignored
