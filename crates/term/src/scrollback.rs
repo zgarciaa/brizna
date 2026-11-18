@@ -1086,16 +1086,13 @@ impl Scrollback {
         }
     }
 
-    /// Drops every row and the decode cache. Up to `POOL_MAX` buffers are
-    /// kept for reuse, the rest go back to the allocator.
+    /// Drops every row, the decode cache and the pool: a clear is explicit
+    /// (ED 3, RIS, a cap of 0), so its memory goes back to the allocator
+    /// instead of waiting for output that may never come.
     pub fn clear(&mut self) {
-        while let Some(page) = self.pages.pop_back() {
-            self.recycle(page);
-        }
-        for page in std::mem::take(&mut self.cache) {
-            self.recycle(page);
-        }
-        self.pages.shrink_to_fit();
+        self.pages = VecDeque::new();
+        self.cache = Vec::new();
+        self.pool = Vec::new();
         self.rows = 0;
         self.dedup = Dedup::default();
         self.enc_meta = Vec::new();
@@ -1557,7 +1554,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_keeps_a_few_pages() {
+    fn clear_gives_every_page_back() {
         let src = Src::new();
         let mut sb = Scrollback::new(100_000, 100);
         for i in 0..2000 {
@@ -1566,11 +1563,10 @@ mod tests {
         assert!(sb.pages.len() > POOL_MAX);
         sb.clear();
         assert_eq!(sb.len(), 0);
-        assert_eq!(sb.pool.len(), POOL_MAX);
-        assert!(sb.heap_bytes() < (POOL_MAX + 1) * PAGE_BYTES);
+        assert_eq!(sb.pool.len(), 0);
+        assert_eq!(sb.heap_bytes(), 0);
         sb.push(&row("again", 100), false, src.t());
         assert_eq!(all_text(&mut sb), ["again"]);
-        assert_eq!(sb.pool.len(), POOL_MAX - 1);
     }
 
     /// Counts allocations made by the current thread (tests run in
