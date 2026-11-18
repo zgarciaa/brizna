@@ -62,6 +62,9 @@ pub struct Modes {
     pub mouse: MouseMode,
     pub sgr_mouse: bool,
     pub sync_output: bool,
+    /// win32-input-mode (`CSI ? 9001 h`, Windows Terminal): keys go as
+    /// `CSI Vk;Sc;Uc;Kd;Cs;Rc _`. ConPTY turns it on at startup.
+    pub win32_input: bool,
 }
 
 impl Default for Modes {
@@ -79,6 +82,7 @@ impl Default for Modes {
             mouse: MouseMode::Off,
             sgr_mouse: false,
             sync_output: false,
+            win32_input: false,
         }
     }
 }
@@ -819,7 +823,8 @@ impl State {
             1006 => self.modes.sgr_mouse = on,
             2004 => self.modes.bracketed_paste = on,
             2026 => self.modes.sync_output = on,
-            // 12 (blink), 1005, 9001 (ConPTY win32-input-mode): ignored.
+            9001 => self.modes.win32_input = on,
+            // 12 (blink), 1005: ignored.
             _ => {}
         }
     }
@@ -1344,6 +1349,20 @@ mod tests {
         t.advance(b"c");
         assert_eq!(t.modes().mouse, MouseMode::Off);
         assert!(!t.modes().sgr_mouse);
+    }
+
+    #[test]
+    fn win32_input_mode() {
+        let mut t = Term::new(10, 3, 100);
+        assert!(!t.modes().win32_input);
+        // What ConPTY sends at startup.
+        t.advance(b"[?9001h[?1004h");
+        assert!(t.modes().win32_input);
+        assert!(t.modes().focus_events);
+        t.advance(b"[?9001l");
+        assert!(!t.modes().win32_input);
+        t.advance(b"[?9001hc");
+        assert!(!t.modes().win32_input);
     }
 
     #[test]
