@@ -11,7 +11,8 @@
 //! scrollback laid out again at the new width. Text selection lives in
 //! `selection.rs`; OSC 52 clipboard writes are taken out of the byte stream
 //! before the parser (`osc52.rs`).
-//! Pending for Phase 1: mouse reporting.
+//! Mouse modes (1000/1002/1003, SGR 1006) are tracked in `Modes`; the app
+//! encodes the reports.
 
 use crate::cell::{Cell, GRAPHEME, SPACER, WIDE};
 use crate::grapheme::{GraphemeTable, MAX_CLUSTER_BYTES};
@@ -1315,6 +1316,34 @@ mod tests {
         assert_eq!(row_text(&t, 0), "hello");
         assert_eq!(row_text(&t, 1), "world");
         assert_eq!(t.cursor(), Some((1, 5)));
+    }
+
+    #[test]
+    fn mouse_modes() {
+        let mut t = Term::new(10, 3, 100);
+        assert_eq!(t.modes().mouse, MouseMode::Off);
+        t.advance(b"[?1000h");
+        assert_eq!(t.modes().mouse, MouseMode::Click);
+        // The last mode set wins, together with the SGR encoding.
+        t.advance(b"[?1002;1006h");
+        assert_eq!(t.modes().mouse, MouseMode::Drag);
+        assert!(t.modes().sgr_mouse);
+        t.advance(b"[?1003h");
+        assert_eq!(t.modes().mouse, MouseMode::Motion);
+        // Resetting any tracking mode turns reporting off (as xterm does).
+        t.advance(b"[?1000l");
+        assert_eq!(t.modes().mouse, MouseMode::Off);
+        assert!(t.modes().sgr_mouse);
+        t.advance(b"[?1006l");
+        assert!(!t.modes().sgr_mouse);
+        // Modes survive the alt screen and go away on RIS.
+        t.advance(b"[?1002;1006h[?1049h");
+        assert_eq!(t.modes().mouse, MouseMode::Drag);
+        t.advance(b"[?1049l");
+        assert_eq!(t.modes().mouse, MouseMode::Drag);
+        t.advance(b"c");
+        assert_eq!(t.modes().mouse, MouseMode::Off);
+        assert!(!t.modes().sgr_mouse);
     }
 
     #[test]
