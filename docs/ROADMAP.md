@@ -103,10 +103,14 @@ grapheme shaping with `rustybuzz`, font/emoji fallback, sampled theme.
 - `Term::for_each_dirty_row` hands out `(row, &[Cell], &[Style], &Graphemes)`
   so the snapshot resolves colors without knowing where a row came from. It
   takes `&mut self` (for the decompression cache; the UI already holds the lock).
-- Clustering in `print`: zero-width chars (combining), ZWJ + next char,
-  VS15/VS16 (VS16 widens to 2), regional-indicator pairs and skin-tone
-  modifiers join the previous cell. Phase 1 renders the base codepoint; the
-  full cluster is kept for copy.
+- Clustering in `print`: zero-width codepoints (combining marks, ZWJ,
+  VS15/VS16) join the previous cell, so a cluster is exactly as wide as its
+  base char. Widening clusters (VS16, flags, skin tones) was dropped: ConPTY
+  lays text out per codepoint (wcwidth style), and diverging from it makes
+  the cursor drift. Alacritty does the same. Phase 1 renders the base
+  codepoint; the full cluster is kept for copy.
+- Until scrollback pages own their tables (milestone 4), the mark phase also
+  scans the scrollback.
 
 ### Paged scrollback
 - `PagePool`: 64 KiB pages, recycled; keeps at most ~4 free pages and gives
