@@ -307,6 +307,20 @@ impl Term {
         self.s.full_damage = true;
     }
 
+    /// Changes the scrollback cap (config reload). The view stays on the
+    /// same row unless it was evicted; a selection reaching evicted rows
+    /// is dropped.
+    pub fn set_scrollback_lines(&mut self, lines: usize) {
+        let s = &mut self.s;
+        let before = s.scrollback.len();
+        s.scrollback.set_max(lines);
+        if s.scrollback.len() != before {
+            s.display_offset = s.display_offset.min(s.scrollback.len());
+            s.check_selection();
+            s.full_damage = true;
+        }
+    }
+
     /// Scrolls the view through the scrollback. `delta > 0` = up.
     pub fn scroll_display(&mut self, delta: isize) {
         if self.s.alt {
@@ -1714,6 +1728,29 @@ mod tests {
         assert_eq!(t.cursor(), None);
         t.scroll_to_bottom();
         assert_eq!(t.cursor(), Some((1, 1)));
+    }
+
+    #[test]
+    fn scrollback_cap_changes_live() {
+        let mut t = Term::new(5, 2, 10);
+        t.advance(b"a\r\nb\r\nc\r\nd\r\ne\r\nf");
+        assert_eq!(t.scrollback_len(), 4);
+        t.scroll_display(4);
+        t.start_selection(0, 0, Side::Left, SelectionKind::Line);
+        assert!(t.has_selection());
+        t.set_scrollback_lines(2);
+        assert_eq!(t.scrollback_len(), 2);
+        // The view moved past the evicted rows: it shows the oldest kept.
+        assert_eq!(t.display_offset(), 2);
+        assert!(!t.has_selection());
+        let mut seen = Vec::new();
+        t.for_each_dirty_row(|r, cells, _| seen.push((r, cells.first().map(|c| c.ch()).unwrap_or(' '))));
+        assert_eq!(seen, [(0, 'c'), (1, 'd')]);
+        t.set_scrollback_lines(0);
+        assert_eq!(t.scrollback_len(), 0);
+        assert_eq!(t.display_offset(), 0);
+        t.advance(b"\r\ng");
+        assert_eq!(t.scrollback_len(), 0);
     }
 
     #[test]

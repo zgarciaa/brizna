@@ -1074,6 +1074,18 @@ impl Scrollback {
         Some(base + j)
     }
 
+    /// Changes the row cap (`scrollback.lines` reloaded). The oldest rows
+    /// past a lower cap are evicted; 0 drops everything.
+    pub fn set_max(&mut self, max: usize) {
+        self.max = max;
+        if max == 0 {
+            self.clear();
+        } else if self.rows > max {
+            self.evict_to_max();
+            self.pages.shrink_to_fit();
+        }
+    }
+
     /// Drops every row and the decode cache. Up to `POOL_MAX` buffers are
     /// kept for reuse, the rest go back to the allocator.
     pub fn clear(&mut self) {
@@ -1402,6 +1414,33 @@ mod tests {
         assert!(sb.push(&row("x", 4), false, src.t()));
         assert_eq!(sb.len(), 0);
         assert_eq!(sb.heap_bytes(), 0);
+    }
+
+    #[test]
+    fn lowering_the_cap_evicts_the_oldest_rows() {
+        let src = Src::new();
+        let cols = 100;
+        let mut sb = Scrollback::new(5000, cols);
+        for i in 0..3000 {
+            sb.push(&row(&format!("{i:0>100}"), cols), false, src.t());
+        }
+        let full = sb.heap_bytes();
+        sb.set_max(100);
+        assert_eq!(sb.len(), 100);
+        assert_eq!(text(&mut sb, 0), format!("{:0>100}", 2900));
+        assert_eq!(text(&mut sb, 99), format!("{:0>100}", 2999));
+        assert!(sb.heap_bytes() < full / 4, "{} of {full}", sb.heap_bytes());
+        // Raising it keeps what is there and lets it grow again.
+        sb.set_max(200);
+        for i in 3000..3150 {
+            sb.push(&row(&format!("{i:0>100}"), cols), false, src.t());
+        }
+        assert_eq!(sb.len(), 200);
+        assert_eq!(text(&mut sb, 0), format!("{:0>100}", 2950));
+        sb.set_max(0);
+        assert_eq!(sb.len(), 0);
+        assert!(sb.push(&row("x", cols), false, src.t()));
+        assert_eq!(sb.len(), 0);
     }
 
     #[test]
