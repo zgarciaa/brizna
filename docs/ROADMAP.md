@@ -23,7 +23,7 @@ and each tab's shell are reported separately (every Windows terminal needs them)
    side table.
 2. **Paged scrollback.** Fixed 64 KiB pages in a ring, recycled through a pool.
    Rows are stored without trailing empty cells.
-3. **Compressed cold scrollback (Phase 4).** Pages older than ~2k lines become
+3. **Compressed cold scrollback (Phase 1).** Pages older than ~2k lines become
    UTF-8 + style runs (~1–2 B/char), decompressed on demand.
 4. **Direct D3D11 renderer** (like Windows Terminal's AtlasEngine) instead of
    wgpu/DX12: smaller driver footprint, HLSL precompiled with `fxc`, no naga.
@@ -51,7 +51,9 @@ and each tab's shell are reported separately (every Windows terminal needs them)
 | VT parser | `vte` (parser only) |
 | Grid / state | own (`brizna-term`); Alacritty and Ghostty as behavior references |
 | PTY | own ConPTY wrapper; optional WT `conpty.dll` + `OpenConsole.exe` |
-| Config | TOML at `%APPDATA%\brizna\config.toml`, `serde`, hot-reload with `notify` |
+| Config | TOML at `%APPDATA%\brizna\config.toml`, `serde`, hot-reload with `ReadDirectoryChangesW` (no `notify`) |
+| Clipboard | Win32 clipboard API via the `windows` crate |
+| Graphemes | own clustering on top of `unicode-width` (no `unicode-segmentation`) |
 | Profiling | `tracing` + `tracing-tracy` (optional feature), `dhat` (optional feature) |
 
 ## Threads (one process for all windows and tabs)
@@ -70,18 +72,131 @@ and each tab's shell are reported separately (every Windows terminal needs them)
 - **Phase 0 — Skeleton + measurement:** winit window + D3D11, Hack from the
   atlas, ConPTY with `pwsh`, `cargo xtask mem-bench` from day one.
   *Gate: idle < 35 MB.*
-- **Phase 1 — Own grid and VT:** PagePool scrollback, refcounted per-page
-  styles, grapheme table, reflow, selection + clipboard (OSC 52 write-only),
-  mouse, win32-input-mode, config hot-reload. *Gate: reasonable vttest;
-  100k lines < 15 MB.*
+- **Phase 1 — Own grid and VT:** PagePool scrollback, page-owned styles,
+  grapheme table, cold-page compression, reflow, selection + clipboard
+  (OSC 52 write-only), mouse, win32-input-mode, config hot-reload.
+  *Gate: reasonable vttest; 100k lines < 15 MB.* Design below.
 - **Phase 2 — Warp look:** custom title bar and tabs, sampled phenomenon theme,
   SDF primitives, Warp metrics/padding, splits, freeing hidden-tab and
   minimized resources, procedural box drawing.
 - **Phase 3 — Blocks + input editor:** injected shell integration (pwsh and
   bash/zsh for WSL) emitting OSC 133/OSC 7, `BlockList`, block cards, input
   editor (`ropey`), command palette, scrollback search.
-- **Phase 4 — Polish:** cold scrollback compression, WT OpenConsole, Tracy,
-  portable build, open-source prep (MIT/Apache-2.0).
+- **Phase 4 — Polish:** WT OpenConsole, Tracy, portable build, open-source
+  prep (MIT/Apache-2.0).
+
+## Phase 1 design
+
+Out of scope (stay in their phases): OSC 8/133/7, tabs/splits, complex
+grapheme shaping with `rustybuzz`, font/emoji fallback, sampled theme.
+
+### Cells, styles and graphemes
+- `Cell` (u64) is unchanged. With the `GRAPHEME` flag, `codepoint` indexes a
+  cluster table.
+- **Screens** (primary + alt) share the terminal's `StyleTable` and
+  `GraphemeTable`, collected by **mark-and-sweep** when a table passes a
+  threshold or fills up. The sweep only scans the two screens
+  (~2 × lines × cols cells), so `print` never touches refcounts.
+- **Scrollback pages** are immutable once written: each page owns a
+  deduplicated style and grapheme list, and ids are remapped when a row is
+  copied in. Recycling the page frees them all at once, so no refcounts.
+- `Term::for_each_dirty_row` hands out `(row, &[Cell], &[Style], &Graphemes)`
+  so the snapshot resolves colors without knowing where a row came from. It
+  takes `&mut self` (for the decompression cache; the UI already holds the lock).
+- Clustering in `print`: zero-width chars (combining), ZWJ + next char,
+  VS15/VS16 (VS16 widens to 2), regional-indicator pairs and skin-tone
+  modifiers join the previous cell. Phase 1 renders the base codepoint; the
+  full cluster is kept for copy.
+
+### Paged scrollback
+- `PagePool`: 64 KiB pages, recycled; keeps at most ~4 free pages and gives
+  the rest back to the allocator (memory is returned after `clear` / ED 3).
+- Stores **logical lines** (soft-wrapped rows joined), not physical rows. Each
+  page caches how many physical rows its lines take at the current width, so
+  reflowing the scrollback means recounting, not copying cells.
+- **Hot:** the newest ~2k lines as trimmed cells (per-line header: offset,
+  length, width).
+- **Cold:** once the hot part passes the threshold, its oldest page is
+  compressed to UTF-8 + `(len varint, style varint)` runs + a per-line header
+  (chars, width, has-wide flag). Decompressed on demand into a reused 1–2 page
+  cache (no allocations in steady state). Compression runs on the PTY reader
+  thread under the lock (tens of µs per page).
+- Estimate for a 60 chars/line corpus: cold ~98k × ~70 B ≈ 7 MB + hot ~1 MB +
+  overhead ≈ 8–9 MB, under the 15 MB budget.
+
+### Reflow
+- The primary screen rewraps logical lines (including the tail that continues
+  from the scrollback) and follows the cursor. The alt screen is not reflowed
+  (like Alacritty / Windows Terminal). `display_offset` stays anchored to the
+  same logical line.
+- ConPTY repaints the screen after a resize, so the own reflow matters mostly
+  for the scrollback. Check live that pwsh does not end up double-wrapped.
+
+### Selection and clipboard
+- `Selection { anchor, head, kind: Simple | Word | Line | Block }` in
+  `brizna-term`, in absolute line coordinates (a monotonic line counter) so it
+  survives scrolling; dropped when its line is evicted or the active screen
+  changes.
+- Click + drag, double click (word), triple click (line), Alt + drag (block),
+  Shift + click extends; auto-scroll when dragging outside the window.
+- Copied text joins soft-wrapped lines, trims trailing blanks, expands
+  graphemes and uses `\r\n` between lines.
+- Keys (Windows Terminal style): Ctrl+Shift+C / Ctrl+Shift+V always; Ctrl+C
+  copies when there is a selection (otherwise sends `^C`); Ctrl+V pastes;
+  right click pastes.
+- Paste: bracketed paste when enabled (embedded `ESC[201~` filtered out),
+  `\r\n` → `\r`.
+- OSC 52: `Term` decodes base64 (own decoder, 1 MiB cap) and exposes
+  `take_clipboard_write()`; the UI applies it while drawing. Reads (`?`) are
+  ignored.
+
+### Mouse reporting
+- Modes 1000/1002/1003, X10 and SGR (1006) encodings, wheel as buttons 64/65
+  while a mouse mode is on; Shift forces local selection. Without a mouse
+  mode, the wheel keeps scrolling the scrollback (alternate scroll on the alt
+  screen).
+
+### win32-input-mode
+- Track `CSI ? 9001 h/l`. While on, encode key press **and** release as
+  `CSI Vk;Sc;Uc;Kd;Cs;Rc _`: scancode from winit's `PhysicalKeyExtScancode`,
+  VK from `MapVirtualKeyW(MAPVK_VSC_TO_VK_EX)`, `Cs` from modifiers and lock
+  keys. IME commits are sent as plain text. Otherwise the xterm encoder is used.
+
+### Config hot-reload
+- A `config-watch` thread (256 KiB stack, one per process) runs
+  `ReadDirectoryChangesW` on `%APPDATA%\brizna`, debounces ~100 ms, reparses
+  and sends `UserEvent::ConfigChanged`.
+- Applied live: font size, line height, padding, cursor shape, scrollback
+  lines. Restart required (logged): `gpu`, `shell`, window size. A parse error
+  keeps the previous config and reports it.
+
+### Milestones
+1. Phase 1 design (this section).
+2. Measure first: `cargo xtask mem-bench --scenario scrollback` generates a
+   deterministic corpus (100k lines, 40–80 chars, some SGR, 120 cols), launches
+   brizna with `APPDATA` pointing at a temp dir whose `config.toml` sets
+   `scrollback.lines = 100000` and uses xtask itself as the shell
+   (`xtask emit-corpus`), and reports Private Bytes. A twin unit test in
+   `brizna-term` checks `heap_bytes()`. Record the `VecDeque` baseline.
+3. Screen style GC, `GraphemeTable` and clustering in `print`.
+4. `PagePool` + paged scrollback of logical lines (hot only).
+5. Reflow on resize.
+6. Cold-page compression + decompression cache → **100k lines < 15 MB gate**.
+7. Selection, selection rendering, copy/paste, OSC 52.
+8. Mouse reporting.
+9. win32-input-mode.
+10. Config hot-reload.
+11. vttest round and results in *Status*.
+
+### Phase 1 gate
+- `cargo xtask mem-bench`: idle still < 35 MB; `--scenario scrollback`
+  < 15 MB, plus Private Bytes after `clear` to confirm memory comes back.
+- vttest (through `wsl vttest` as the shell): "reasonable" means menus 1
+  (cursor movement), 2 (screen features), 3 (charsets, partial), 6 (DA/DSR
+  reports) and 8 (VT102 insert/delete) pass; known failures are documented
+  (some come from ConPTY, not brizna).
+- 0 allocations per frame in steady state, including scrolling through the
+  cold part with a warm cache.
 
 ## Performance
 
@@ -120,10 +235,9 @@ ConPTY + pwsh spawn), first present ~30 ms.
 
 - **100k-line scrollback budget (< 15 MB).** That is ~150 B per line, i.e.
   ~18 cells of 8 B. Real output averages 40–80 non-blank chars per line
-  (320–640 B), so the uncompressed paged grid alone will likely land at
-  30–60 MB. Meeting the Phase 1 gate probably requires pulling cold-page
-  compression (planned for Phase 4) forward into Phase 1, or measuring the
-  gate on a defined corpus. Decide when Phase 1 starts.
+  (320–640 B), so the uncompressed paged grid alone would land at 30–60 MB.
+  *Resolved (2026-11-18):* cold-page compression moves from Phase 4 into
+  Phase 1 (see *Phase 1 design*).
 - First-frame time sits at the budget edge; candidates: create the device
   before the window (adapter + device don't need an HWND), defer atlas
   creation until the first glyph.
