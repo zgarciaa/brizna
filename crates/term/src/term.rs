@@ -7,11 +7,14 @@
 //! (16/256/truecolor, underline styles), DSR/DA, tab stops, the DEC special
 //! graphics charset, the window title via OSC 0/2 and grapheme clusters
 //! (zero-width codepoints join the previous cell, see `grapheme.rs`).
-//! Pending for Phase 1: reflow, OSC 52, mouse and selection.
+//! On resize the primary screen is rewrapped (`reflow.rs`) and the
+//! scrollback laid out again at the new width.
+//! Pending for Phase 1: OSC 52, mouse and selection.
 
 use crate::cell::{Cell, GRAPHEME, SPACER, WIDE};
 use crate::grapheme::{GraphemeTable, MAX_CLUSTER_BYTES};
 use crate::grid::{Row, Screen};
+use crate::reflow::{self, CursorPos};
 use crate::scrollback::Scrollback;
 use crate::style::{Attrs, Color, Style, StyleId, StyleTable};
 use crate::tables::Tables;
@@ -142,7 +145,7 @@ impl Term {
             s: State {
                 screens: [Screen::new(cols, lines), Screen::new(cols, lines)],
                 alt: false,
-                scrollback: Scrollback::new(scrollback_lines),
+                scrollback: Scrollback::new(scrollback_lines, cols),
                 cursor: Cursor::default(),
                 saved: [None, None],
                 style: Style::default(),
@@ -299,52 +302,95 @@ impl Term {
         self.s.view_offset()
     }
 
-    /// Resizes the grid. Phase 0: no reflow (ConPTY repaints the screen after
-    /// a resize). When shrinking, just enough top rows are moved into the
-    /// scrollback to keep the cursor visible.
+    /// Resizes the grid. The primary screen is rewrapped at the new width
+    /// together with the scrollback line its first row continues, following
+    /// its cursor; rows that no longer fit above it go to the scrollback,
+    /// which is laid out again at the new width. The view stays on the same
+    /// scrollback row. The alternate screen is cut or padded, not rewrapped.
     pub fn resize(&mut self, cols: usize, lines: usize) {
         let (cols, lines) = (cols.max(1), lines.max(1));
         let s = &mut self.s;
         if cols == s.cols && lines == s.lines {
             return;
         }
-        let State { screens, scrollback, cursor, alt, saved, styles, graphemes, .. } = s;
-        for (i, scr) in screens.iter_mut().enumerate() {
-            scr.set_cols(cols);
-            let old = scr.lines();
-            if lines < old {
-                let active = (i == 1) == *alt;
-                if active {
-                    let from_top = (cursor.row + 1).saturating_sub(lines).min(old - lines);
-                    for _ in 0..from_top {
-                        let r = scr.remove_top();
-                        if i == 0 {
-                            scrollback.push(&r.cells, r.wrapped, Tables::new(styles, graphemes));
-                        }
-                    }
-                    cursor.row -= from_top;
-                }
-                scr.truncate(lines);
-            } else {
-                for _ in old..lines {
-                    scr.push_bottom(Row::new(cols));
-                }
-            }
-            scr.mark_all();
+
+        // Scrollback first, remembering the row at the top of the view.
+        let sb = &mut s.scrollback;
+        let anchor = (s.display_offset > 0).then(|| sb.anchor(sb.len() - s.display_offset)).flatten();
+        sb.set_width(cols);
+        let mut offset = anchor.map(|a| sb.len() - sb.find(a).unwrap_or(0));
+
+        // Primary screen.
+        let mut head = Vec::new();
+        let popped = sb.pop_wrapped_tail(&mut head, &mut s.styles, &mut s.graphemes);
+        // Rows popped from below the view keep it in place; a view inside
+        // them goes back to the bottom.
+        offset = offset.and_then(|o| o.checked_sub(popped)).filter(|&o| o > 0);
+        let follow: Option<CursorPos> = if s.alt {
+            s.saved[0].map(|sc| (sc.cursor.row, sc.cursor.col, sc.cursor.pending_wrap))
+        } else {
+            Some((s.cursor.row, s.cursor.col, s.cursor.pending_wrap))
+        };
+        let primary = &mut s.screens[0];
+        let out = reflow::rewrap(&mut primary.rows, &head, follow, cols, lines);
+        primary.reset_layout(cols);
+        for row in &out.overflow {
+            sb.push(&row.cells, row.wrapped, Tables::new(&s.styles, &s.graphemes));
         }
-        for sc in saved.iter_mut().flatten() {
-            sc.cursor.row = sc.cursor.row.min(lines - 1);
-            sc.cursor.col = sc.cursor.col.min(cols - 1);
+        s.display_offset = offset.map_or(0, |o| (o + out.overflow.len()).min(sb.len()));
+        let placed = out.cursor.map(|(row, col, pending_wrap)| Cursor { row, col, pending_wrap });
+
+        // Alternate screen: just enough top rows are dropped to keep its
+        // cursor visible.
+        let alt = &mut s.screens[1];
+        alt.set_cols(cols);
+        let old = alt.lines();
+        if lines < old {
+            if s.alt {
+                let from_top = (s.cursor.row + 1).saturating_sub(lines).min(old - lines);
+                for _ in 0..from_top {
+                    alt.remove_top();
+                }
+                s.cursor.row -= from_top;
+            }
+            alt.truncate(lines);
+        } else {
+            for _ in old..lines {
+                alt.push_bottom(Row::new(cols));
+            }
+        }
+        alt.mark_all();
+
+        if s.alt {
+            if let (Some(sc), Some(c)) = (&mut s.saved[0], placed) {
+                sc.cursor = c;
+            }
+            s.cursor.pending_wrap = false;
+        } else if let Some(c) = placed {
+            s.cursor = c;
+        }
+        let clamp = |c: &mut Cursor| {
+            c.row = c.row.min(lines - 1);
+            if c.col >= cols {
+                c.col = cols - 1;
+                c.pending_wrap = false;
+            }
+        };
+        clamp(&mut s.cursor);
+        for (i, sc) in s.saved.iter_mut().enumerate() {
+            if let Some(sc) = sc {
+                // The primary's own save (DECSC) is not followed by the rewrap.
+                if !(i == 0 && s.alt) {
+                    sc.cursor.pending_wrap = false;
+                }
+                clamp(&mut sc.cursor);
+            }
         }
         s.cols = cols;
         s.lines = lines;
         s.top = 0;
         s.bottom = lines - 1;
-        s.cursor.row = s.cursor.row.min(lines - 1);
-        s.cursor.col = s.cursor.col.min(cols - 1);
-        s.cursor.pending_wrap = false;
         s.tabs = default_tabs(cols);
-        s.display_offset = s.display_offset.min(s.scrollback.len());
         s.full_damage = true;
     }
 }
@@ -488,6 +534,14 @@ impl State {
         }
     }
 
+    /// The primary screen's first row no longer continues the newest
+    /// scrollback line (it was erased or moved).
+    fn break_scrollback_link(&mut self) {
+        if !self.alt {
+            self.scrollback.end_line();
+        }
+    }
+
     fn scroll_up(&mut self, n: usize) {
         let to_scrollback = !self.alt && self.top == 0;
         self.scroll_region_up(self.top, self.bottom, n, to_scrollback);
@@ -505,6 +559,9 @@ impl State {
             return;
         }
         let blank = self.blank();
+        if start == 0 && !to_scrollback {
+            self.break_scrollback_link();
+        }
         if to_scrollback {
             for i in 0..n {
                 let row = &self.screens[0].rows[start + i];
@@ -529,6 +586,9 @@ impl State {
         if n == 0 {
             return;
         }
+        if start == 0 {
+            self.break_scrollback_link();
+        }
         let blank = self.blank();
         let scr = self.scr();
         scr.rows[start..=end].rotate_right(n);
@@ -546,6 +606,9 @@ impl State {
     }
 
     fn clear_cells(&mut self, row: usize, from: usize, to: usize) {
+        if row == 0 && from == 0 {
+            self.break_scrollback_link();
+        }
         let blank = self.blank();
         let scr = self.scr();
         let cells = &mut scr.rows[row].cells;
@@ -839,7 +902,7 @@ fn ext_color<'a>(g: &[u16], it: &mut impl Iterator<Item = &'a [u16]>) -> Option<
 /// Before overwriting `cells[from..to]`, clears the orphaned halves of wide
 /// characters split by either edge.
 fn fix_wide_edges(cells: &mut [Cell], from: usize, to: usize) {
-    if from < cells.len() && cells[from].is_spacer() && from > 0 {
+    if from < cells.len() && cells[from].is_spacer() && from > 0 && cells[from - 1].is_wide() {
         cells[from - 1] = Cell::blank(cells[from - 1].style());
     }
     if to > 0 && to <= cells.len() && cells[to - 1].is_wide() && to < cells.len() {
@@ -902,8 +965,11 @@ impl Perform for State {
                 return;
             }
             if self.modes.autowrap {
+                // Leave a pad in the last column (see `reflow.rs`).
                 let (r, c0) = (self.cursor.row, self.cursor.col);
                 self.clear_cells(r, c0, c0 + 1);
+                let cell = &mut self.scr().rows[r].cells[c0];
+                *cell = cell.with_flags(SPACER);
                 self.wrap();
             } else {
                 self.cursor.col = cols - 2;
@@ -1402,6 +1468,144 @@ mod tests {
         t.resize(4, 5);
         assert_eq!(t.lines(), 5);
         assert_eq!(t.cols(), 4);
+    }
+
+    fn screen(t: &Term) -> Vec<String> {
+        (0..t.lines()).map(|r| row_text(t, r)).collect()
+    }
+
+    fn sb_all(t: &Term) -> Vec<String> {
+        (0..t.scrollback_len()).map(|i| sb_text(t, i)).collect()
+    }
+
+    #[test]
+    fn resize_rewraps_the_primary_screen() {
+        let mut t = Term::new(8, 3, 100);
+        t.advance(b"abcdefgh12\r\nxy");
+        t.resize(4, 3);
+        // Four rows now: the top one goes to the scrollback.
+        assert_eq!(sb_all(&t), ["abcd"]);
+        assert_eq!(screen(&t), ["efgh", "12", "xy"]);
+        assert_eq!(t.cursor(), Some((2, 2)));
+        // Widening joins it back, including the part in the scrollback.
+        t.resize(8, 3);
+        assert_eq!(t.scrollback_len(), 0);
+        assert_eq!(screen(&t), ["abcdefgh", "12", "xy"]);
+        assert_eq!(t.cursor(), Some((2, 2)));
+        t.advance(b"z");
+        assert_eq!(row_text(&t, 2), "xyz");
+    }
+
+    #[test]
+    fn resize_keeps_the_cursor_after_a_full_row_wrapping() {
+        let mut t = Term::new(8, 2, 0);
+        t.advance(b"abcd");
+        t.resize(4, 2);
+        assert_eq!(t.cursor(), Some((0, 3)));
+        // The next char goes to the next row, not over the 'd'.
+        t.advance(b"e");
+        assert_eq!(screen(&t), ["abcd", "e"]);
+    }
+
+    #[test]
+    fn resize_keeps_the_view_on_the_same_line() {
+        let mut t = Term::new(4, 2, 100);
+        t.advance(b"aaaabbbb\r\nc\r\nd\r\ne\r\nf");
+        assert_eq!(sb_all(&t), ["aaaa", "bbbb", "c", "d"]);
+        t.scroll_display(3);
+        t.resize(8, 2);
+        let mut top = String::new();
+        t.for_each_dirty_row(|r, cells, tables| {
+            if r == 0 {
+                cells.iter().for_each(|&c| tables.push_text(c, &mut top));
+            }
+        });
+        assert_eq!(top, "aaaabbbb");
+    }
+
+    #[test]
+    fn alt_screen_is_cut_while_the_primary_is_rewrapped() {
+        let mut t = Term::new(6, 3, 100);
+        t.advance(b"abcdefgh\x1b[?1049h\x1b[H123456");
+        t.resize(3, 3);
+        assert_eq!(row_text(&t, 0), "123");
+        t.advance(b"\x1b[?1049l");
+        assert_eq!(screen(&t), ["abc", "def", "gh"]);
+        assert_eq!(t.cursor(), Some((2, 2)));
+    }
+
+    #[test]
+    fn erasing_the_screen_ends_the_line_in_the_scrollback() {
+        let mut t = Term::new(4, 2, 100);
+        t.advance(b"abcdefghij");
+        assert_eq!(sb_all(&t), ["abcd"]);
+        t.advance(b"\x1b[2J\x1b[Hxy");
+        t.resize(8, 2);
+        assert_eq!(sb_all(&t), ["abcd"]);
+        assert_eq!(row_text(&t, 0), "xy");
+    }
+
+    /// Greedy layout of `line` at `cols` ('日' is wide), as rows of text.
+    fn layout(line: &str, cols: usize, out: &mut Vec<String>) {
+        let (mut row, mut used) = (String::new(), 0);
+        for c in line.chars() {
+            let w = if c == '日' { 2 } else { 1 };
+            if used + w > cols && used > 0 {
+                out.push(std::mem::take(&mut row));
+                used = 0;
+            }
+            row.push(c);
+            used += w;
+        }
+        out.push(row);
+    }
+
+    #[test]
+    fn resizes_keep_every_line_laid_out_at_the_current_width() {
+        let mut rng = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let lines: Vec<String> = (0..80)
+            .map(|_| {
+                let n = next() % 40;
+                (0..n).map(|_| if next() % 5 == 0 { '日' } else { char::from(b'a' + (next() % 26) as u8) }).collect()
+            })
+            .collect();
+        let mut t = Term::new(10, 6, 10_000);
+        for l in &lines {
+            t.advance(l.as_bytes());
+            t.advance(b"\r\n");
+        }
+        for (cols, rows) in [(7, 6), (13, 4), (2, 6), (31, 9), (10, 3), (3, 6), (9, 6), (10, 6)] {
+            t.resize(cols, rows);
+            let mut want = Vec::new();
+            lines.iter().for_each(|l| layout(l, cols, &mut want));
+            want.push(String::new());
+            let (cr, cc) = t.cursor().unwrap();
+            assert_eq!(cc, 0);
+            let mut got: Vec<String> = sb_all(&t).iter().map(|s| s.trim_end().to_string()).collect();
+            got.extend((0..=cr).map(|r| row_text(&t, r)));
+            assert_eq!(got, want, "{cols}x{rows}");
+        }
+    }
+
+    #[test]
+    fn wide_char_at_the_edge_leaves_a_pad_that_reflow_drops() {
+        let mut t = Term::new(3, 2, 100);
+        t.advance("ab日".as_bytes());
+        assert!(cell(&t, 0, 2).is_spacer() && !cell(&t, 0, 1).is_wide());
+        assert_eq!(screen(&t), ["ab", "日"]);
+        t.resize(4, 2);
+        assert_eq!(screen(&t), ["ab日", ""]);
+        assert_eq!(t.cursor(), Some((0, 3)));
+        // Overwriting the pad does not erase the char before it.
+        let mut t = Term::new(3, 2, 100);
+        t.advance("ab日\x1b[1;3Hc".as_bytes());
+        assert_eq!(row_text(&t, 0), "abc");
     }
 
     #[test]

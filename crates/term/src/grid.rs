@@ -88,6 +88,14 @@ impl Screen {
         self.mark_all();
     }
 
+    /// After the rows were replaced (rewrap): adopts their width and marks
+    /// them all dirty.
+    pub fn reset_layout(&mut self, cols: usize) {
+        self.cols = cols;
+        self.dirty.clear();
+        self.dirty.resize(self.rows.len(), true);
+    }
+
     pub fn push_bottom(&mut self, row: Row) {
         self.rows.push(row);
         self.dirty.push(true);
