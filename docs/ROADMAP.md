@@ -97,3 +97,33 @@ and each tab's shell are reported separately (every Windows terminal needs them)
 - `cargo test`: cell packing, style dedup, VT behavior, reflow, OSC 133 → blocks.
 - `vttest` via WSL, `vtebench`, `dhat` (0 allocations per frame in steady state).
 - Side-by-side visual comparison with Warp.
+
+## Status
+
+### Phase 0 — done (2026-11-18)
+
+Measured with `cargo xtask mem-bench` (release, Intel UHD via the low-power
+adapter, 1000×640 logical window at 17 px Hack, pwsh 7 idle):
+
+| Metric | Result | Budget |
+|---|---|---|
+| brizna.exe Private Bytes | **9.0–9.2 MB** | < 35 MB |
+| brizna.exe Working Set | 28.4 MB (mostly shared system/driver pages) | — |
+| First frame | 126–151 ms | < 150 ms (borderline) |
+| Children (conhost + pwsh) | ~41 MB private | not budgeted |
+| Release exe size | 2.8 MB (fonts embedded) | — |
+
+Startup breakdown: window 16 ms, D3D11 device ~90 ms (overlapped with the
+ConPTY + pwsh spawn), first present ~30 ms.
+
+### Known risks
+
+- **100k-line scrollback budget (< 15 MB).** That is ~150 B per line, i.e.
+  ~18 cells of 8 B. Real output averages 40–80 non-blank chars per line
+  (320–640 B), so the uncompressed paged grid alone will likely land at
+  30–60 MB. Meeting the Phase 1 gate probably requires pulling cold-page
+  compression (planned for Phase 4) forward into Phase 1, or measuring the
+  gate on a defined corpus. Decide when Phase 1 starts.
+- First-frame time sits at the budget edge; candidates: create the device
+  before the window (adapter + device don't need an HWND), defer atlas
+  creation until the first glyph.
