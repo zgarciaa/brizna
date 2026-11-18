@@ -9,11 +9,11 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.dependencies]
-wisp-config = { path = "crates/config" }
-wisp-pty = { path = "crates/pty" }
-wisp-term = { path = "crates/term" }
-wisp-render = { path = "crates/render" }
-wisp-theme = { path = "crates/theme" }
+brizna-config = { path = "crates/config" }
+brizna-pty = { path = "crates/pty" }
+brizna-term = { path = "crates/term" }
+brizna-render = { path = "crates/render" }
+brizna-theme = { path = "crates/theme" }
 
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 windows = "0.62"

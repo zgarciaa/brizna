@@ -7,7 +7,7 @@ use serde::Deserialize;
 use std::path::PathBuf;
 
 /// Used for the config directory name.
-pub const APP_NAME: &str = "wisp";
+pub const APP_NAME: &str = "brizna";
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]

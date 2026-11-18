@@ -1,4 +1,4 @@
-# wispterm roadmap
+# brizna roadmap
 
 A native Windows terminal written in Rust with Warp's look (dark "phenomenon"
 theme, Hack font at 17 px, bar cursor, input editor at the bottom) and a hard
@@ -49,9 +49,9 @@ and each tab's shell are reported separately (every Windows terminal needs them)
 | Text | Embedded Hack + `swash` rasterizer + own atlas (`etagere`); ASCII fast path; `rustybuzz` only for complex runs |
 | Fallback | DirectWrite `IDWriteFontFallback` to pick fonts (emoji/CJK), rasterized with swash |
 | VT parser | `vte` (parser only) |
-| Grid / state | own (`wisp-term`); Alacritty and Ghostty as behavior references |
+| Grid / state | own (`brizna-term`); Alacritty and Ghostty as behavior references |
 | PTY | own ConPTY wrapper; optional WT `conpty.dll` + `OpenConsole.exe` |
-| Config | TOML at `%APPDATA%\wisp\config.toml`, `serde`, hot-reload with `notify` |
+| Config | TOML at `%APPDATA%\brizna\config.toml`, `serde`, hot-reload with `notify` |
 | Profiling | `tracing` + `tracing-tracy` (optional feature), `dhat` (optional feature) |
 
 ## Threads (one process for all windows and tabs)

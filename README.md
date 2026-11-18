@@ -1,4 +1,4 @@
-# wispterm
+# brizna
 
 A light, fast terminal for Windows, written in Rust, with Warp's look.
 
@@ -19,7 +19,7 @@ cargo run --release
 cargo xtask mem-bench
 ```
 
-Config: `%APPDATA%\wisp\config.toml`, for example:
+Config: `%APPDATA%\brizna\config.toml`, for example:
 
 ```toml
 gpu = "low-power"   # "low-power" | "high-performance" | "system"

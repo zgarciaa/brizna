@@ -1,5 +1,5 @@
 [package]
-name = "wisp-theme"
+name = "brizna-theme"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

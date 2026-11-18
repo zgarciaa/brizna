@@ -1,6 +1,6 @@
 ---
 name: vt-sequence
-description: Add or fix support for a VT/ANSI escape sequence (CSI, ESC, OSC, DEC private mode, SGR) in wispterm's `wisp-term` crate, with byte-level tests. Use when a program renders wrong in wisp, when asked to support a sequence, or when touching `crates/term/src/term.rs`.
+description: Add or fix support for a VT/ANSI escape sequence (CSI, ESC, OSC, DEC private mode, SGR) in the `brizna-term` crate, with byte-level tests. Use when a program renders wrong in brizna, when asked to support a sequence, or when touching `crates/term/src/term.rs`.
 ---
 
 # vt-sequence
@@ -34,7 +34,7 @@ description: Add or fix support for a VT/ANSI escape sequence (CSI, ESC, OSC, DE
      left half-written.
    - Erases fill with `self.blank()` (BCE: keeps the current background).
    - No allocations on hot paths (`print`, `execute`, `csi_dispatch`).
-4. `cargo test -p wisp-term`.
+4. `cargo test -p brizna-term`.
 5. If the sequence affects ConPTY interaction (input modes, DSR/DA, resize),
    also try it live: `cargo run`, then run a program that emits it (pwsh or
    WSL `printf '\e[...'`).

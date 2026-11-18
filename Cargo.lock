@@ -67,6 +67,56 @@ dependencies = [
 ]
 
 [[package]]
+name = "brizna-app"
+version = "0.1.0"
+dependencies = [
+ "brizna-config",
+ "brizna-pty",
+ "brizna-render",
+ "brizna-term",
+ "brizna-theme",
+ "parking_lot",
+ "windows",
+ "winit",
+]
+
+[[package]]
+name = "brizna-config"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "toml",
+]
+
+[[package]]
+name = "brizna-pty"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
+name = "brizna-render"
+version = "0.1.0"
+dependencies = [
+ "etagere",
+ "swash",
+ "windows",
+]
+
+[[package]]
+name = "brizna-term"
+version = "0.1.0"
+dependencies = [
+ "unicode-width",
+ "vte",
+]
+
+[[package]]
+name = "brizna-theme"
+version = "0.1.0"
+
+[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1593,56 +1643,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "wisp-app"
-version = "0.1.0"
-dependencies = [
- "parking_lot",
- "windows",
- "winit",
- "wisp-config",
- "wisp-pty",
- "wisp-render",
- "wisp-term",
- "wisp-theme",
-]
-
-[[package]]
-name = "wisp-config"
-version = "0.1.0"
-dependencies = [
- "serde",
- "toml",
-]
-
-[[package]]
-name = "wisp-pty"
-version = "0.1.0"
-dependencies = [
- "windows",
-]
-
-[[package]]
-name = "wisp-render"
-version = "0.1.0"
-dependencies = [
- "etagere",
- "swash",
- "windows",
-]
-
-[[package]]
-name = "wisp-term"
-version = "0.1.0"
-dependencies = [
- "unicode-width",
- "vte",
-]
-
-[[package]]
-name = "wisp-theme"
-version = "0.1.0"
-
-[[package]]
 name = "xkbcommon-dl"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1660,13 +1660,6 @@ name = "xkeysym"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
-
-[[package]]
-name = "xtask"
-version = "0.1.0"
-dependencies = [
- "windows",
-]
 
 [[package]]
 name = "yazi"

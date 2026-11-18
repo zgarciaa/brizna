@@ -1,6 +1,6 @@
 ---
 name: mem-bench
-description: Measure wispterm's RAM (Private Bytes / Working Set) against the project budget with `cargo xtask mem-bench`. Use after any change that can affect memory (grid, scrollback, renderer, atlas, fonts, threads, dependencies, allocator, manifest) and before committing it, or when asked how much RAM the terminal uses.
+description: Measure brizna's RAM (Private Bytes / Working Set) against the project budget with `cargo xtask mem-bench`. Use after any change that can affect memory (grid, scrollback, renderer, atlas, fonts, threads, dependencies, allocator, manifest) and before committing it, or when asked how much RAM the terminal uses.
 ---
 
 # mem-bench
@@ -11,13 +11,13 @@ benchmark, interprets it and reports it.
 ## Run
 
 ```powershell
-cargo xtask mem-bench                 # builds release, launches wisp, measures
-cargo xtask mem-bench --no-build      # reuse target\release\wisp.exe
+cargo xtask mem-bench                 # builds release, launches brizna, measures
+cargo xtask mem-bench --no-build      # reuse target\release\brizna.exe
 cargo xtask mem-bench --settle 8      # wait longer for the shell to go idle
 cargo xtask mem-bench --exe <path>    # measure another terminal for comparison
 ```
 
-The xtask launches the exe with `WISP_BENCH=1` (the app prints
+The xtask launches the exe with `BRIZNA_BENCH=1` (the app prints
 `first_frame_ms=<n>` to stderr), waits for the shell to settle, samples
 `GetProcessMemoryInfo` several times and prints the terminal process plus its
 child processes (conhost/OpenConsole, shell) separately. Exit code 1 means a
