@@ -2,6 +2,8 @@
 // the console for logs.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(feature = "alloc-count")]
+mod alloc_count;
 mod app;
 mod clipboard;
 mod config_watch;
@@ -16,6 +18,8 @@ use windows::core::HSTRING;
 
 fn main() {
     let start = std::time::Instant::now();
+    #[cfg(feature = "alloc-count")]
+    alloc_count::track_this_thread();
     if let Err(e) = app::run(start) {
         eprintln!("brizna: {e}");
         unsafe {

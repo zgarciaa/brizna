@@ -9,6 +9,10 @@ publish.workspace = true
 name = "brizna"
 path = "src/main.rs"
 
+[features]
+# Logs every frame that allocates on the UI thread (steady state must be 0).
+alloc-count = []
+
 [dependencies]
 brizna-config.workspace = true
 brizna-pty.workspace = true

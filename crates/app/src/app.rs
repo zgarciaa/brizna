@@ -210,6 +210,14 @@ impl App {
     }
 
     fn draw(&mut self, el: &ActiveEventLoop) {
+        #[cfg(feature = "alloc-count")]
+        let start = crate::alloc_count::frame_start();
+        self.draw_frame(el);
+        #[cfg(feature = "alloc-count")]
+        crate::alloc_count::frame_end(start);
+    }
+
+    fn draw_frame(&mut self, el: &ActiveEventLoop) {
         let Some(run) = self.run.as_mut() else { return };
         run.session.wakeup_pending.store(false, Ordering::Release);
         let bench = self.bench;
