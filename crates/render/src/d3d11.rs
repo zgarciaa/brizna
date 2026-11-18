@@ -158,6 +158,7 @@ impl D3D11Renderer {
                 ..Default::default()
             };
             let swapchain = factory.CreateSwapChainForHwnd(&device, hwnd, &desc, None, None)?;
+            device.cast::<IDXGIDevice1>()?.SetMaximumFrameLatency(1)?;
             let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
 
             let mut vs = None;
