@@ -434,7 +434,7 @@ Control), NumPad7 under NumLock, Ctrl+C (char 3), AltGr+Q (`@`, Alt+Control),
 the dead acute (Oem1, char 0) then `á` on A, Escape, F5, Ctrl+Shift+Left and
 Enter. PSReadLine `ReadLine` returns `uno tres` for `uno dos`, Ctrl+Backspace,
 `tres`; `aXb` for `ab`, Left, `X`; `@á`; and Ctrl+Left moves by words. A WSL
-program in raw mode reads `a ESC[A ^C ESC b á ESC[1;5D ESC[15~  DEL `
+program in raw mode reads `a ESC[A ^C ESC b á ESC[1;5D ESC[15~ \r DEL \b`
 (the last one Ctrl+Backspace), and Ctrl+V pastes UTF-8 text into PSReadLine.
 
 ### Known risks
