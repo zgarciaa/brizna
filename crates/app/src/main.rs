@@ -4,6 +4,7 @@
 
 mod app;
 mod clipboard;
+mod config_watch;
 mod input;
 mod mouse;
 mod session;

@@ -1,6 +1,7 @@
 //! Window, event loop and wiring between input, session and renderer.
 
 use crate::clipboard;
+use crate::config_watch;
 use crate::input::{Mods, encode_key, encode_paste, encode_win32, is_modifier};
 use crate::mouse::{self, Action, Button};
 use crate::session::Session;
@@ -28,6 +29,8 @@ pub enum UserEvent {
     /// New PTY output was parsed; redraw.
     Wakeup,
     ChildExited(u32),
+    /// `config.toml` changed: the reparsed config, or why it is invalid.
+    ConfigChanged(Result<Config, String>),
 }
 
 struct Running {
@@ -102,6 +105,9 @@ pub struct App {
     mouse: Mouse,
     double_click: Duration,
     error: Option<String>,
+    /// Last config problem logged; one save brings several reloads, so the
+    /// same message is not logged again.
+    config_report: String,
 }
 
 /// View cell under `pos`: the row may be outside the view (negative or
@@ -286,6 +292,76 @@ impl App {
             run.session.term.lock().mark_all_dirty();
         }
         run.window.request_redraw();
+    }
+
+    /// Applies the font (if `font`) and padding at the current scale and
+    /// fits the grid to the window again.
+    fn relayout(&mut self, font: bool) {
+        let Some(run) = self.run.as_mut() else { return };
+        let pad = (self.cfg.window.padding as f64 * run.scale).round() as f32;
+        run.frame.padding = [pad, pad];
+        if font
+            && let Err(e) = run.renderer.set_font(self.cfg.font.size * run.scale as f32, self.cfg.font.line_height)
+        {
+            eprintln!("set_font: {e}");
+        }
+        let size = run.window.inner_size();
+        self.on_resize(size);
+    }
+
+    /// Applies a reloaded config. Font, padding, cursor shape and scrollback
+    /// size change live; the GPU, the shell and the window size only apply
+    /// on the next start, so they keep their running values.
+    fn apply_config(&mut self, mut new: Config) {
+        let old = &self.cfg;
+        let mut restart = Vec::new();
+        if new.gpu != old.gpu {
+            restart.push("gpu");
+        }
+        if new.shell != old.shell {
+            restart.push("shell");
+        }
+        if (new.window.width, new.window.height) != (old.window.width, old.window.height) {
+            restart.push("window size");
+        }
+        self.report_config(if restart.is_empty() {
+            String::new()
+        } else {
+            format!("config: restart brizna to apply {}", restart.join(", "))
+        });
+        let old = &self.cfg;
+        new.gpu = old.gpu;
+        new.shell = old.shell.clone();
+        (new.window.width, new.window.height) = (old.window.width, old.window.height);
+        if new == *old {
+            return;
+        }
+        let font = new.font != old.font;
+        let padding = new.window.padding != old.window.padding;
+        let scrollback = new.scrollback.lines != old.scrollback.lines;
+        self.cfg = new;
+        let Some(run) = self.run.as_ref() else { return };
+        if scrollback {
+            run.session.term.lock().set_scrollback_lines(self.cfg.scrollback.lines);
+        }
+        if font || padding {
+            self.relayout(font);
+        } else {
+            // Cursor shape: the snapshot reads it from the config.
+            run.session.term.lock().mark_all_dirty();
+            run.window.request_redraw();
+        }
+    }
+
+    /// Logs a config message unless it is the one logged last (empty: no
+    /// problem now, so the next one is logged again).
+    fn report_config(&mut self, msg: String) {
+        if msg != self.config_report {
+            if !msg.is_empty() {
+                eprintln!("{msg}");
+            }
+            self.config_report = msg;
+        }
     }
 
     /// Copies the selection to the clipboard and clears it.
@@ -598,17 +674,9 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::RedrawRequested => self.draw(el),
             WindowEvent::Resized(size) => self.on_resize(size),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                let px = self.font_px(scale_factor);
-                let pad = self.padding_px(scale_factor);
-                let line_height = self.cfg.font.line_height;
                 if let Some(run) = self.run.as_mut() {
                     run.scale = scale_factor;
-                    run.frame.padding = [pad, pad];
-                    if let Err(e) = run.renderer.set_font(px, line_height) {
-                        eprintln!("set_font: {e}");
-                    }
-                    let size = run.window.inner_size();
-                    self.on_resize(size);
+                    self.relayout(true);
                 }
             }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
@@ -657,6 +725,11 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 el.exit();
             }
+            UserEvent::ConfigChanged(Ok(cfg)) => self.apply_config(cfg),
+            // Keep the running config until the file is valid again.
+            UserEvent::ConfigChanged(Err(e)) => {
+                self.report_config(format!("config error (keeping the previous config): {e}"));
+            }
         }
     }
 }
@@ -673,6 +746,7 @@ pub fn run(start: Instant) -> Result<(), String> {
         .with_msg_hook(win32key::hook(last_key.clone()))
         .build()
         .map_err(|e| e.to_string())?;
+    config_watch::spawn(event_loop.create_proxy());
     let mut app = App {
         cfg,
         theme: &PHENOMENON,
@@ -688,6 +762,7 @@ pub fn run(start: Instant) -> Result<(), String> {
         mouse: Mouse::default(),
         double_click: Duration::from_millis(unsafe { GetDoubleClickTime() } as u64),
         error: None,
+        config_report: String::new(),
     };
     event_loop.run_app(&mut app).map_err(|e| e.to_string())?;
     match app.error.take() {
