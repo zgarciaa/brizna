@@ -7,7 +7,9 @@ A light, fast terminal for Windows, written in Rust, with Warp's look.
 - Direct D3D11 renderer, own compact grid (8-byte cells), ConPTY.
 - Warp-style blocks and input editor (planned, Phase 3).
 
-Status: **Phase 0 done** (skeleton + measurement): 9 MB private idle, ~140 ms to first frame. See [docs/ROADMAP.md](docs/ROADMAP.md).
+Status: **Phase 1 done** (own grid and VT): 9 MB private idle, 100k scrollback
+lines in +9.5 MB, vttest menus 1, 2, 3, 6 and 8 pass. See
+[docs/ROADMAP.md](docs/ROADMAP.md) and [docs/phase-1.md](docs/phase-1.md).
 
 ## Build
 
