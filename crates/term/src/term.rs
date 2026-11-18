@@ -65,6 +65,8 @@ pub struct Modes {
     /// win32-input-mode (`CSI ? 9001 h`, Windows Terminal): keys go as
     /// `CSI Vk;Sc;Uc;Kd;Cs;Rc _`. ConPTY turns it on at startup.
     pub win32_input: bool,
+    /// DECSCNM (`CSI ? 5 h`): the whole screen is drawn in reverse video.
+    pub reverse_screen: bool,
 }
 
 impl Default for Modes {
@@ -83,6 +85,7 @@ impl Default for Modes {
             sgr_mouse: false,
             sync_output: false,
             win32_input: false,
+            reverse_screen: false,
         }
     }
 }
@@ -808,6 +811,12 @@ impl State {
     fn set_private_mode(&mut self, mode: u16, on: bool) {
         match mode {
             1 => self.modes.app_cursor = on,
+            5 => {
+                if self.modes.reverse_screen != on {
+                    self.modes.reverse_screen = on;
+                    self.full_damage = true;
+                }
+            }
             6 => {
                 self.modes.origin = on;
                 self.goto(0, 0);
@@ -1377,6 +1386,32 @@ mod tests {
         assert!(!t.modes().win32_input);
         t.advance(b"\x1b[?9001h\x1bc");
         assert!(!t.modes().win32_input);
+    }
+
+    #[test]
+    fn reverse_screen_mode() {
+        let mut t = Term::new(10, 3, 100);
+        assert!(!t.modes().reverse_screen);
+        t.clear_damage();
+        t.advance(b"\x1b[?5h");
+        assert!(t.modes().reverse_screen);
+        // Every row changes colors, so the whole view is redrawn.
+        let mut dirty = 0;
+        t.for_each_dirty_row(|_, _, _| dirty += 1);
+        assert_eq!(dirty, 3);
+        t.clear_damage();
+        // Setting it again changes nothing.
+        t.advance(b"\x1b[?5h");
+        let mut dirty = 0;
+        t.for_each_dirty_row(|_, _, _| dirty += 1);
+        assert_eq!(dirty, 0);
+        // It survives the alt screen and goes away on reset or RIS.
+        t.advance(b"\x1b[?1049h\x1b[?1049l");
+        assert!(t.modes().reverse_screen);
+        t.advance(b"\x1b[?5l");
+        assert!(!t.modes().reverse_screen);
+        t.advance(b"\x1b[?5h\x1bc");
+        assert!(!t.modes().reverse_screen);
     }
 
     #[test]
