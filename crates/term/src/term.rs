@@ -8,18 +8,24 @@
 //! graphics charset, the window title via OSC 0/2 and grapheme clusters
 //! (zero-width codepoints join the previous cell, see `grapheme.rs`).
 //! On resize the primary screen is rewrapped (`reflow.rs`) and the
-//! scrollback laid out again at the new width.
-//! Pending for Phase 1: OSC 52, mouse and selection.
+//! scrollback laid out again at the new width. Text selection lives in
+//! `selection.rs`; OSC 52 clipboard writes are taken out of the byte stream
+//! before the parser (`osc52.rs`).
+//! Pending for Phase 1: mouse reporting.
 
 use crate::cell::{Cell, GRAPHEME, SPACER, WIDE};
 use crate::grapheme::{GraphemeTable, MAX_CLUSTER_BYTES};
 use crate::grid::{Row, Screen};
+use crate::osc52::Osc52;
 use crate::reflow::{self, CursorPos};
 use crate::scrollback::Scrollback;
 use crate::style::{Attrs, Color, Style, StyleId, StyleTable};
 use crate::tables::Tables;
 use unicode_width::UnicodeWidthChar;
 use vte::{Params, Perform};
+
+mod selection;
+pub use selection::{SelectionKind, SelectionView, Side};
 
 /// Cursor shape requested by the application (DECSCUSR).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -101,6 +107,7 @@ struct SavedCursor {
 
 pub struct Term {
     parser: vte::Parser,
+    osc52: Osc52,
     s: State,
 }
 
@@ -128,6 +135,10 @@ struct State {
     title: Option<String>,
     responses: Vec<u8>,
     display_offset: usize,
+    /// Absolute line of the screen's first row: rows pushed into the
+    /// scrollback so far (see `selection.rs`). Never below its length.
+    top_line: u64,
+    selection: Option<selection::Selection>,
     full_damage: bool,
     cols: usize,
     lines: usize,
@@ -142,6 +153,7 @@ impl Term {
         let (cols, lines) = (cols.max(1), lines.max(1));
         Self {
             parser: vte::Parser::new(),
+            osc52: Osc52::new(),
             s: State {
                 screens: [Screen::new(cols, lines), Screen::new(cols, lines)],
                 alt: false,
@@ -164,6 +176,8 @@ impl Term {
                 title: None,
                 responses: Vec::new(),
                 display_offset: 0,
+                top_line: 0,
+                selection: None,
                 full_damage: true,
                 cols,
                 lines,
@@ -173,7 +187,14 @@ impl Term {
 
     /// Feeds PTY output bytes.
     pub fn advance(&mut self, bytes: &[u8]) {
-        self.parser.advance(&mut self.s, bytes);
+        let Term { parser, osc52, s } = self;
+        osc52.feed(bytes, |b| parser.advance(s, b));
+    }
+
+    /// Text the application asked to put on the clipboard (OSC 52), if
+    /// any since the last call; only the newest write is kept.
+    pub fn take_clipboard_write(&mut self) -> Option<String> {
+        self.osc52.take()
     }
 
     pub fn cols(&self) -> usize {
@@ -316,6 +337,8 @@ impl Term {
         if cols == s.cols && lines == s.lines {
             return;
         }
+        // Rows are laid out again: selected coordinates would not hold.
+        s.drop_selection();
 
         // Scrollback first, remembering the row at the top of the view.
         let sb = &mut s.scrollback;
@@ -341,6 +364,7 @@ impl Term {
             sb.push(&row.cells, row.wrapped, Tables::new(&s.styles, &s.graphemes));
         }
         s.display_offset = offset.map_or(0, |o| (o + out.overflow.len()).min(sb.len()));
+        s.top_line = (s.top_line + out.overflow.len() as u64).max(sb.len() as u64);
         let placed = out.cursor.map(|(row, col, pending_wrap)| Cursor { row, col, pending_wrap });
 
         // Alternate screen: just enough top rows are dropped to keep its
@@ -569,12 +593,14 @@ impl State {
             for i in 0..n {
                 let row = &self.screens[0].rows[start + i];
                 self.scrollback.push(&row.cells, row.wrapped, Tables::new(&self.styles, &self.graphemes));
+                self.top_line += 1;
                 if self.display_offset > 0 {
                     // Keep the content the user is looking at in place.
                     self.display_offset = (self.display_offset + 1).min(self.scrollback.len());
                     self.full_damage = true;
                 }
             }
+            self.check_selection();
         }
         let scr = self.scr();
         scr.rows[start..=end].rotate_left(n);
@@ -716,6 +742,7 @@ impl State {
         if save {
             self.save_cursor();
         }
+        self.drop_selection();
         self.alt = true;
         if clear {
             self.screens[1].clear_all(Cell::EMPTY);
@@ -730,6 +757,7 @@ impl State {
         if clear {
             self.screens[1].clear_all(Cell::EMPTY);
         }
+        self.drop_selection();
         self.alt = false;
         if restore {
             self.restore_cursor();
@@ -742,6 +770,7 @@ impl State {
         self.screens = [Screen::new(cols, lines), Screen::new(cols, lines)];
         self.alt = false;
         self.scrollback.clear();
+        self.drop_selection();
         self.cursor = Cursor::default();
         self.saved = [None, None];
         self.styles = StyleTable::new();
@@ -1090,8 +1119,12 @@ impl Perform for State {
                         self.clear_rows(0, row);
                         self.clear_cells(row, 0, col + 1);
                     }
-                    2 => self.clear_rows(0, lines),
+                    2 => {
+                        self.drop_selection();
+                        self.clear_rows(0, lines);
+                    }
                     3 => {
+                        self.drop_selection();
                         self.scrollback.clear();
                         self.display_offset = 0;
                         self.full_damage = true;
@@ -1245,7 +1278,8 @@ impl Perform for State {
             [b"0" | b"2", rest @ ..] if !rest.is_empty() => {
                 self.title = Some(String::from_utf8_lossy(&rest.join(&b';')).into_owned());
             }
-            // OSC 7 (cwd), 8 (hyperlinks), 52 (clipboard), 133 (blocks): Phases 1 and 3.
+            // OSC 52 never gets here (see `osc52.rs`).
+            // OSC 7 (cwd), 8 (hyperlinks), 133 (blocks): Phase 3.
             _ => {}
         }
     }
@@ -1779,5 +1813,29 @@ mod tests {
         }
         assert!(t.s.graphemes.len() <= 64, "{} live clusters", t.s.graphemes.len());
         assert_eq!(t.tables().cluster(cell(&t, 0, 0)), cluster(1999));
+    }
+
+    #[test]
+    fn osc52_sets_the_clipboard_and_parsing_goes_on() {
+        let mut t = Term::new(10, 2, 0);
+        // An unterminated title is ended by the OSC 52 that follows it.
+        t.advance(b"a\x1b]0;ti\x1b]52;c;aGVs");
+        t.advance(b"bG8=\x1b\\b\x1b[31mc");
+        assert_eq!(t.take_clipboard_write().as_deref(), Some("hello"));
+        assert_eq!(t.take_clipboard_write(), None);
+        assert_eq!(t.take_title().as_deref(), Some("ti"));
+        assert_eq!(row_text(&t, 0), "abc");
+        assert_eq!(t.styles().get(cell(&t, 0, 2).style()).fg, Color::Indexed(1));
+    }
+
+    #[test]
+    fn osc52_query_is_ignored() {
+        let mut t = Term::new(10, 2, 0);
+        t.advance(b"\x1b]52;c;?\x07x");
+        assert_eq!(t.take_clipboard_write(), None);
+        let mut out = Vec::new();
+        t.take_responses(&mut out);
+        assert!(out.is_empty());
+        assert_eq!(row_text(&t, 0), "x");
     }
 }

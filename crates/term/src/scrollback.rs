@@ -980,12 +980,19 @@ impl Scrollback {
     /// The slice may be shorter than the width (trailing cells are empty).
     /// Takes `&mut self` to decode a cold page into the cache.
     pub fn row(&mut self, idx: usize) -> Option<(&[Cell], Tables<'_>)> {
+        self.row_wrapped(idx).map(|(cells, tables, _)| (cells, tables))
+    }
+
+    /// Like `row`, plus whether the row's line continues on the next row
+    /// (the newest row's line may continue on the screen).
+    pub fn row_wrapped(&mut self, idx: usize) -> Option<(&[Cell], Tables<'_>, bool)> {
         let (pi, si, j) = self.locate(idx)?;
         let cols = self.cols;
         let p = self.view(pi);
         let s = p.seg(si);
         let cells = p.cells(s);
-        Some((&cells[s.row(cells, j, cols)], p.tables()))
+        let wrapped = j + 1 < s.rows as usize || s.wrapped;
+        Some((&cells[s.row(cells, j, cols)], p.tables(), wrapped))
     }
 
     /// Visits up to `count` rows starting at `start` (`0` = the oldest), in
