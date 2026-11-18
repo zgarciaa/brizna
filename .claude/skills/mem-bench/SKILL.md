@@ -26,7 +26,8 @@ first, then lets the shell print the deterministic corpus
 its scrollback stats to stderr on `bench:*` titles), measures again, clears
 screen + scrollback and measures a third time. The budget is the Private
 Bytes delta over idle; "memory returned" checks the post-clear value. The
-unit-level twin is the ignored test `corpus::tests::scrollback_100k_lines_budget`.
+unit-level twin is `corpus::tests::scrollback_100k_lines_budget` (runs with
+`cargo test`; add `--release budget -- --nocapture` to see its numbers).
 
 The xtask launches the exe with `BRIZNA_BENCH=1` (the app prints
 `first_frame_ms=<n>` to stderr), waits for the shell to settle, samples

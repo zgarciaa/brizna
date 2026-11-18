@@ -129,15 +129,25 @@ grapheme shaping with `rustybuzz`, font/emoji fallback, sampled theme.
   out on its own (a short row at the split after a resize).
 - An empty last row of a wrapped line becomes a line of its own, so it does
   not vanish into the line it follows.
-- **Hot:** the newest ~2k lines as trimmed cells (per-line header: offset,
-  length, width).
-- **Cold:** once the hot part passes the threshold, its oldest page is
-  compressed to UTF-8 + `(len varint, style varint)` runs + a per-line header
-  (chars, width, has-wide flag). Decompressed on demand into a reused 1–2 page
-  cache (no allocations in steady state). Compression runs on the PTY reader
-  thread under the lock (tens of µs per page).
+- **Hot:** the newest pages holding at least 2048 rows (`HOT_ROWS`) keep
+  their cells as above.
+- **Cold:** when a page is opened, the hot pages that left that window are
+  compressed in place: the live segment headers (8 B each, unchanged), then
+  per segment `(len, attr)` varint runs, plus the chars as UTF-8 (a space
+  for empty cells). `attr` packs `wide | grapheme | style | link`; a wide
+  char stands for its spacer, and a grapheme cell is a run of its own whose
+  `len` counts its cluster's chars. The page keeps its style list and row
+  counts, so rows are located, and recounted on a resize when no segment is
+  wide, without decoding. A cell that would not decode back to itself (a
+  lone spacer, say) keeps the page hot.
+- Reads decode a whole cold page into a two-slot LRU cache of hot pages,
+  reused across decodes (no allocations once warm). Evicting from the
+  oldest cold page, or writing to one after the hot pages were popped,
+  *thaws* it into a hot page; an oldest page whose rows all go is dropped
+  without decoding. Compression runs on the PTY reader thread under the
+  lock.
 - Estimate for a 60 chars/line corpus: cold ~98k × ~70 B ≈ 7 MB + hot ~1 MB +
-  overhead ≈ 8–9 MB, under the 15 MB budget.
+  overhead ≈ 8–9 MB, under the 15 MB budget. Measured: 8.5 MB (89 B/line).
 
 ### Reflow
 - **Scrollback:** `set_width` recounts every segment's rows; no cell is
@@ -295,9 +305,28 @@ First frame measured 200–250 ms on this run, but the milestone 4 build
 measures the same today (D3D11 device ~200 ms), so it is the machine state,
 not this change.
 
-The unit-level twin is `corpus::tests::scrollback_100k_lines_budget`
-(`cargo test -p brizna-term --release -- --ignored --nocapture`), ignored
-until cold-page compression lands.
+Cold-page compression (milestone 6, 2026-11-18), same scenario:
+
+| Metric | Result | Budget |
+|---|---|---|
+| Private Bytes added by the scrollback | **11.5 MB** (−39.5 MB) | < 15 MB — **PASS** |
+| `Term` heap accounting | 8.47 MB (88.8 B/line) | — |
+| Private Bytes after `clear` | 2.7 MB above idle | ~0 |
+| Ingest through ConPTY | 1.7 s, 99 964 lines kept | — |
+| Idle (1 window, pwsh) | 9.0 MB private | < 35 MB |
+
+The ~3 MB between the heap accounting and Private Bytes is allocator
+overhead for ~750 small per-page buffers. The post-`clear` residue is the
+same fixed amount as before (still to be found before the Phase 1 gate).
+First frame 167–197 ms, the same machine state as milestone 5.
+
+The unit-level twin is `corpus::tests::scrollback_100k_lines_budget`; it
+runs with `cargo test` (numbers with
+`cargo test -p brizna-term --release budget -- --nocapture`). A randomized
+test checks every row of a scrollback compressing all but its newest page
+against one that never compresses, through pushes, evictions and 8
+resizes; another counts allocations while scrolling through cold pages
+(zero with a warm cache).
 
 ### Known risks
 
@@ -305,7 +334,7 @@ until cold-page compression lands.
   ~18 cells of 8 B. Real output averages 40–80 non-blank chars per line
   (320–640 B), so the uncompressed paged grid alone would land at 30–60 MB.
   *Resolved (2026-11-18):* cold-page compression moves from Phase 4 into
-  Phase 1 (see *Phase 1 design*).
+  Phase 1 (see *Phase 1 design*); measured 11.5 MB in milestone 6.
 - First-frame time sits at the budget edge; candidates: create the device
   before the window (adapter + device don't need an HWND), defer atlas
   creation until the first glyph.
