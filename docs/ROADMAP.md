@@ -1,0 +1,99 @@
+# wispterm roadmap
+
+A native Windows terminal written in Rust with Warp's look (dark "phenomenon"
+theme, Hack font at 17 px, bar cursor, input editor at the bottom) and a hard
+focus on **performance and low RAM**.
+
+## RAM budget (a requirement, not a goal)
+
+Measured as **Private Bytes** of the terminal process. `OpenConsole`/`conhost`
+and each tab's shell are reported separately (every Windows terminal needs them).
+
+| Scenario | Target | Reference |
+|---|---|---|
+| 1 window, 1 tab, idle | **< 35 MB** | Warp: hundreds of MB · Windows Terminal: ~60–90 MB |
+| Each extra tab (empty scrollback) | **< 3 MB** | |
+| 100k scrollback lines × 120 cols (typical text) | **< 15 MB** | `alacritty_terminal` would use ~290 MB (24 B/cell) |
+| After closing tabs or `clear` | memory **is returned** | |
+
+### Where the savings come from
+1. **Own compact grid.** 8-byte cell packed in a `u64`: codepoint 21 bits +
+   flags 3 bits + `style_id` 16 bits + `link_id` 16 bits. Styles are
+   deduplicated in a refcounted per-page table; grapheme clusters live in a
+   side table.
+2. **Paged scrollback.** Fixed 64 KiB pages in a ring, recycled through a pool.
+   Rows are stored without trailing empty cells.
+3. **Compressed cold scrollback (Phase 4).** Pages older than ~2k lines become
+   UTF-8 + style runs (~1–2 B/char), decompressed on demand.
+4. **Direct D3D11 renderer** (like Windows Terminal's AtlasEngine) instead of
+   wgpu/DX12: smaller driver footprint, HLSL precompiled with `fxc`, no naga.
+   Behind a `Renderer` trait.
+5. **2-buffer flip-model swapchain.** On minimize, free resources and call
+   `IDXGIDevice3::Trim()`.
+6. **On-demand glyph atlas:** starts as R8 512×512 and grows (LRU later). The
+   RGBA emoji atlas is only created when an emoji shows up.
+7. **Fonts:** Hack embedded in the binary (shared image pages, not private).
+   System fallback fonts are memory-mapped, never copied into a `Vec`.
+8. **Windows Segment Heap** via the manifest; no mimalloc. Zero allocations
+   per frame in steady state.
+9. **No async runtime:** plain threads (2 per tab, 256 KiB stack reserve). No
+   webview, JS, telemetry or accounts.
+10. **Hidden tabs** drop their GPU buffers; only the grid stays.
+
+## Technical decisions
+
+| Area | Choice |
+|---|---|
+| Window / events | `winit` 0.30 (custom title bar via `windows` crate in Phase 2) |
+| GPU | Direct D3D11, DXGI flip model, 2 buffers, vsync, precompiled HLSL |
+| Text | Embedded Hack + `swash` rasterizer + own atlas (`etagere`); ASCII fast path; `rustybuzz` only for complex runs |
+| Fallback | DirectWrite `IDWriteFontFallback` to pick fonts (emoji/CJK), rasterized with swash |
+| VT parser | `vte` (parser only) |
+| Grid / state | own (`wisp-term`); Alacritty and Ghostty as behavior references |
+| PTY | own ConPTY wrapper; optional WT `conpty.dll` + `OpenConsole.exe` |
+| Config | TOML at `%APPDATA%\wisp\config.toml`, `serde`, hot-reload with `notify` |
+| Profiling | `tracing` + `tracing-tracy` (optional feature), `dhat` (optional feature) |
+
+## Threads (one process for all windows and tabs)
+
+```
+ UI/render thread (main)
+   input -> keymap -> input editor | channel -> PTY writer
+   RedrawRequested -> short lock -> copy damaged rows only -> D3D11 draw -> present
+        ^ coalesced wakeup (at most 1 per frame)
+ PTY reader (1 per tab): ReadFile (reused 64 KiB buffer) -> vte -> Grid (FairMutex) -> dirty
+ PTY writer (1 per tab): channel -> WriteFile
+```
+
+## Phases
+
+- **Phase 0 — Skeleton + measurement:** winit window + D3D11, Hack from the
+  atlas, ConPTY with `pwsh`, `cargo xtask mem-bench` from day one.
+  *Gate: idle < 35 MB.*
+- **Phase 1 — Own grid and VT:** PagePool scrollback, refcounted per-page
+  styles, grapheme table, reflow, selection + clipboard (OSC 52 write-only),
+  mouse, win32-input-mode, config hot-reload. *Gate: reasonable vttest;
+  100k lines < 15 MB.*
+- **Phase 2 — Warp look:** custom title bar and tabs, sampled phenomenon theme,
+  SDF primitives, Warp metrics/padding, splits, freeing hidden-tab and
+  minimized resources, procedural box drawing.
+- **Phase 3 — Blocks + input editor:** injected shell integration (pwsh and
+  bash/zsh for WSL) emitting OSC 133/OSC 7, `BlockList`, block cards, input
+  editor (`ropey`), command palette, scrollback search.
+- **Phase 4 — Polish:** cold scrollback compression, WT OpenConsole, Tracy,
+  portable build, open-source prep (MIT/Apache-2.0).
+
+## Performance
+
+- Startup to first frame **< 150 ms**; key-to-pixel latency **≤ 1 frame**;
+  ~0% CPU when idle.
+- `vtebench` in the Alacritty/WezTerm range; `cat` of 100 MB without freezing
+  the UI.
+
+## Verification
+
+- `cargo xtask mem-bench`: launches the terminal, reads Private Bytes and
+  Working Set (`GetProcessMemoryInfo`), fails above budget.
+- `cargo test`: cell packing, style dedup, VT behavior, reflow, OSC 133 → blocks.
+- `vttest` via WSL, `vtebench`, `dhat` (0 allocations per frame in steady state).
+- Side-by-side visual comparison with Warp.

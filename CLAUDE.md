@@ -1,0 +1,64 @@
+# wispterm
+
+Native Windows terminal in Rust with Warp's look and a hard RAM budget.
+Roadmap, budget and design rationale: [docs/ROADMAP.md](docs/ROADMAP.md).
+
+## Hard rules
+
+- **RAM budget is a requirement.** Idle (1 window, 1 tab) < 35 MB Private Bytes;
+  +3 MB per extra tab; 100k scrollback lines × 120 cols < 15 MB. Any change
+  that can affect memory must be checked with the `mem-bench` skill
+  (`cargo xtask mem-bench`) before it is committed.
+- **No allocations per frame** in steady state: reuse instance buffers, frame
+  snapshots and scratch `Vec`s.
+- **No async runtime, webview, telemetry or heavy deps.** Plain threads
+  (2 per tab, 256 KiB stack reserve). Ask before adding a dependency.
+- **Windows only.** D3D11 + DXGI + ConPTY via the `windows` crate. Keep
+  backend-specific code behind the `Renderer` trait.
+- **All code comments, docs and identifiers in English.**
+- **Conventional Commits** (`feat(term): ...`, `fix(pty): ...`, `perf(render): ...`,
+  `docs: ...`, `chore: ...`, `test(term): ...`), one logical change per commit,
+  scope = crate name without the `wisp-` prefix.
+
+## Layout
+
+| Path | Package | Purpose |
+|---|---|---|
+| `crates/app` | `wisp-app` (bin `wisp`) | event loop, window, input → PTY, wiring, manifest |
+| `crates/pty` | `wisp-pty` | ConPTY spawn/read/write/resize/exit notification |
+| `crates/term` | `wisp-term` | `Cell` (u64), `StyleTable`, grid, scrollback, VT (`vte::Perform`) |
+| `crates/render` | `wisp-render` | `Renderer` trait, D3D11 backend, glyph atlas, HLSL (`fxc` in `build.rs`) |
+| `crates/theme` | `wisp-theme` | color tokens, phenomenon theme, 256-color palette |
+| `crates/config` | `wisp-config` | TOML config at `%APPDATA%\wisp\config.toml` |
+| `xtask` | `xtask` | `mem-bench` and other dev tasks |
+| `assets/fonts` | | embedded Hack TTFs (MIT/Bitstream, see `LICENSE-Hack.md`) |
+
+## Commands
+
+Rust is installed via rustup in the user profile; if `cargo` is not on PATH in a
+fresh shell, prepend `$env:USERPROFILE\.cargo\bin`.
+
+```powershell
+cargo build                     # debug build of the app (default member)
+cargo run                       # launch wisp (debug, has a console for logs)
+cargo build --release           # LTO fat, panic=abort, target-cpu=native
+cargo test --workspace          # unit tests (term, pty, theme, config, ...)
+cargo xtask mem-bench           # release build + RAM measurement vs budget
+cargo clippy --workspace --all-targets
+```
+
+`fxc.exe` (Windows SDK) is required to build `wisp-render`; `build.rs` finds it
+under `C:\Program Files (x86)\Windows Kits\10\bin\<ver>\x64` or via `FXC`.
+
+## Conventions
+
+- Terminal behavior changes in `wisp-term` come with a byte-level unit test
+  (see the `vt-sequence` skill). Use xterm's ctlseqs as the reference and
+  Alacritty/Ghostty for edge cases.
+- `Term` is shared as `Arc<parking_lot::FairMutex<Term>>`; the UI thread only
+  holds the lock to copy damaged rows. Parsing never happens on the UI thread.
+- Colors cross crate boundaries as packed RGBA `u32` (`wisp_theme::Rgba`).
+- Theme values in `crates/theme` are provisional until sampled from Warp
+  (Phase 2).
+- Git: this is a personal repo (`zgarciaa/wispterm`, private). Commits use the
+  repo-local identity; push over SSH. Create or manage the GitHub repo with `gh`.
