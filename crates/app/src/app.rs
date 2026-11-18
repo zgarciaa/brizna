@@ -1,18 +1,21 @@
 //! Window, event loop and wiring between input, session and renderer.
 
-use crate::input::{Mods, encode_key};
+use crate::clipboard;
+use crate::input::{Mods, encode_key, encode_paste};
 use crate::session::Session;
 use crate::snapshot;
 use brizna_config::{Config, GpuPreference as CfgGpu};
 use brizna_render::{CellMetrics, D3D11Renderer, Frame, GpuPreference, RenderError, Renderer};
+use brizna_term::{SelectionKind, Side};
 use brizna_theme::{PHENOMENON, Theme};
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalSize};
-use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Window, WindowId};
@@ -35,6 +38,25 @@ struct Running {
     rows: usize,
 }
 
+/// Delay between auto-scroll steps while dragging a selection outside
+/// the window.
+const AUTOSCROLL_EVERY: Duration = Duration::from_millis(40);
+
+#[derive(Default)]
+struct Mouse {
+    /// Last pointer position (physical px; outside the window while the
+    /// button is held, winit captures the mouse).
+    pos: PhysicalPosition<f64>,
+    /// The left button is down and drags the selection.
+    selecting: bool,
+    last_click: Option<Instant>,
+    /// View cell of the last click, for double/triple clicks.
+    last_cell: (isize, usize),
+    /// Clicks in the current series (1..=3).
+    clicks: u8,
+    next_autoscroll: Option<Instant>,
+}
+
 pub struct App {
     cfg: Config,
     theme: &'static Theme,
@@ -46,7 +68,31 @@ pub struct App {
     bench: bool,
     shown: bool,
     key_buf: Vec<u8>,
+    mouse: Mouse,
+    double_click: Duration,
     error: Option<String>,
+}
+
+/// View cell under `pos`: the row may be outside the view (negative or
+/// past the last row) while dragging; the column is clamped.
+fn cell_at(run: &Running, pos: PhysicalPosition<f64>) -> (isize, usize, Side) {
+    let m = run.renderer.cell_metrics();
+    let [px, py] = run.frame.padding;
+    let x = (pos.x - px as f64) / m.width as f64;
+    let row = ((pos.y - py as f64) / m.height as f64).floor() as isize;
+    let (col, side) = if x < 0.0 {
+        (0, Side::Left)
+    } else if x >= run.cols as f64 {
+        (run.cols - 1, Side::Right)
+    } else {
+        let c = x.floor();
+        (c as usize, if x - c < 0.5 { Side::Left } else { Side::Right })
+    };
+    (row, col, side)
+}
+
+fn clamp_row(run: &Running, row: isize) -> usize {
+    row.clamp(0, run.rows as isize - 1) as usize
 }
 
 fn gpu_pref(g: CfgGpu) -> GpuPreference {
@@ -130,7 +176,7 @@ impl App {
         let Some(run) = self.run.as_mut() else { return };
         run.session.wakeup_pending.store(false, Ordering::Release);
         let bench = self.bench;
-        let (title, stats) = {
+        let (title, stats, clip) = {
             let mut term = run.session.term.lock();
             snapshot::update(&mut run.frame, &mut term, self.theme, self.cfg.cursor.shape, self.focused);
             term.clear_damage();
@@ -139,8 +185,13 @@ impl App {
             // `mem-bench` uses `bench:*` titles as sync points.
             let stats = (bench && title.as_deref().is_some_and(|t| t.starts_with("bench:")))
                 .then(|| (term.cols(), term.scrollback_len(), term.scrollback_heap_bytes()));
-            (title, stats)
+            (title, stats, term.take_clipboard_write())
         };
+        if let Some(text) = clip
+            && let Err(e) = clipboard::set_text(run.hwnd, &text)
+        {
+            eprintln!("OSC 52: {e}");
+        }
         if let Some(t) = title {
             if let Some((cols, lines, bytes)) = stats {
                 eprintln!("bench title={t} cols={cols} scrollback_lines={lines} scrollback_heap_bytes={bytes}");
@@ -205,9 +256,58 @@ impl App {
         run.window.request_redraw();
     }
 
+    /// Copies the selection to the clipboard and clears it.
+    fn copy_selection(&mut self) {
+        let Some(run) = self.run.as_ref() else { return };
+        let text = {
+            let mut term = run.session.term.lock();
+            let text = term.selection_text();
+            term.clear_selection();
+            text
+        };
+        if let Some(text) = text.filter(|t| !t.is_empty())
+            && let Err(e) = clipboard::set_text(run.hwnd, &text)
+        {
+            eprintln!("copy: {e}");
+        }
+        run.window.request_redraw();
+    }
+
+    fn paste(&mut self) {
+        let Some(run) = self.run.as_ref() else { return };
+        let Some(text) = clipboard::get_text(run.hwnd).filter(|t| !t.is_empty()) else { return };
+        let bracketed = {
+            let mut term = run.session.term.lock();
+            term.scroll_to_bottom();
+            term.clear_selection();
+            term.modes().bracketed_paste
+        };
+        let mut buf = Vec::with_capacity(text.len() + 12);
+        encode_paste(&text, bracketed, &mut buf);
+        run.session.write(buf);
+        run.window.request_redraw();
+    }
+
     fn on_key(&mut self, key: &Key, text: Option<&str>) {
-        let Some(run) = self.run.as_mut() else { return };
         let mods = Mods::from(self.modifiers);
+        // Clipboard keys (Windows Terminal style): Ctrl+Shift+C/V always,
+        // Ctrl+V, and Ctrl+C while something is selected (else it is ^C).
+        if mods.ctrl
+            && !mods.alt
+            && let Key::Character(s) = key
+        {
+            if s.eq_ignore_ascii_case("v") {
+                self.paste();
+                return;
+            }
+            if s.eq_ignore_ascii_case("c")
+                && (mods.shift || self.run.as_ref().is_some_and(|r| r.session.term.lock().has_selection()))
+            {
+                self.copy_selection();
+                return;
+            }
+        }
+        let Some(run) = self.run.as_mut() else { return };
         // Local scrollback navigation.
         if mods.shift && !mods.ctrl {
             let page = run.rows as isize - 1;
@@ -222,17 +322,103 @@ impl App {
                 return;
             }
         }
-        let app_cursor = {
-            let mut term = run.session.term.lock();
-            term.scroll_to_bottom();
-            term.modes().app_cursor
-        };
         self.key_buf.clear();
-        encode_key(key, text, mods, app_cursor, &mut self.key_buf);
+        {
+            let mut term = run.session.term.lock();
+            encode_key(key, text, mods, term.modes().app_cursor, &mut self.key_buf);
+            // Typing (not a bare modifier) goes back to the prompt.
+            if !self.key_buf.is_empty() {
+                term.scroll_to_bottom();
+                term.clear_selection();
+            }
+        }
         if !self.key_buf.is_empty() {
             run.session.write(self.key_buf.clone());
             run.window.request_redraw();
         }
+    }
+
+    fn on_mouse_button(&mut self, state: ElementState, button: MouseButton) {
+        match (button, state) {
+            (MouseButton::Left, ElementState::Pressed) => {
+                let Some(run) = self.run.as_ref() else { return };
+                let (row, col, side) = cell_at(run, self.mouse.pos);
+                let now = Instant::now();
+                let m = &mut self.mouse;
+                let repeat = m.last_click.is_some_and(|t| now - t <= self.double_click) && m.last_cell == (row, col);
+                m.clicks = if repeat { m.clicks % 3 + 1 } else { 1 };
+                m.last_click = Some(now);
+                m.last_cell = (row, col);
+                m.selecting = true;
+                let row = clamp_row(run, row);
+                let mut term = run.session.term.lock();
+                if m.clicks == 1 && self.modifiers.shift_key() && term.has_selection() {
+                    term.extend_selection(row, col, side);
+                } else {
+                    let kind = match m.clicks {
+                        2 => SelectionKind::Word,
+                        3 => SelectionKind::Line,
+                        _ if self.modifiers.alt_key() => SelectionKind::Block,
+                        _ => SelectionKind::Simple,
+                    };
+                    term.start_selection(row, col, side, kind);
+                }
+                drop(term);
+                run.window.request_redraw();
+            }
+            (MouseButton::Left, ElementState::Released) => {
+                self.mouse.selecting = false;
+                self.mouse.next_autoscroll = None;
+            }
+            (MouseButton::Right, ElementState::Pressed) => self.paste(),
+            _ => {}
+        }
+    }
+
+    fn on_cursor_moved(&mut self, pos: PhysicalPosition<f64>) {
+        self.mouse.pos = pos;
+        if !self.mouse.selecting {
+            return;
+        }
+        let Some(run) = self.run.as_ref() else { return };
+        let (row, col, side) = cell_at(run, pos);
+        if run.session.term.lock().extend_selection(clamp_row(run, row), col, side) {
+            run.window.request_redraw();
+        }
+    }
+
+    /// While a selection is dragged above or below the view, scrolls one
+    /// step (more the farther the pointer is) every `AUTOSCROLL_EVERY` and
+    /// extends the selection to the row that came in.
+    fn autoscroll(&mut self, el: &ActiveEventLoop) {
+        let Some(run) = self.run.as_ref().filter(|_| self.mouse.selecting) else {
+            el.set_control_flow(ControlFlow::Wait);
+            return;
+        };
+        let (row, col, side) = cell_at(run, self.mouse.pos);
+        let distance = if row < 0 { -row } else { (row - run.rows as isize + 1).max(0) };
+        if distance == 0 {
+            self.mouse.next_autoscroll = None;
+            el.set_control_flow(ControlFlow::Wait);
+            return;
+        }
+        let now = Instant::now();
+        let due = *self.mouse.next_autoscroll.get_or_insert(now);
+        if now >= due {
+            let lines = distance.min(8) * if row < 0 { 1 } else { -1 };
+            let mut term = run.session.term.lock();
+            if term.is_alt_screen() {
+                drop(term);
+                el.set_control_flow(ControlFlow::Wait);
+                return;
+            }
+            term.scroll_display(lines);
+            term.extend_selection(clamp_row(run, row), col, side);
+            drop(term);
+            run.window.request_redraw();
+            self.mouse.next_autoscroll = Some(now + AUTOSCROLL_EVERY);
+        }
+        el.set_control_flow(ControlFlow::WaitUntil(self.mouse.next_autoscroll.unwrap_or(now + AUTOSCROLL_EVERY)));
     }
 
     fn on_wheel(&mut self, delta: MouseScrollDelta) {
@@ -296,6 +482,10 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::Focused(f) => {
                 self.focused = f;
+                if !f {
+                    // The button release may never arrive.
+                    self.mouse.selecting = false;
+                }
                 if let Some(run) = self.run.as_ref() {
                     let focus_events = {
                         let mut term = run.session.term.lock();
@@ -312,8 +502,14 @@ impl ApplicationHandler<UserEvent> for App {
                 self.on_key(&event.logical_key, event.text.as_deref());
             }
             WindowEvent::MouseWheel { delta, .. } => self.on_wheel(delta),
+            WindowEvent::MouseInput { state, button, .. } => self.on_mouse_button(state, button),
+            WindowEvent::CursorMoved { position, .. } => self.on_cursor_moved(position),
             _ => {}
         }
+    }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        self.autoscroll(el);
     }
 
     fn user_event(&mut self, el: &ActiveEventLoop, event: UserEvent) {
@@ -352,6 +548,8 @@ pub fn run(start: Instant) -> Result<(), String> {
         bench: std::env::var_os("BRIZNA_BENCH").is_some(),
         shown: false,
         key_buf: Vec::with_capacity(16),
+        mouse: Mouse::default(),
+        double_click: Duration::from_millis(unsafe { GetDoubleClickTime() } as u64),
         error: None,
     };
     event_loop.run_app(&mut app).map_err(|e| e.to_string())?;

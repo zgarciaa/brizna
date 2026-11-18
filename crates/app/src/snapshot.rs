@@ -60,6 +60,9 @@ pub fn update(frame: &mut Frame, term: &mut Term, theme: &Theme, cursor_cfg: Cfg
     // everything dirty), so every row gets refilled below.
     frame.resize(term.cols(), term.lines());
     let empty = frame_cell(Cell::EMPTY, term.tables(), theme);
+    // Any change to the selection damages the whole view, so redrawn rows
+    // are the only ones whose highlight can change.
+    let selection = term.selection_view();
     term.for_each_dirty_row(|r, cells, tables| {
         let row = frame.row_mut(r);
         for (i, out) in row.iter_mut().enumerate() {
@@ -67,6 +70,11 @@ pub fn update(frame: &mut Frame, term: &mut Term, theme: &Theme, cursor_cfg: Cfg
                 Some(&c) => frame_cell(c, tables, theme),
                 None => empty,
             };
+        }
+        if let Some((a, b)) = selection.and_then(|s| s.cols(r)) {
+            for c in row.iter_mut().take(b + 1).skip(a) {
+                c.bg = theme.selection.over(Rgba(c.bg)).0;
+            }
         }
     });
 

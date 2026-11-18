@@ -56,6 +56,41 @@ pub fn encode_key(key: &Key, text: Option<&str>, mods: Mods, app_cursor: bool, o
     }
 }
 
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+
+/// Encodes pasted text. Line breaks (`\r\n` or `\n`) become `\r`, what
+/// Enter sends. With bracketed paste the text is wrapped in
+/// `ESC[200~ … ESC[201~` and any end marker inside it is removed, so the
+/// pasted text cannot end the paste early (removal runs on the output, so
+/// a marker split around another one is caught too).
+pub fn encode_paste(text: &str, bracketed: bool, out: &mut Vec<u8>) {
+    if bracketed {
+        out.extend_from_slice(PASTE_START);
+    }
+    let body = out.len();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        i += 1;
+        match b {
+            b'\r' if bytes.get(i) == Some(&b'\n') => {
+                i += 1;
+                out.push(b'\r');
+            }
+            b'\n' => out.push(b'\r'),
+            _ => out.push(b),
+        }
+        if bracketed && b == b'~' && out.len() - body >= PASTE_END.len() && out.ends_with(PASTE_END) {
+            out.truncate(out.len() - PASTE_END.len());
+        }
+    }
+    if bracketed {
+        out.extend_from_slice(PASTE_END);
+    }
+}
+
 fn ctrl_byte(s: &str) -> Option<u8> {
     let mut chars = s.chars();
     let c = chars.next()?;
@@ -208,6 +243,29 @@ mod tests {
         assert_eq!(enc(Key::Named(NamedKey::ArrowUp), None, NONE, false), b"\x1b[A");
         assert_eq!(enc(Key::Named(NamedKey::ArrowUp), None, NONE, true), b"\x1bOA");
         assert_eq!(enc(Key::Named(NamedKey::ArrowLeft), None, CTRL, false), b"\x1b[1;5D");
+    }
+
+    fn paste(text: &str, bracketed: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        encode_paste(text, bracketed, &mut out);
+        out
+    }
+
+    #[test]
+    fn paste_turns_line_breaks_into_cr() {
+        assert_eq!(paste("a\r\nb\nc\rd", false), b"a\rb\rc\rd");
+        assert_eq!(paste("ñ\r\n", false), "ñ\r".as_bytes());
+    }
+
+    #[test]
+    fn bracketed_paste_wraps_and_filters_the_end_marker() {
+        assert_eq!(paste("ls\n", true), b"\x1b[200~ls\r\x1b[201~");
+        assert_eq!(paste("a\x1b[201~b", true), b"\x1b[200~ab\x1b[201~");
+        // A marker hidden around another one.
+        assert_eq!(paste("a\x1b[20\x1b[201~1~b", true), b"\x1b[200~ab\x1b[201~");
+        // Other escapes and the start marker are kept.
+        assert_eq!(paste("\x1b[200~\x1b[1m", true), b"\x1b[200~\x1b[200~\x1b[1m\x1b[201~");
+        assert_eq!(paste("\x1b[201~", false), b"\x1b[201~");
     }
 
     #[test]
