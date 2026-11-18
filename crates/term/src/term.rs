@@ -462,11 +462,10 @@ impl State {
         fix_wide_edges(cells, col, col + 1);
         cells[col..].rotate_right(n);
         cells[col..col + n].fill(blank);
-        if let Some(last) = cells.last_mut() {
-            if last.is_wide() {
+        if let Some(last) = cells.last_mut()
+            && last.is_wide() {
                 *last = blank;
             }
-        }
         scr.mark(row);
     }
 

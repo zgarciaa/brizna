@@ -11,6 +11,7 @@ pub const APP_NAME: &str = "brizna";
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[derive(Default)]
 pub struct Config {
     pub font: FontConfig,
     pub window: WindowConfig,
@@ -82,18 +83,6 @@ pub enum GpuPreference {
     System,
 }
 
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            font: FontConfig::default(),
-            window: WindowConfig::default(),
-            cursor: CursorConfig::default(),
-            shell: ShellConfig::default(),
-            scrollback: ScrollbackConfig::default(),
-            gpu: GpuPreference::default(),
-        }
-    }
-}
 
 impl Default for FontConfig {
     fn default() -> Self {

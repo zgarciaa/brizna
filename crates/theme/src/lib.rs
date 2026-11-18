@@ -8,9 +8,9 @@ pub struct Rgba(pub u32);
 
 impl Rgba {
     pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
-        Self::rgba(r, g, b, 0xff)
+        Self::new(r, g, b, 0xff)
     }
-    pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
+    pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Self {
         Self(r as u32 | (g as u32) << 8 | (b as u32) << 16 | (a as u32) << 24)
     }
     pub const fn hex(v: u32) -> Self {
@@ -85,7 +85,7 @@ pub const PHENOMENON: Theme = Theme {
     border: Rgba::hex(0x2c2c32),
     accent: Rgba::hex(0x7aa2f7),
     cursor: Rgba::hex(0xe6e6e6),
-    selection: Rgba::rgba(0x7a, 0xa2, 0xf7, 0x55),
+    selection: Rgba::new(0x7a, 0xa2, 0xf7, 0x55),
     error: Rgba::hex(0xf7768e),
     ansi: [
         Rgba::hex(0x1c1c20), // black

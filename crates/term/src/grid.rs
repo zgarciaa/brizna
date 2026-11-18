@@ -27,11 +27,10 @@ impl Row {
     pub fn resize(&mut self, cols: usize) {
         self.cells.resize(cols, Cell::EMPTY);
         // A wide char split by the right edge is no longer valid.
-        if let Some(last) = self.cells.last_mut() {
-            if last.is_wide() {
+        if let Some(last) = self.cells.last_mut()
+            && last.is_wide() {
                 *last = Cell::EMPTY;
             }
-        }
     }
 }
 
