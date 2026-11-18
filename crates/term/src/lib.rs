@@ -5,6 +5,7 @@ pub mod cell;
 pub mod corpus;
 pub mod grapheme;
 pub mod grid;
+pub mod scrollback;
 pub mod style;
 mod tables;
 mod term;

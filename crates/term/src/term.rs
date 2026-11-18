@@ -11,7 +11,8 @@
 
 use crate::cell::{Cell, GRAPHEME, SPACER, WIDE};
 use crate::grapheme::{GraphemeTable, MAX_CLUSTER_BYTES};
-use crate::grid::{Row, Screen, Scrollback};
+use crate::grid::{Row, Screen};
+use crate::scrollback::Scrollback;
 use crate::style::{Attrs, Color, Style, StyleId, StyleTable};
 use crate::tables::Tables;
 use unicode_width::UnicodeWidthChar;
@@ -188,7 +189,7 @@ impl Term {
         &self.s.styles
     }
 
-    /// Tables for cells of the screens (and, for now, the scrollback).
+    /// Tables for cells of the screens (scrollback rows bring their own).
     pub fn tables(&self) -> Tables<'_> {
         Tables::new(&self.s.styles, &self.s.graphemes)
     }
@@ -217,7 +218,7 @@ impl Term {
     /// Stored (trimmed) length of scrollback line `idx`, `0` = the oldest.
     #[cfg(test)]
     pub(crate) fn scrollback_line_len(&self, idx: usize) -> usize {
-        self.s.scrollback.get(idx).map_or(0, |l| l.cells.len())
+        self.s.scrollback.row(idx).map_or(0, |(cells, _)| cells.len())
     }
 
     /// Cursor position in the view (row, col), if it should be drawn.
@@ -249,17 +250,16 @@ impl Term {
         let off = s.view_offset();
         let full = s.full_damage || off > 0;
         let scr = &s.screens[s.alt as usize];
-        let sb_len = s.scrollback.len();
-        for i in 0..s.lines {
-            if i < off {
-                if let Some(line) = s.scrollback.get(sb_len - off + i) {
-                    f(i, &line.cells, tables);
-                }
-            } else {
-                let r = i - off;
-                if full || scr.dirty[r] {
-                    f(i, &scr.rows[r].cells, tables);
-                }
+        let sb_rows = off.min(s.lines);
+        let mut i = 0;
+        s.scrollback.for_each_row(s.scrollback.len() - off, sb_rows, |cells, t| {
+            f(i, cells, t);
+            i += 1;
+        });
+        for i in sb_rows..s.lines {
+            let r = i - off;
+            if full || scr.dirty[r] {
+                f(i, &scr.rows[r].cells, tables);
             }
         }
     }
@@ -308,7 +308,7 @@ impl Term {
         if cols == s.cols && lines == s.lines {
             return;
         }
-        let State { screens, scrollback, cursor, alt, saved, .. } = s;
+        let State { screens, scrollback, cursor, alt, saved, styles, graphemes, .. } = s;
         for (i, scr) in screens.iter_mut().enumerate() {
             scr.set_cols(cols);
             let old = scr.lines();
@@ -319,7 +319,7 @@ impl Term {
                     for _ in 0..from_top {
                         let r = scr.remove_top();
                         if i == 0 {
-                            scrollback.push(&r.cells, r.wrapped);
+                            scrollback.push(&r.cells, r.wrapped, Tables::new(styles, graphemes));
                         }
                     }
                     cursor.row -= from_top;
@@ -417,12 +417,6 @@ impl State {
                 row.cells.iter().for_each(|&c| mark(c));
             }
         }
-        // Until scrollback pages own their tables, scrollback cells use these.
-        for i in 0..self.scrollback.len() {
-            if let Some(line) = self.scrollback.get(i) {
-                line.cells.iter().for_each(|&c| mark(c));
-            }
-        }
         self.styles.sweep(sm);
         self.graphemes.sweep(gm);
     }
@@ -514,7 +508,7 @@ impl State {
         if to_scrollback {
             for i in 0..n {
                 let row = &self.screens[0].rows[start + i];
-                self.scrollback.push(&row.cells, row.wrapped);
+                self.scrollback.push(&row.cells, row.wrapped, Tables::new(&self.styles, &self.graphemes));
                 if self.display_offset > 0 {
                     // Keep the content the user is looking at in place.
                     self.display_offset = (self.display_offset + 1).min(self.scrollback.len());
@@ -1205,7 +1199,10 @@ mod tests {
     }
 
     fn sb_text(t: &Term, idx: usize) -> String {
-        t.s.scrollback.get(idx).unwrap().cells.iter().map(|c| c.ch()).collect()
+        let (cells, tables) = t.s.scrollback.row(idx).unwrap();
+        let mut s = String::new();
+        cells.iter().for_each(|&c| tables.push_text(c, &mut s));
+        s
     }
 
     #[test]
@@ -1431,6 +1428,27 @@ mod tests {
     }
 
     #[test]
+    fn soft_wrapped_line_in_scrollback_keeps_its_rows() {
+        let mut t = Term::new(4, 2, 10);
+        t.advance(b"\x1b[31mabcdef\x1b[0m\r\ngh\r\nij\r\nk");
+        // "abcd" + "ef" (one logical line) and "gh" scrolled off.
+        assert_eq!(t.scrollback_len(), 3);
+        assert_eq!(t.s.scrollback.row(0).map(|(c, _)| c.len()), Some(4));
+        t.scroll_display(3);
+        let mut seen = Vec::new();
+        t.for_each_dirty_row(|r, cells, tables| {
+            let mut s = String::new();
+            cells.iter().for_each(|&c| tables.push_text(c, &mut s));
+            let red = cells.first().is_some_and(|&c| tables.style(c).fg == Color::Indexed(1));
+            seen.push((r, s, red));
+        });
+        assert_eq!(seen, [(0, "abcd".into(), true), (1, "ef".into(), true)]);
+        // ED 3 drops it and returns to the bottom.
+        t.advance(b"\x1b[3J");
+        assert_eq!((t.scrollback_len(), t.display_offset()), (0, 0));
+    }
+
+    #[test]
     fn combining_mark_joins_previous_cell() {
         let mut t = Term::new(10, 2, 0);
         t.advance("e\u{301}x".as_bytes());
@@ -1538,7 +1556,8 @@ mod tests {
         let fg = |c: Cell| t.tables().style(c).fg;
         let rgb = |i: u32| Color::Rgb((i % 256) as u8, (i / 256) as u8, 1);
         for i in 0..297u32 {
-            assert_eq!(fg(t.s.scrollback.get(i as usize).unwrap().cells[0]), rgb(i), "line {i}");
+            let (cells, tables) = t.s.scrollback.row(i as usize).unwrap();
+            assert_eq!(tables.style(cells[0]).fg, rgb(i), "line {i}");
         }
         assert_eq!(fg(cell(&t, 1, 0)), rgb(298));
         assert_eq!(fg(cell(&t, 2, 0)), rgb(299));

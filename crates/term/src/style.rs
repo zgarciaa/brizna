@@ -138,6 +138,11 @@ impl StyleTable {
         false
     }
 
+    /// Every slot, indexed by id (freed slots hold stale styles).
+    pub(crate) fn as_slice(&self) -> &[Style] {
+        &self.styles
+    }
+
     /// Number of slots (live + free): the size a mark bitset must cover.
     pub(crate) fn slots(&self) -> usize {
         self.styles.len()

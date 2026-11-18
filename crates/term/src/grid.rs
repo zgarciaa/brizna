@@ -1,11 +1,7 @@
-//! Visible screen and scrollback.
-//!
-//! Phase 0: the scrollback is a `VecDeque` of trimmed rows (no trailing
-//! empty cells). Phase 1 replaces it with 64 KiB pages in a ring backed by a
-//! `PagePool`; the public interface (`push`, `get`, `len`) stays the same.
+//! Visible screen: rows of full-width cells with damage tracking. Rows that
+//! scroll off the top of the primary screen go to `scrollback.rs`.
 
-use crate::cell::{Cell, trimmed_len};
-use std::collections::VecDeque;
+use crate::cell::Cell;
 
 #[derive(Clone)]
 pub struct Row {
@@ -110,73 +106,5 @@ impl Screen {
     pub fn truncate(&mut self, lines: usize) {
         self.rows.truncate(lines);
         self.dirty.truncate(lines);
-    }
-}
-
-pub struct ScrollbackLine {
-    pub cells: Box<[Cell]>,
-    pub wrapped: bool,
-}
-
-pub struct Scrollback {
-    lines: VecDeque<ScrollbackLine>,
-    max: usize,
-}
-
-impl Scrollback {
-    pub fn new(max: usize) -> Self {
-        Self { lines: VecDeque::new(), max }
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.lines.len()
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.lines.is_empty()
-    }
-
-    /// Stores a row without its trailing empty cells. Returns `true` if the
-    /// oldest line was evicted to make room.
-    pub fn push(&mut self, cells: &[Cell], wrapped: bool) -> bool {
-        if self.max == 0 {
-            return true;
-        }
-        let len = trimmed_len(cells);
-        let evicted = self.lines.len() >= self.max;
-        if evicted {
-            self.lines.pop_front();
-        }
-        self.lines.push_back(ScrollbackLine { cells: cells[..len].into(), wrapped });
-        evicted
-    }
-
-    /// Pops the newest line (when the window grows).
-    pub fn pop(&mut self) -> Option<ScrollbackLine> {
-        self.lines.pop_back()
-    }
-
-    /// `0` = the oldest.
-    #[inline]
-    pub fn get(&self, idx: usize) -> Option<&ScrollbackLine> {
-        self.lines.get(idx)
-    }
-
-    pub fn clear(&mut self) {
-        self.lines.clear();
-        self.lines.shrink_to_fit();
-    }
-
-    /// Bytes used by cells (for `mem-bench` and tests).
-    pub fn cell_bytes(&self) -> usize {
-        self.lines.iter().map(|l| l.cells.len() * std::mem::size_of::<Cell>()).sum()
-    }
-
-    /// Heap bytes owned by the scrollback: line slots plus cells. Excludes
-    /// allocator overhead (`mem-bench` measures the real process cost).
-    pub fn heap_bytes(&self) -> usize {
-        self.lines.capacity() * std::mem::size_of::<ScrollbackLine>() + self.cell_bytes()
     }
 }

@@ -58,6 +58,11 @@ impl Cell {
     }
 
     #[inline]
+    pub const fn with_style(self, style: StyleId) -> Self {
+        Self(self.0 & !(U16 << STYLE_SHIFT) | (style as u64) << STYLE_SHIFT)
+    }
+
+    #[inline]
     pub const fn with_link(self, link: u16) -> Self {
         Self(self.0 & !(U16 << LINK_SHIFT) | (link as u64) << LINK_SHIFT)
     }
@@ -112,6 +117,13 @@ impl Cell {
     #[inline]
     pub const fn raw(self) -> u64 {
         self.0
+    }
+
+    /// Reinterprets a word written with `raw` (the scrollback stores its
+    /// segment headers in the same buffer as its cells).
+    #[inline]
+    pub(crate) const fn from_raw(raw: u64) -> Self {
+        Self(raw)
     }
 }
 
