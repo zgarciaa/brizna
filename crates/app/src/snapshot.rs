@@ -16,12 +16,14 @@ fn resolve(color: Color, default: Rgba, theme: &Theme) -> Rgba {
 }
 
 #[inline]
-fn frame_cell(cell: Cell, tables: Tables<'_>, theme: &Theme) -> FrameCell {
+fn frame_cell(cell: Cell, tables: Tables<'_>, theme: &Theme, reverse_screen: bool) -> FrameCell {
     let st = tables.style(cell);
     let a = st.attrs;
     let mut fg = resolve(st.fg, theme.foreground, theme);
     let mut bg = resolve(st.bg, theme.background, theme);
-    if a.has(Attrs::INVERSE) {
+    // DECSCNM inverts every cell, so SGR 7 cells come out normal (xterm and
+    // Windows Terminal both XOR the two).
+    if a.has(Attrs::INVERSE) != reverse_screen {
         std::mem::swap(&mut fg, &mut bg);
     }
     if a.has(Attrs::DIM) {
@@ -55,11 +57,14 @@ fn frame_cell(cell: Cell, tables: Tables<'_>, theme: &Theme) -> FrameCell {
 }
 
 pub fn update(frame: &mut Frame, term: &mut Term, theme: &Theme, cursor_cfg: CfgCursor, focused: bool) {
-    frame.default_bg = theme.background.0;
+    // Toggling DECSCNM damages the whole view in `Term`, so every row is
+    // refilled below with the new colors.
+    let reverse = term.modes().reverse_screen;
+    frame.default_bg = if reverse { theme.foreground.0 } else { theme.background.0 };
     // A size change always comes with full damage in `Term` (resize marks
     // everything dirty), so every row gets refilled below.
     frame.resize(term.cols(), term.lines());
-    let empty = frame_cell(Cell::EMPTY, term.tables(), theme);
+    let empty = frame_cell(Cell::EMPTY, term.tables(), theme, reverse);
     // Any change to the selection damages the whole view, so redrawn rows
     // are the only ones whose highlight can change.
     let selection = term.selection_view();
@@ -67,7 +72,7 @@ pub fn update(frame: &mut Frame, term: &mut Term, theme: &Theme, cursor_cfg: Cfg
         let row = frame.row_mut(r);
         for (i, out) in row.iter_mut().enumerate() {
             *out = match cells.get(i) {
-                Some(&c) => frame_cell(c, tables, theme),
+                Some(&c) => frame_cell(c, tables, theme, reverse),
                 None => empty,
             };
         }
@@ -93,6 +98,10 @@ pub fn update(frame: &mut Frame, term: &mut Term, theme: &Theme, cursor_cfg: Cfg
                 },
             }
         };
-        FrameCursor { row, col, shape, color: theme.cursor.0, text_color: theme.background.0 }
+        // On a reversed screen the cursor takes the background color, so it
+        // stays visible over the light screen.
+        let (color, text_color) =
+            if reverse { (theme.background, theme.foreground) } else { (theme.cursor, theme.background) };
+        FrameCursor { row, col, shape, color: color.0, text_color: text_color.0 }
     });
 }
