@@ -129,13 +129,22 @@ impl App {
     fn draw(&mut self, el: &ActiveEventLoop) {
         let Some(run) = self.run.as_mut() else { return };
         run.session.wakeup_pending.store(false, Ordering::Release);
-        let title = {
+        let bench = self.bench;
+        let (title, stats) = {
             let mut term = run.session.term.lock();
             snapshot::update(&mut run.frame, &term, self.theme, self.cfg.cursor.shape, self.focused);
             term.clear_damage();
-            term.take_title()
+            let title = term.take_title();
+            // A title arrives after all output before it has been parsed, so
+            // `mem-bench` uses `bench:*` titles as sync points.
+            let stats = (bench && title.as_deref().is_some_and(|t| t.starts_with("bench:")))
+                .then(|| (term.cols(), term.scrollback_len(), term.scrollback_heap_bytes()));
+            (title, stats)
         };
         if let Some(t) = title {
+            if let Some((cols, lines, bytes)) = stats {
+                eprintln!("bench title={t} cols={cols} scrollback_lines={lines} scrollback_heap_bytes={bytes}");
+            }
             run.window.set_title(&t);
         }
         match run.renderer.render(&run.frame) {
