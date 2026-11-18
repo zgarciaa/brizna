@@ -220,7 +220,7 @@ impl Term {
 
     /// Stored (trimmed) length of scrollback line `idx`, `0` = the oldest.
     #[cfg(test)]
-    pub(crate) fn scrollback_line_len(&self, idx: usize) -> usize {
+    pub(crate) fn scrollback_line_len(&mut self, idx: usize) -> usize {
         self.s.scrollback.row(idx).map_or(0, |(cells, _)| cells.len())
     }
 
@@ -247,15 +247,18 @@ impl Term {
     /// Visits the visible rows that changed since the last `clear_damage`,
     /// with the `Tables` that resolve their cells. Scrollback rows may be
     /// shorter than `cols` (they are trimmed): the rest is implicitly empty.
-    pub fn for_each_dirty_row(&self, mut f: impl FnMut(usize, &[Cell], Tables<'_>)) {
-        let s = &self.s;
-        let tables = Tables::new(&s.styles, &s.graphemes);
+    /// Takes `&mut self` because cold scrollback pages are decoded into the
+    /// scrollback's cache (the UI holds the lock anyway).
+    pub fn for_each_dirty_row(&mut self, mut f: impl FnMut(usize, &[Cell], Tables<'_>)) {
+        let s = &mut self.s;
         let off = s.view_offset();
+        let tables = Tables::new(&s.styles, &s.graphemes);
         let full = s.full_damage || off > 0;
         let scr = &s.screens[s.alt as usize];
         let sb_rows = off.min(s.lines);
+        let start = s.scrollback.len() - off;
         let mut i = 0;
-        s.scrollback.for_each_row(s.scrollback.len() - off, sb_rows, |cells, t| {
+        s.scrollback.for_each_row(start, sb_rows, |cells, t| {
             f(i, cells, t);
             i += 1;
         });
@@ -1264,7 +1267,7 @@ mod tests {
         t.s.screens[t.s.alt as usize].rows[row].cells[col]
     }
 
-    fn sb_text(t: &Term, idx: usize) -> String {
+    fn sb_text(t: &mut Term, idx: usize) -> String {
         let (cells, tables) = t.s.scrollback.row(idx).unwrap();
         let mut s = String::new();
         cells.iter().for_each(|&c| tables.push_text(c, &mut s));
@@ -1303,8 +1306,8 @@ mod tests {
         let mut t = Term::new(200, 2, 100);
         t.advance(b"one\r\ntwo\r\nsix\r\n");
         assert_eq!(t.scrollback_len(), 2);
-        assert_eq!(sb_text(&t, 0), "one");
-        assert_eq!(sb_text(&t, 1), "two");
+        assert_eq!(sb_text(&mut t, 0), "one");
+        assert_eq!(sb_text(&mut t, 1), "two");
         // 6 cells of 8 bytes, not 2 x 200.
         assert_eq!(t.scrollback_cell_bytes(), 6 * 8);
     }
@@ -1316,7 +1319,7 @@ mod tests {
             t.advance(format!("{i}\r\n").as_bytes());
         }
         assert_eq!(t.scrollback_len(), 3);
-        assert_eq!(sb_text(&t, 0), "7");
+        assert_eq!(sb_text(&mut t, 0), "7");
     }
 
     #[test]
@@ -1474,7 +1477,7 @@ mod tests {
         (0..t.lines()).map(|r| row_text(t, r)).collect()
     }
 
-    fn sb_all(t: &Term) -> Vec<String> {
+    fn sb_all(t: &mut Term) -> Vec<String> {
         (0..t.scrollback_len()).map(|i| sb_text(t, i)).collect()
     }
 
@@ -1484,7 +1487,7 @@ mod tests {
         t.advance(b"abcdefgh12\r\nxy");
         t.resize(4, 3);
         // Four rows now: the top one goes to the scrollback.
-        assert_eq!(sb_all(&t), ["abcd"]);
+        assert_eq!(sb_all(&mut t), ["abcd"]);
         assert_eq!(screen(&t), ["efgh", "12", "xy"]);
         assert_eq!(t.cursor(), Some((2, 2)));
         // Widening joins it back, including the part in the scrollback.
@@ -1511,7 +1514,7 @@ mod tests {
     fn resize_keeps_the_view_on_the_same_line() {
         let mut t = Term::new(4, 2, 100);
         t.advance(b"aaaabbbb\r\nc\r\nd\r\ne\r\nf");
-        assert_eq!(sb_all(&t), ["aaaa", "bbbb", "c", "d"]);
+        assert_eq!(sb_all(&mut t), ["aaaa", "bbbb", "c", "d"]);
         t.scroll_display(3);
         t.resize(8, 2);
         let mut top = String::new();
@@ -1538,10 +1541,10 @@ mod tests {
     fn erasing_the_screen_ends_the_line_in_the_scrollback() {
         let mut t = Term::new(4, 2, 100);
         t.advance(b"abcdefghij");
-        assert_eq!(sb_all(&t), ["abcd"]);
+        assert_eq!(sb_all(&mut t), ["abcd"]);
         t.advance(b"\x1b[2J\x1b[Hxy");
         t.resize(8, 2);
-        assert_eq!(sb_all(&t), ["abcd"]);
+        assert_eq!(sb_all(&mut t), ["abcd"]);
         assert_eq!(row_text(&t, 0), "xy");
     }
 
@@ -1587,7 +1590,7 @@ mod tests {
             want.push(String::new());
             let (cr, cc) = t.cursor().unwrap();
             assert_eq!(cc, 0);
-            let mut got: Vec<String> = sb_all(&t).iter().map(|s| s.trim_end().to_string()).collect();
+            let mut got: Vec<String> = sb_all(&mut t).iter().map(|s| s.trim_end().to_string()).collect();
             got.extend((0..=cr).map(|r| row_text(&t, r)));
             assert_eq!(got, want, "{cols}x{rows}");
         }
@@ -1757,12 +1760,12 @@ mod tests {
         assert!(t.styles().len() < 1000, "{} live styles", t.styles().len());
         // 297 lines went to the scrollback; 297 and 298 are on rows 0 (now
         // overwritten by the churn) and 1, 299 on row 2.
-        let fg = |c: Cell| t.tables().style(c).fg;
         let rgb = |i: u32| Color::Rgb((i % 256) as u8, (i / 256) as u8, 1);
         for i in 0..297u32 {
             let (cells, tables) = t.s.scrollback.row(i as usize).unwrap();
             assert_eq!(tables.style(cells[0]).fg, rgb(i), "line {i}");
         }
+        let fg = |c: Cell| t.tables().style(c).fg;
         assert_eq!(fg(cell(&t, 1, 0)), rgb(298));
         assert_eq!(fg(cell(&t, 2, 0)), rgb(299));
     }

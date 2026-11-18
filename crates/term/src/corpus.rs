@@ -138,7 +138,7 @@ mod tests {
 
     #[test]
     fn terminal_sees_the_declared_widths() {
-        let t = feed(1000, 10_000);
+        let mut t = feed(1000, 10_000);
         // 1000 CRLFs on a 30-row screen push 1000 - 29 rows out.
         assert_eq!(t.scrollback_len(), 971);
         for i in 0..t.scrollback_len() {
@@ -147,10 +147,9 @@ mod tests {
         }
     }
 
-    /// Phase 1 gate: 100k lines x 120 cols under 15 MB. Run with
-    /// `cargo test -p brizna-term --release -- --ignored --nocapture`.
+    /// Phase 1 gate: 100k lines x 120 cols under 15 MB. See the numbers
+    /// with `cargo test -p brizna-term --release budget -- --nocapture`.
     #[test]
-    #[ignore = "Phase 1 gate; passes once cold pages are compressed (milestone 6)"]
     fn scrollback_100k_lines_budget() {
         const LINES: usize = 100_000;
         const BUDGET: usize = 15 * 1024 * 1024;

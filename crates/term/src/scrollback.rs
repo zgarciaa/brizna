@@ -21,11 +21,22 @@
 //! remapped when a row is copied in): the terminal's tables never scan the
 //! scrollback, and recycling a page frees them all at once.
 //!
-//! Emptied pages go back to a pool of at most `POOL_MAX` pages, so a full
+//! **Hot and cold pages.** The pages holding the newest `HOT_ROWS` rows are
+//! *hot* (cells as above). Older pages are *cold*: compressed in place into
+//! the page's text as UTF-8 plus `(len, attr)` varint runs and the segment
+//! headers (see `compress`), about 1–2 bytes per char instead of 8. The page
+//! keeps its style list and metadata, so rows are still counted and located
+//! without touching the text. Reading a cold row decodes the whole page into
+//! a small LRU cache of hot pages (`CACHE_PAGES`), which is reused, so a
+//! warm cache scrolls without allocating. Evicting from a cold page, or
+//! writing to it after the hot pages were popped, *thaws* it back into a hot
+//! page first.
+//!
+//! Emptied buffers go back to a pool of at most `POOL_MAX`, so a full
 //! scrollback reuses its oldest page instead of allocating; the rest are
 //! returned to the allocator.
 
-use crate::cell::{Cell, GRAPHEME};
+use crate::cell::{Cell, GRAPHEME, SPACER, WIDE};
 use crate::grapheme::GraphemeTable;
 use crate::reflow::{content_len, count_rows, row_end};
 use crate::style::{Style, StyleId, StyleTable};
@@ -37,7 +48,7 @@ use std::ops::Range;
 /// Size of a page's cell buffer.
 pub const PAGE_BYTES: usize = 64 * 1024;
 const PAGE_WORDS: usize = PAGE_BYTES / size_of::<Cell>();
-/// Free pages kept for reuse.
+/// Free page buffers kept for reuse.
 const POOL_MAX: usize = 4;
 /// Widest row stored: a row plus its header must fit in an empty page.
 /// Wider rows are cut.
@@ -45,6 +56,18 @@ const MAX_COLS: usize = PAGE_WORDS - 1;
 /// A line that continues past a full page moves to the next one whole if it
 /// is at most this long, so only longer lines are split.
 const MOVE_MAX: usize = PAGE_WORDS / 4;
+/// Rows kept hot at the bottom: the newest pages holding at least this
+/// many rows stay uncompressed.
+const HOT_ROWS: usize = 2048;
+/// Decoded cold pages kept for reading (two cover a view across a page
+/// boundary).
+const CACHE_PAGES: usize = 2;
+/// `seq` of an unused cache slot.
+const NO_SEQ: u64 = u64::MAX;
+
+fn new_buf() -> Box<[Cell]> {
+    vec![Cell::EMPTY; PAGE_WORDS].into_boxed_slice()
+}
 
 /// Segment header, packed into one buffer word:
 /// `start:16 | len:16 | rows:16 | wide:1 | wrapped:1` (from the low bits;
@@ -105,8 +128,37 @@ impl Seg {
     }
 }
 
+/// Compressed content of a cold page.
+struct Cold {
+    /// The live segment headers (8 bytes each, little endian, from the
+    /// page's `first`), then the runs: per segment, `(len, attr)` varint
+    /// pairs covering its cells (see `compress`).
+    meta: Box<[u8]>,
+    /// Chars of every cell in order (a space for empty cells, the whole
+    /// cluster for grapheme cells; nothing for spacers).
+    text: Box<str>,
+    /// Some segment holds wide chars (recounting rows needs the cells).
+    wide: bool,
+}
+
+impl Cold {
+    #[inline]
+    fn seg(&self, k: usize) -> Seg {
+        let b: [u8; 8] = self.meta[k * 8..k * 8 + 8].try_into().expect("8-byte header");
+        Seg::unpack(Cell::from_raw(u64::from_le_bytes(b)))
+    }
+
+    fn set_seg(&mut self, k: usize, s: Seg) {
+        self.meta[k * 8..k * 8 + 8].copy_from_slice(&s.pack().raw().to_le_bytes());
+    }
+}
+
 struct Page {
+    /// Cells and segment headers; empty while the page is cold.
     buf: Box<[Cell]>,
+    cold: Option<Cold>,
+    /// Holds a cell `compress` cannot represent: stays hot.
+    keep_hot: bool,
     /// Creation order, to find a page again after others were evicted.
     seq: u64,
     /// Cells written from the front.
@@ -120,15 +172,18 @@ struct Page {
     /// Page-local style ids; `[0]` is the default style.
     styles: Vec<Style>,
     /// Page-local clusters: cluster `id` is `clusters[ends[id - 1]..ends[id]]`
-    /// (`ends[0] == 0`, id 0 is never used).
+    /// (`ends[0] == 0`, id 0 is never used). Empty while cold (the clusters
+    /// are in the text).
     clusters: String,
     cluster_ends: Vec<u32>,
 }
 
 impl Page {
-    fn new() -> Self {
+    fn new(buf: Box<[Cell]>) -> Self {
         Self {
-            buf: vec![Cell::EMPTY; PAGE_WORDS].into_boxed_slice(),
+            buf,
+            cold: None,
+            keep_hot: false,
             seq: 0,
             used: 0,
             segs: 0,
@@ -140,14 +195,9 @@ impl Page {
         }
     }
 
-    fn reset(&mut self) {
-        self.used = 0;
-        self.segs = 0;
-        self.first = 0;
-        self.rows = 0;
-        self.styles.truncate(1);
-        self.clusters.clear();
-        self.cluster_ends.truncate(1);
+    #[inline]
+    fn is_cold(&self) -> bool {
+        self.cold.is_some()
     }
 
     #[inline]
@@ -157,12 +207,18 @@ impl Page {
 
     #[inline]
     fn seg(&self, i: usize) -> Seg {
-        Seg::unpack(self.buf[PAGE_WORDS - 1 - i])
+        match &self.cold {
+            None => Seg::unpack(self.buf[PAGE_WORDS - 1 - i]),
+            Some(c) => c.seg(i - self.first),
+        }
     }
 
     #[inline]
     fn set_seg(&mut self, i: usize, s: Seg) {
-        self.buf[PAGE_WORDS - 1 - i] = s.pack();
+        match &mut self.cold {
+            None => self.buf[PAGE_WORDS - 1 - i] = s.pack(),
+            Some(c) => c.set_seg(i - self.first, s),
+        }
     }
 
     /// Newest segment, if any is live.
@@ -171,14 +227,22 @@ impl Page {
         (self.segs > self.first).then(|| self.seg(self.segs - 1))
     }
 
+    /// Content of segment `s` (hot pages only).
     #[inline]
     fn cells(&self, s: Seg) -> &[Cell] {
+        debug_assert!(!self.is_cold());
         &self.buf[s.start as usize..s.start as usize + s.len as usize]
     }
 
+    /// Tables of the page's cells (hot pages only).
     #[inline]
     fn tables(&self) -> Tables<'_> {
         Tables::arena(&self.styles, &self.clusters, &self.cluster_ends)
+    }
+
+    /// Rows were evicted from it: it is the oldest page, being drained.
+    fn draining(&self) -> bool {
+        self.first > 0 || self.last_seg().is_some_and(|_| self.seg(self.first).start > 0)
     }
 
     fn live_cells(&self) -> usize {
@@ -186,10 +250,191 @@ impl Page {
     }
 
     fn heap_bytes(&self) -> usize {
-        PAGE_BYTES
+        self.buf.len() * size_of::<Cell>()
+            + self.cold.as_ref().map_or(0, |c| c.meta.len() + c.text.len())
             + self.styles.capacity() * size_of::<Style>()
             + self.clusters.capacity()
             + self.cluster_ends.capacity() * size_of::<u32>()
+    }
+}
+
+fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push(v as u8 | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+struct Varints<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl Varints<'_> {
+    #[inline]
+    fn next(&mut self) -> u64 {
+        let (mut v, mut shift) = (0u64, 0);
+        loop {
+            let b = self.bytes.get(self.pos).copied().unwrap_or(0);
+            self.pos += 1;
+            v |= u64::from(b & 0x7f) << shift;
+            if b < 0x80 {
+                return v;
+            }
+            shift += 7;
+        }
+    }
+}
+
+/// Run attribute of a cell: `wide:1 | grapheme:1 | style:16 | link:16`.
+#[inline]
+fn attr(c: Cell) -> u64 {
+    c.is_wide() as u64 | (c.is_grapheme() as u64) << 1 | (c.style() as u64) << 2 | (c.link() as u64) << 18
+}
+
+/// Encodes one segment's `cells` as runs into `meta` and chars into
+/// `text`. A run is `(len, attr)`: `len` cells sharing `attr`, one char
+/// each (a wide char also stands for its spacer); a grapheme cell is a run
+/// of its own whose `len` counts the chars of its cluster. Returns `false`
+/// if a cell would not decode back to itself (a spacer without its wide
+/// char, an unpaired wide char, a raw space codepoint).
+fn encode(cells: &[Cell], t: Tables<'_>, meta: &mut Vec<u8>, text: &mut String) -> bool {
+    let mut run: Option<(u64, u64)> = None;
+    let mut i = 0;
+    while i < cells.len() {
+        let c = cells[i];
+        if c.is_spacer() {
+            return false;
+        }
+        let wide = c.is_wide();
+        if wide && cells.get(i + 1) != Some(&Cell::blank(c.style()).with_flags(SPACER).with_link(c.link())) {
+            return false;
+        }
+        let a = attr(c);
+        if c.is_grapheme() {
+            let g = t.cluster(c);
+            if g.is_empty() {
+                return false;
+            }
+            if let Some((ra, n)) = run.take() {
+                put_varint(meta, n);
+                put_varint(meta, ra);
+            }
+            text.push_str(g);
+            put_varint(meta, g.chars().count() as u64);
+            put_varint(meta, a);
+        } else {
+            let ch = match c.codepoint() {
+                0 => ' ',
+                // Would come back as an empty cell.
+                0x20 => return false,
+                cp => match char::from_u32(cp) {
+                    Some(ch) => ch,
+                    None => return false,
+                },
+            };
+            text.push(ch);
+            match &mut run {
+                Some((ra, n)) if *ra == a => *n += 1,
+                _ => {
+                    if let Some((ra, n)) = run.replace((a, 1)) {
+                        put_varint(meta, n);
+                        put_varint(meta, ra);
+                    }
+                }
+            }
+        }
+        i += 1 + wide as usize;
+    }
+    if let Some((ra, n)) = run {
+        put_varint(meta, n);
+        put_varint(meta, ra);
+    }
+    true
+}
+
+/// Compresses hot page `p` in place (see `Cold`), using `meta` and `text`
+/// as scratch. Returns its freed cell buffer, or `None` (page unchanged)
+/// if it holds a cell the format cannot represent.
+fn compress(p: &mut Page, meta: &mut Vec<u8>, text: &mut String) -> Option<Box<[Cell]>> {
+    meta.clear();
+    text.clear();
+    for i in p.first..p.segs {
+        meta.extend_from_slice(&p.seg(i).pack().raw().to_le_bytes());
+    }
+    let t = p.tables();
+    let mut wide = false;
+    for i in p.first..p.segs {
+        let s = p.seg(i);
+        wide |= s.wide;
+        if !encode(p.cells(s), t, meta, text) {
+            return None;
+        }
+    }
+    p.cold = Some(Cold { meta: meta.as_slice().into(), text: text.as_str().into(), wide });
+    p.styles.shrink_to_fit();
+    p.clusters = String::new();
+    p.cluster_ends = Vec::new();
+    Some(std::mem::take(&mut p.buf))
+}
+
+/// Decodes cold page `src` into `out`, a hot page with a buffer, which
+/// becomes an identical hot copy (same segments at the same positions).
+/// Reuses `out`'s tables, so it does not allocate once they have grown.
+fn decode(src: &Page, out: &mut Page) {
+    let c = src.cold.as_ref().expect("a cold page");
+    debug_assert_eq!(out.buf.len(), PAGE_WORDS);
+    out.cold = None;
+    out.keep_hot = false;
+    out.seq = src.seq;
+    out.used = src.used;
+    out.segs = src.segs;
+    out.first = src.first;
+    out.rows = src.rows;
+    out.styles.clear();
+    out.styles.extend_from_slice(&src.styles);
+    out.clusters.clear();
+    out.cluster_ends.clear();
+    out.cluster_ends.push(0);
+    let live = src.segs - src.first;
+    let mut runs = Varints { bytes: &c.meta[live * 8..], pos: 0 };
+    let mut chars = c.text.chars();
+    for k in 0..live {
+        let s = c.seg(k);
+        out.set_seg(src.first + k, s);
+        let (mut pos, end) = (s.start as usize, s.start as usize + s.len as usize);
+        while pos < end {
+            let n = runs.next() as usize;
+            let a = runs.next();
+            let style = (a >> 2) as StyleId;
+            let link = (a >> 18) as u16;
+            let wide = a & 1 != 0;
+            let flags = if wide { WIDE } else { 0 };
+            let spacer = Cell::blank(style).with_flags(SPACER).with_link(link);
+            if a & 2 != 0 {
+                out.clusters.extend(chars.by_ref().take(n));
+                out.cluster_ends.push(out.clusters.len() as u32);
+                let id = (out.cluster_ends.len() - 1) as u32;
+                out.buf[pos] = Cell::cluster(id, style).with_flags(GRAPHEME | flags).with_link(link);
+                pos += 1;
+                if wide {
+                    out.buf[pos] = spacer;
+                    pos += 1;
+                }
+            } else {
+                for _ in 0..n {
+                    let ch = chars.next().unwrap_or(' ');
+                    out.buf[pos] = Cell::new(ch, style).with_flags(flags).with_link(link);
+                    pos += 1;
+                    if wide {
+                        out.buf[pos] = spacer;
+                        pos += 1;
+                    }
+                }
+            }
+        }
+        debug_assert_eq!(pos, end, "runs must cover the segment exactly");
     }
 }
 
@@ -298,15 +543,28 @@ pub struct Anchor {
 
 pub struct Scrollback {
     pages: VecDeque<Page>,
-    pool: Vec<Page>,
+    /// Free cell buffers.
+    pool: Vec<Box<[Cell]>>,
+    /// Decoded copies of cold pages (`seq == NO_SEQ` when unused).
+    cache: Vec<Page>,
+    /// Most recently used cache slot.
+    cache_mru: usize,
     /// Live rows over all pages.
     rows: usize,
     /// Row cap (`scrollback.lines` in the config).
     max: usize,
     /// Width rows are laid out at.
     cols: usize,
+    /// Rows kept hot (`HOT_ROWS`, lowered by tests).
+    hot_rows: usize,
+    /// A page was opened since the last `compress_old`.
+    compress_pending: bool,
     next_seq: u64,
     dedup: Dedup,
+    /// Scratch for `compress` and `set_width`.
+    enc_meta: Vec<u8>,
+    enc_text: String,
+    seg_rows: Vec<u16>,
 }
 
 impl Scrollback {
@@ -314,11 +572,18 @@ impl Scrollback {
         Self {
             pages: VecDeque::new(),
             pool: Vec::new(),
+            cache: Vec::new(),
+            cache_mru: 0,
             rows: 0,
             max,
             cols: cols.max(1),
+            hot_rows: HOT_ROWS,
+            compress_pending: false,
             next_seq: 0,
             dedup: Dedup::default(),
+            enc_meta: Vec::new(),
+            enc_text: String::new(),
+            seg_rows: Vec::new(),
         }
     }
 
@@ -349,13 +614,17 @@ impl Scrollback {
         }
     }
 
+    fn take_buf(&mut self) -> Box<[Cell]> {
+        self.pool.pop().unwrap_or_else(new_buf)
+    }
+
     fn new_page(&mut self) {
-        let mut page = self.pool.pop().unwrap_or_else(Page::new);
-        page.reset();
+        let mut page = Page::new(self.take_buf());
         page.seq = self.next_seq;
         self.next_seq += 1;
         self.pages.push_back(page);
         self.dedup.clear();
+        self.compress_pending = true;
     }
 
     /// Opens an empty segment in the newest page (which has room for it).
@@ -438,16 +707,65 @@ impl Scrollback {
 
         let evicted = self.rows > self.max;
         self.evict_to_max();
+        if self.compress_pending {
+            self.compress_old();
+        }
         evicted
+    }
+
+    /// Compresses the hot pages that left the hot window: the smallest run
+    /// of newest pages holding `hot_rows` rows (the newest page is always
+    /// in it). Older pages are cold already, except a draining oldest page
+    /// (thawed to evict from it) and pages that cannot be compressed.
+    fn compress_old(&mut self) {
+        self.compress_pending = false;
+        let Some(mut k) = self.pages.len().checked_sub(1) else { return };
+        let mut acc = self.pages[k].rows;
+        while k > 0 && acc < self.hot_rows {
+            k -= 1;
+            acc += self.pages[k].rows;
+        }
+        for pi in (0..k).rev() {
+            let p = &mut self.pages[pi];
+            if p.is_cold() {
+                break;
+            }
+            if p.keep_hot || (pi == 0 && p.draining()) {
+                continue;
+            }
+            match compress(p, &mut self.enc_meta, &mut self.enc_text) {
+                Some(buf) => {
+                    let seq = p.seq;
+                    self.forget_cached(seq);
+                    if self.pool.len() < POOL_MAX {
+                        self.pool.push(buf);
+                    }
+                }
+                None => p.keep_hot = true,
+            }
+        }
     }
 
     fn evict_to_max(&mut self) {
         while self.rows > self.max {
-            self.evict_oldest_row();
+            let excess = self.rows - self.max;
+            if self.pages.len() > 1 && self.pages[0].rows <= excess {
+                // The whole oldest page goes: no need to thaw it.
+                if let Some(p) = self.pages.pop_front() {
+                    self.rows -= p.rows;
+                    self.recycle(p);
+                }
+            } else {
+                self.evict_oldest_row();
+            }
         }
     }
 
     fn evict_oldest_row(&mut self) {
+        if self.pages.is_empty() {
+            return;
+        }
+        self.thaw(0);
         let cols = self.cols;
         let Some(p) = self.pages.front_mut() else { return };
         let mut s = p.seg(p.first);
@@ -473,32 +791,107 @@ impl Scrollback {
         }
     }
 
-    fn recycle(&mut self, mut page: Page) {
-        if self.pool.len() < POOL_MAX {
-            page.reset();
-            self.pool.push(page);
+    fn recycle(&mut self, page: Page) {
+        if !page.buf.is_empty() && self.pool.len() < POOL_MAX {
+            self.pool.push(page.buf);
         }
     }
 
+    /// Drops the decoded copy of page `seq`, if cached.
+    fn forget_cached(&mut self, seq: u64) {
+        for c in &mut self.cache {
+            if c.seq == seq {
+                c.seq = NO_SEQ;
+            }
+        }
+    }
+
+    /// Page `pi` with its cells: the page itself if hot, else its decoded
+    /// copy from the cache (decoded now on a miss, into the least recently
+    /// used slot).
+    fn view(&mut self, pi: usize) -> &Page {
+        if !self.pages[pi].is_cold() {
+            return &self.pages[pi];
+        }
+        let seq = self.pages[pi].seq;
+        let k = match self.cache.iter().position(|c| c.seq == seq) {
+            Some(k) => k,
+            None => {
+                let k = if self.cache.len() < CACHE_PAGES {
+                    let page = Page::new(self.take_buf());
+                    self.cache.push(page);
+                    self.cache.len() - 1
+                } else {
+                    // An unused slot, else the least recently used of two.
+                    self.cache.iter().position(|c| c.seq == NO_SEQ).unwrap_or(1 - self.cache_mru)
+                };
+                decode(&self.pages[pi], &mut self.cache[k]);
+                k
+            }
+        };
+        self.cache_mru = k;
+        &self.cache[k]
+    }
+
+    /// Turns cold page `pi` back into a hot page (to change it).
+    fn thaw(&mut self, pi: usize) {
+        if !self.pages[pi].is_cold() {
+            return;
+        }
+        let seq = self.pages[pi].seq;
+        let hot = match self.cache.iter().position(|c| c.seq == seq) {
+            Some(k) => {
+                self.cache_mru = 0;
+                self.cache.swap_remove(k)
+            }
+            None => {
+                let mut hot = Page::new(self.take_buf());
+                decode(&self.pages[pi], &mut hot);
+                hot
+            }
+        };
+        self.pages[pi] = hot;
+    }
+
     /// Lays every line out again at `cols`: recounts rows, copies nothing.
-    /// Rows past the cap after narrowing are evicted.
+    /// Cold pages without wide chars are recounted from their headers;
+    /// the others are decoded through the cache. Rows past the cap after
+    /// narrowing are evicted.
     pub fn set_width(&mut self, cols: usize) {
         let cols = cols.max(1);
         if cols == self.cols {
             return;
         }
         self.cols = cols;
+        let mut counts = std::mem::take(&mut self.seg_rows);
         let mut total = 0;
-        for p in &mut self.pages {
+        for pi in 0..self.pages.len() {
+            counts.clear();
+            let p = &self.pages[pi];
+            if p.cold.as_ref().is_some_and(|c| !c.wide) {
+                counts.extend((p.first..p.segs).map(|i| (p.seg(i).len as usize).div_ceil(cols).max(1) as u16));
+            } else {
+                let p = self.view(pi);
+                counts.extend((p.first..p.segs).map(|i| {
+                    let s = p.seg(i);
+                    count_rows(p.cells(s), cols, s.wide) as u16
+                }));
+            }
+            let p = &mut self.pages[pi];
             let mut rows = 0;
-            for i in p.first..p.segs {
+            for (i, &r) in (p.first..p.segs).zip(&counts) {
                 let mut s = p.seg(i);
-                s.rows = count_rows(p.cells(s), cols, s.wide) as u16;
+                s.rows = r;
                 p.set_seg(i, s);
-                rows += s.rows as usize;
+                rows += r as usize;
             }
             p.rows = rows;
             total += rows;
+        }
+        self.seg_rows = counts;
+        // Cached copies hold the old row counts.
+        for c in &mut self.cache {
+            c.seq = NO_SEQ;
         }
         self.rows = total;
         self.evict_to_max();
@@ -532,6 +925,10 @@ impl Scrollback {
         if p.first == p.segs {
             if let Some(page) = self.pages.pop_back() {
                 self.recycle(page);
+            }
+            // The page written next must be hot.
+            if let Some(k) = self.pages.len().checked_sub(1) {
+                self.thaw(k);
             }
             match self.pages.back() {
                 Some(p) => self.dedup.rebuild(p),
@@ -581,22 +978,24 @@ impl Scrollback {
 
     /// Row `idx` (`0` = the oldest) with the tables that resolve its cells.
     /// The slice may be shorter than the width (trailing cells are empty).
-    pub fn row(&self, idx: usize) -> Option<(&[Cell], Tables<'_>)> {
+    /// Takes `&mut self` to decode a cold page into the cache.
+    pub fn row(&mut self, idx: usize) -> Option<(&[Cell], Tables<'_>)> {
         let (pi, si, j) = self.locate(idx)?;
-        let p = &self.pages[pi];
+        let cols = self.cols;
+        let p = self.view(pi);
         let s = p.seg(si);
         let cells = p.cells(s);
-        Some((&cells[s.row(cells, j, self.cols)], p.tables()))
+        Some((&cells[s.row(cells, j, cols)], p.tables()))
     }
 
     /// Visits up to `count` rows starting at `start` (`0` = the oldest), in
     /// order, each with the tables of its page.
-    pub fn for_each_row(&self, start: usize, count: usize, mut f: impl FnMut(&[Cell], Tables<'_>)) {
+    pub fn for_each_row(&mut self, start: usize, count: usize, mut f: impl FnMut(&[Cell], Tables<'_>)) {
         let Some((mut pi, mut si, mut j)) = self.locate(start) else { return };
         let cols = self.cols;
         let mut left = count.min(self.rows - start);
-        while left > 0 {
-            let p = &self.pages[pi];
+        while left > 0 && pi < self.pages.len() {
+            let p = self.view(pi);
             let tables = p.tables();
             while si < p.segs && left > 0 {
                 let s = p.seg(si);
@@ -621,20 +1020,22 @@ impl Scrollback {
 
     /// Remembers where row `idx` starts, to find it again after a width
     /// change (rows evicted meanwhile are lost).
-    pub fn anchor(&self, idx: usize) -> Option<Anchor> {
+    pub fn anchor(&mut self, idx: usize) -> Option<Anchor> {
         let (pi, si, j) = self.locate(idx)?;
-        let p = &self.pages[pi];
+        let cols = self.cols;
+        let p = self.view(pi);
         let s = p.seg(si);
-        let pos = s.start as usize + s.row(p.cells(s), j, self.cols).start;
+        let pos = s.start as usize + s.row(p.cells(s), j, cols).start;
         Some(Anchor { seq: p.seq, seg: si, pos })
     }
 
     /// Current index of the row holding the anchored cell. If that part of
     /// its line was evicted, the line's first live row; `None` if the whole
     /// page is gone.
-    pub fn find(&self, a: Anchor) -> Option<usize> {
+    pub fn find(&mut self, a: Anchor) -> Option<usize> {
         let mut base = 0;
-        for p in &self.pages {
+        let mut found = None;
+        for (pi, p) in self.pages.iter().enumerate() {
             if p.seq != a.seq {
                 base += p.rows;
                 continue;
@@ -646,46 +1047,67 @@ impl Scrollback {
                 return None;
             }
             base += (p.first..a.seg).map(|i| p.seg(i).rows as usize).sum::<usize>();
-            let s = p.seg(a.seg);
-            let cells = p.cells(s);
-            let off = a.pos.saturating_sub(s.start as usize);
-            let (mut pos, mut j) = (0, 0);
-            while j + 1 < s.rows as usize {
-                let end = s.row_end(cells, pos, self.cols);
-                if end > off {
-                    break;
-                }
-                pos = end;
-                j += 1;
-            }
-            return Some(base + j);
+            found = Some(pi);
+            break;
         }
-        None
+        let cols = self.cols;
+        let p = self.view(found?);
+        let s = p.seg(a.seg);
+        let cells = p.cells(s);
+        let off = a.pos.saturating_sub(s.start as usize);
+        let (mut pos, mut j) = (0, 0);
+        while j + 1 < s.rows as usize {
+            let end = s.row_end(cells, pos, cols);
+            if end > off {
+                break;
+            }
+            pos = end;
+            j += 1;
+        }
+        Some(base + j)
     }
 
-    /// Drops every row. Up to `POOL_MAX` pages are kept for reuse, the rest
-    /// go back to the allocator.
+    /// Drops every row and the decode cache. Up to `POOL_MAX` buffers are
+    /// kept for reuse, the rest go back to the allocator.
     pub fn clear(&mut self) {
         while let Some(page) = self.pages.pop_back() {
+            self.recycle(page);
+        }
+        for page in std::mem::take(&mut self.cache) {
             self.recycle(page);
         }
         self.pages.shrink_to_fit();
         self.rows = 0;
         self.dedup = Dedup::default();
+        self.enc_meta = Vec::new();
+        self.enc_text = String::new();
+        self.seg_rows = Vec::new();
     }
 
-    /// Bytes of live cells (for tests and `mem-bench`).
+    /// Bytes of live cells, as if every page were hot (for tests and
+    /// `mem-bench`).
     pub fn cell_bytes(&self) -> usize {
         self.pages.iter().map(Page::live_cells).sum::<usize>() * size_of::<Cell>()
     }
 
-    /// Heap bytes owned by the scrollback: pages in use and pooled, their
-    /// tables and the dedup maps. Excludes allocator overhead (`mem-bench`
+    /// Pages in use and how many of them are cold.
+    pub fn page_counts(&self) -> (usize, usize) {
+        (self.pages.len(), self.pages.iter().filter(|p| p.is_cold()).count())
+    }
+
+    /// Heap bytes owned by the scrollback: pages in use (hot cells or
+    /// compressed text), the pool, the decode cache, their tables, the
+    /// dedup maps and scratch. Excludes allocator overhead (`mem-bench`
     /// measures the real process cost).
     pub fn heap_bytes(&self) -> usize {
-        (self.pages.capacity() + self.pool.capacity()) * size_of::<Page>()
-            + self.pages.iter().chain(&self.pool).map(Page::heap_bytes).sum::<usize>()
+        (self.pages.capacity() + self.cache.capacity()) * size_of::<Page>()
+            + self.pool.capacity() * size_of::<Box<[Cell]>>()
+            + self.pool.len() * PAGE_BYTES
+            + self.pages.iter().chain(&self.cache).map(Page::heap_bytes).sum::<usize>()
             + self.dedup.heap_bytes()
+            + self.enc_meta.capacity()
+            + self.enc_text.capacity()
+            + self.seg_rows.capacity() * size_of::<u16>()
     }
 
     #[cfg(test)]
@@ -721,19 +1143,19 @@ mod tests {
         v
     }
 
-    fn text(sb: &Scrollback, idx: usize) -> String {
+    fn text(sb: &mut Scrollback, idx: usize) -> String {
         let (cells, t) = sb.row(idx).unwrap();
         let mut s = String::new();
         cells.iter().for_each(|&c| t.push_text(c, &mut s));
         s
     }
 
-    fn all_text(sb: &Scrollback) -> Vec<String> {
+    fn all_text(sb: &mut Scrollback) -> Vec<String> {
         (0..sb.len()).map(|i| text(sb, i)).collect()
     }
 
     /// Rows as `for_each_row` hands them out.
-    fn visited(sb: &Scrollback) -> Vec<String> {
+    fn visited(sb: &mut Scrollback) -> Vec<String> {
         let mut out = Vec::new();
         sb.for_each_row(0, sb.len(), |cells, t| {
             let mut s = String::new();
@@ -761,7 +1183,7 @@ mod tests {
             sb.push(&row(w, 80), false, src.t());
         }
         assert_eq!(sb.len(), 3);
-        assert_eq!(all_text(&sb), ["one", "", "three"]);
+        assert_eq!(all_text(&mut sb), ["one", "", "three"]);
         assert_eq!(sb.cell_bytes(), 8 * 8);
         assert!(sb.row(3).is_none());
     }
@@ -776,8 +1198,8 @@ mod tests {
         sb.push(&row("ef", 4), false, src.t());
         sb.push(&row("next", 4), false, src.t());
         assert_eq!(sb.segments(), 2);
-        assert_eq!(all_text(&sb), ["abcd", "    ", "ef", "next"]);
-        assert_eq!(visited(&sb), all_text(&sb));
+        assert_eq!(all_text(&mut sb), ["abcd", "    ", "ef", "next"]);
+        assert_eq!(visited(&mut sb), all_text(&mut sb));
     }
 
     #[test]
@@ -787,7 +1209,7 @@ mod tests {
         sb.push(&row("abcd", 4), true, src.t());
         sb.push(&row("", 4), false, src.t());
         assert_eq!(sb.segments(), 2);
-        assert_eq!(all_text(&sb), ["abcd", ""]);
+        assert_eq!(all_text(&mut sb), ["abcd", ""]);
     }
 
     #[test]
@@ -798,18 +1220,18 @@ mod tests {
         sb.push(&row("efgh", 4), true, src.t());
         sb.push(&row("ij", 4), false, src.t());
         sb.push(&row("kl", 4), false, src.t());
-        assert_eq!(all_text(&sb), ["abcd", "efgh", "ij", "kl"]);
+        assert_eq!(all_text(&mut sb), ["abcd", "efgh", "ij", "kl"]);
         sb.set_width(6);
-        assert_eq!(all_text(&sb), ["abcdef", "ghij", "kl"]);
-        assert_eq!(visited(&sb), all_text(&sb));
+        assert_eq!(all_text(&mut sb), ["abcdef", "ghij", "kl"]);
+        assert_eq!(visited(&mut sb), all_text(&mut sb));
         sb.set_width(3);
-        assert_eq!(all_text(&sb), ["abc", "def", "ghi", "j", "kl"]);
+        assert_eq!(all_text(&mut sb), ["abc", "def", "ghi", "j", "kl"]);
         // New rows are laid out at the new width.
         sb.push(&row("mno", 3), true, src.t());
         sb.push(&row("p", 3), false, src.t());
-        assert_eq!(&all_text(&sb)[5..], ["mno", "p"]);
+        assert_eq!(&all_text(&mut sb)[5..], ["mno", "p"]);
         sb.set_width(4);
-        assert_eq!(all_text(&sb), ["abcd", "efgh", "ij", "kl", "mnop"]);
+        assert_eq!(all_text(&mut sb), ["abcd", "efgh", "ij", "kl", "mnop"]);
     }
 
     #[test]
@@ -821,11 +1243,11 @@ mod tests {
         cells[3] = Cell::EMPTY.with_flags(SPACER);
         cells[4] = Cell::new('c', 0);
         sb.push(&cells, false, src.t());
-        assert_eq!(all_text(&sb), ["ab日c"]);
+        assert_eq!(all_text(&mut sb), ["ab日c"]);
         sb.set_width(3);
         // "ab" + pad, then the wide char.
-        assert_eq!(all_text(&sb), ["ab", "日c"]);
-        assert_eq!(visited(&sb), all_text(&sb));
+        assert_eq!(all_text(&mut sb), ["ab", "日c"]);
+        assert_eq!(visited(&mut sb), all_text(&mut sb));
         // A pad stored on a wrapped row is dropped.
         let mut sb = Scrollback::new(100, 3);
         let mut first = row("ab", 3);
@@ -835,9 +1257,9 @@ mod tests {
         second[1] = Cell::EMPTY.with_flags(SPACER);
         sb.push(&first, true, src.t());
         sb.push(&second, false, src.t());
-        assert_eq!(all_text(&sb), ["ab", "日"]);
+        assert_eq!(all_text(&mut sb), ["ab", "日"]);
         sb.set_width(4);
-        assert_eq!(all_text(&sb), ["ab日"]);
+        assert_eq!(all_text(&mut sb), ["ab日"]);
     }
 
     #[test]
@@ -847,7 +1269,7 @@ mod tests {
         sb.push(&row("abcdefgh", 8), false, src.t());
         sb.push(&row("ijklmnop", 8), false, src.t());
         sb.set_width(2);
-        assert_eq!(all_text(&sb), ["ij", "kl", "mn", "op"]);
+        assert_eq!(all_text(&mut sb), ["ij", "kl", "mn", "op"]);
     }
 
     #[test]
@@ -864,12 +1286,12 @@ mod tests {
         sb.set_width(8);
         assert_eq!(sb.find(a), Some(1));
         sb.set_width(2);
-        assert_eq!(text(&sb, sb.find(a).unwrap()), "cc");
+        assert_eq!({ let r = sb.find(a).unwrap(); text(&mut sb, r) }, "cc");
         let a = sb.anchor(4).unwrap();
-        assert_eq!(text(&sb, 4), "cc");
+        assert_eq!(text(&mut sb, 4), "cc");
         sb.set_width(3);
         // "aaa", "abb", "bbc", "c": the anchored 'c' is on row 2.
-        assert_eq!(text(&sb, sb.find(a).unwrap()), "bbc");
+        assert_eq!({ let r = sb.find(a).unwrap(); text(&mut sb, r) }, "bbc");
     }
 
     #[test]
@@ -892,7 +1314,7 @@ mod tests {
         assert_eq!(sb.pop_wrapped_tail(&mut out, &mut styles, &mut graphemes), 0);
         // Pushing continues from where it was.
         sb.push(&row("yz", 4), false, src.t());
-        assert_eq!(all_text(&sb), ["x", "yz"]);
+        assert_eq!(all_text(&mut sb), ["x", "yz"]);
     }
 
     #[test]
@@ -945,10 +1367,10 @@ mod tests {
         assert_eq!(sb.pages[1].segs, 1);
         sb.set_width(150);
         let n = sb.len();
-        let tail: Vec<_> = all_text(&sb)[n - 3..].to_vec();
+        let tail: Vec<_> = all_text(&mut sb)[n - 3..].to_vec();
         assert_eq!(tail[0].len(), 150);
         assert_eq!(tail[2].len(), 100);
-        assert_eq!(visited(&sb), all_text(&sb));
+        assert_eq!(visited(&mut sb), all_text(&mut sb));
     }
 
     #[test]
@@ -959,10 +1381,10 @@ mod tests {
         sb.push(&row("bbbb", 4), true, src.t());
         sb.push(&row("cc", 4), false, src.t());
         assert!(sb.push(&row("d", 4), false, src.t()));
-        assert_eq!(all_text(&sb), ["bbbb", "cc", "d"]);
+        assert_eq!(all_text(&mut sb), ["bbbb", "cc", "d"]);
         sb.push(&row("e", 4), false, src.t());
         sb.push(&row("f", 4), false, src.t());
-        assert_eq!(all_text(&sb), ["d", "e", "f"]);
+        assert_eq!(all_text(&mut sb), ["d", "e", "f"]);
         assert_eq!(sb.segments(), 3);
     }
 
@@ -987,7 +1409,7 @@ mod tests {
         }
         assert_eq!(sb.len(), 1000);
         for k in 0..1000 {
-            assert_eq!(text(&sb, k), format!("{:0>100}", 4000 + k), "row {k}");
+            assert_eq!(text(&mut sb, k), format!("{:0>100}", 4000 + k), "row {k}");
         }
         // At the cap the oldest page is reused: no more pages than the cap
         // needs plus one being drained, and nothing piles up in the pool.
@@ -1016,7 +1438,7 @@ mod tests {
         assert!(sb.pages.len() >= 3);
         for r in 0..rows {
             let c = char::from(b'a' + (r % 26) as u8);
-            assert_eq!(text(&sb, r), std::iter::repeat_n(c, cols).collect::<String>(), "row {r}");
+            assert_eq!(text(&mut sb, r), std::iter::repeat_n(c, cols).collect::<String>(), "row {r}");
         }
     }
 
@@ -1065,7 +1487,7 @@ mod tests {
         let p = &sb.pages[0];
         assert_eq!(p.styles.len(), 3);
         assert_eq!(p.cluster_ends.len(), 2);
-        assert_eq!(text(&sb, 0), "ae\u{301}日 ");
+        assert_eq!(text(&mut sb, 0), "ae\u{301}日 ");
     }
 
     #[test]
@@ -1101,7 +1523,300 @@ mod tests {
         assert_eq!(sb.pool.len(), POOL_MAX);
         assert!(sb.heap_bytes() < (POOL_MAX + 1) * PAGE_BYTES);
         sb.push(&row("again", 100), false, src.t());
-        assert_eq!(all_text(&sb), ["again"]);
+        assert_eq!(all_text(&mut sb), ["again"]);
         assert_eq!(sb.pool.len(), POOL_MAX - 1);
+    }
+
+    /// Counts allocations made by the current thread (tests run in
+    /// parallel, so a global count would be noisy).
+    mod alloc_count {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        thread_local! {
+            static COUNT: Cell<usize> = const { Cell::new(0) };
+        }
+
+        struct Counting;
+
+        // SAFETY: forwards to the system allocator; the counter is a
+        // const-initialized thread local without a destructor, so touching
+        // it never allocates.
+        unsafe impl GlobalAlloc for Counting {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                let _ = COUNT.try_with(|c| c.set(c.get() + 1));
+                unsafe { System.alloc(layout) }
+            }
+
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                unsafe { System.dealloc(ptr, layout) }
+            }
+
+            unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+                let _ = COUNT.try_with(|c| c.set(c.get() + 1));
+                unsafe { System.realloc(ptr, layout, size) }
+            }
+        }
+
+        #[global_allocator]
+        static ALLOC: Counting = Counting;
+
+        pub fn count() -> usize {
+            COUNT.with(Cell::get)
+        }
+    }
+
+    /// xorshift64*
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            (x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 11) as usize % n
+        }
+    }
+
+    type Resolved = Vec<(String, Style, u8, u16)>;
+
+    fn resolve(cells: &[Cell], t: Tables<'_>) -> Resolved {
+        cells
+            .iter()
+            .map(|&c| {
+                let mut s = String::new();
+                t.push_text(c, &mut s);
+                (s, *t.style(c), c.flags(), c.link())
+            })
+            .collect()
+    }
+
+    /// Every row, resolved, as `for_each_row` hands them out.
+    fn dump(sb: &mut Scrollback) -> Vec<Resolved> {
+        let mut out = Vec::new();
+        sb.for_each_row(0, sb.len(), |cells, t| out.push(resolve(cells, t)));
+        out
+    }
+
+    /// A random row: plain and styled chars, wide chars, clusters (narrow
+    /// and wide), styled blanks and links.
+    fn random_row(rng: &mut Rng, src: &mut Src, ids: &[StyleId], cols: usize) -> Vec<Cell> {
+        let mut v = vec![Cell::EMPTY; cols];
+        let n = rng.below(cols + 1);
+        let mut i = 0;
+        while i < n {
+            let sid = ids[rng.below(ids.len())];
+            let link = if rng.below(20) == 0 { 7 } else { 0 };
+            match rng.below(12) {
+                0 | 1 if i + 1 < cols => {
+                    let c = if rng.below(2) == 0 {
+                        Cell::new('日', sid)
+                    } else {
+                        Cell::cluster(src.graphemes.intern("文\u{301}").unwrap(), sid)
+                    };
+                    v[i] = c.with_flags(c.flags() | WIDE).with_link(link);
+                    v[i + 1] = Cell::blank(sid).with_flags(SPACER).with_link(link);
+                    i += 2;
+                    continue;
+                }
+                2 => v[i] = Cell::cluster(src.graphemes.intern("e\u{301}").unwrap(), sid),
+                3 => v[i] = Cell::blank(sid),
+                4 => v[i] = Cell::new('ñ', sid),
+                _ => v[i] = Cell::new(char::from(b'a' + rng.below(26) as u8), sid),
+            }
+            v[i] = v[i].with_link(link);
+            i += 1;
+        }
+        v
+    }
+
+    fn styled_src() -> (Src, Vec<StyleId>) {
+        let mut src = Src::new();
+        let mut ids = vec![0];
+        for i in 0..5 {
+            ids.push(src.styles.intern(Style { fg: Color::Indexed(i + 1), ..Default::default() }));
+        }
+        ids.push(src.styles.intern(Style { bg: Color::Rgb(10, 20, 30), ..Default::default() }));
+        (src, ids)
+    }
+
+    #[test]
+    fn varints_roundtrip() {
+        let mut buf = Vec::new();
+        let vals = [0, 1, 127, 128, 300, 16_383, 16_384, u32::MAX as u64, u64::MAX];
+        vals.iter().for_each(|&v| put_varint(&mut buf, v));
+        let mut r = Varints { bytes: &buf, pos: 0 };
+        for &v in &vals {
+            assert_eq!(r.next(), v);
+        }
+        assert_eq!(r.pos, buf.len());
+        // A one-byte run for the common case: short, default style.
+        buf.clear();
+        put_varint(&mut buf, 60);
+        put_varint(&mut buf, attr(Cell::new('a', 0)));
+        assert_eq!(buf.len(), 2);
+    }
+
+    #[test]
+    fn cold_pages_read_back_like_hot_ones() {
+        let (mut src, ids) = styled_src();
+        let mut rng = Rng(0x1234_5678_9abc_def1);
+        // Same input into a scrollback that never compresses and one that
+        // compresses every page but the newest.
+        let mut hot = Scrollback::new(3000, 40);
+        hot.hot_rows = usize::MAX;
+        let mut cold = Scrollback::new(3000, 40);
+        cold.hot_rows = 0;
+        let mut cols = 40;
+        for step in 0..8000 {
+            let r = random_row(&mut rng, &mut src, &ids, cols);
+            let wrapped = rng.below(4) == 0;
+            assert_eq!(hot.push(&r, wrapped, src.t()), cold.push(&r, wrapped, src.t()), "step {step}");
+            if step % 1000 == 999 {
+                let idx = rng.below(hot.len());
+                let (ha, ca) = (hot.anchor(idx).unwrap(), cold.anchor(idx).unwrap());
+                cols = [17, 60, 33, 80, 9, 120, 40, 25][step / 1000];
+                hot.set_width(cols);
+                cold.set_width(cols);
+                assert_eq!(hot.find(ha), cold.find(ca), "anchor at step {step}");
+                assert_eq!(hot.len(), cold.len());
+            }
+        }
+        let (pages, colds) = cold.page_counts();
+        assert!(colds + 2 >= pages && colds >= 4, "{colds} of {pages} pages cold");
+        assert_eq!(hot.page_counts().1, 0);
+        assert_eq!(dump(&mut hot), dump(&mut cold));
+        for _ in 0..300 {
+            let i = rng.below(hot.len());
+            let (c, t) = hot.row(i).unwrap();
+            let want = resolve(c, t);
+            let (c, t) = cold.row(i).unwrap();
+            assert_eq!(resolve(c, t), want, "row {i}");
+        }
+    }
+
+    #[test]
+    fn eviction_thaws_only_the_oldest_page() {
+        let src = Src::new();
+        let mut sb = Scrollback::new(1000, 100);
+        sb.hot_rows = 200;
+        for i in 0..5000 {
+            sb.push(&row(&format!("{i:0>100}"), 100), false, src.t());
+        }
+        assert_eq!(sb.len(), 1000);
+        for k in (0..1000).step_by(37) {
+            assert_eq!(text(&mut sb, k), format!("{:0>100}", 4000 + k), "row {k}");
+        }
+        // The oldest page is draining (hot), then cold pages, then about
+        // `hot_rows` worth of hot pages.
+        assert!(sb.pages[0].draining() && !sb.pages[0].is_cold());
+        let hot: usize = sb.pages.iter().skip(1).filter(|p| !p.is_cold()).map(|p| p.rows).sum();
+        assert!((200..200 + 81 * 2).contains(&hot), "{hot} hot rows");
+    }
+
+    #[test]
+    fn popping_back_to_a_cold_page_thaws_it() {
+        let src = Src::new();
+        let cols = 100;
+        let mut sb = Scrollback::new(100_000, cols);
+        sb.hot_rows = 0;
+        let mut n = 0;
+        while sb.pages.is_empty() || sb.pages[0].free() > cols {
+            sb.push(&row(&format!("{n:0>100}"), cols), false, src.t());
+            n += 1;
+        }
+        // A line that continues on the screen opens the second page, which
+        // sends the first one cold.
+        sb.push(&row(&"w".repeat(cols), cols), true, src.t());
+        assert_eq!(sb.page_counts(), (2, 1));
+        let mut out = Vec::new();
+        let (mut st, mut gr) = (StyleTable::new(), GraphemeTable::new());
+        assert_eq!(sb.pop_wrapped_tail(&mut out, &mut st, &mut gr), 1);
+        assert_eq!(sb.page_counts(), (1, 0));
+        sb.push(&row("tail", cols), false, src.t());
+        let all = all_text(&mut sb);
+        assert_eq!(all.len(), n + 1);
+        assert_eq!(all[n - 1], format!("{:0>100}", n - 1));
+        assert_eq!(all[n], "tail");
+    }
+
+    #[test]
+    fn a_page_that_cannot_be_compressed_stays_hot() {
+        let src = Src::new();
+        let mut sb = Scrollback::new(100_000, 100);
+        sb.hot_rows = 0;
+        // A spacer with no wide char before it does not round-trip.
+        let mut odd = row("a b", 100);
+        odd[1] = Cell::EMPTY.with_flags(SPACER);
+        sb.push(&odd, false, src.t());
+        for i in 0..300 {
+            sb.push(&row(&format!("{i:0>100}"), 100), false, src.t());
+        }
+        assert!(sb.pages[0].keep_hot && !sb.pages[0].is_cold());
+        assert!(sb.pages[1].is_cold());
+        let (cells, _) = sb.row(0).unwrap();
+        assert!(cells[1].is_spacer());
+    }
+
+    #[test]
+    fn cold_pages_shrink_the_heap() {
+        let src = Src::new();
+        let lines = 50_000;
+        let mut sb = Scrollback::new(100_000, 120);
+        for i in 0..lines {
+            sb.push(&row(&format!("line {i:0>55}"), 120), false, src.t());
+        }
+        let (pages, cold) = sb.page_counts();
+        // 2048 hot rows of 60 cells is about 15 pages.
+        assert!(pages - cold <= 18, "{} hot pages", pages - cold);
+        let per_line = sb.heap_bytes() / lines;
+        // Hot, a line takes 488 B; cold, its 60 chars + one run + a header.
+        assert!(per_line < 100, "{per_line} B/line");
+        assert_eq!(text(&mut sb, 0), format!("line {:0>55}", 0));
+        assert_eq!(text(&mut sb, lines - 1), format!("line {:0>55}", lines - 1));
+        assert_eq!(sb.cell_bytes(), lines * 60 * 8);
+    }
+
+    #[test]
+    fn scrolling_through_cold_pages_does_not_allocate() {
+        let (mut src, ids) = styled_src();
+        let mut rng = Rng(42);
+        let mut sb = Scrollback::new(100_000, 80);
+        sb.hot_rows = 100;
+        for _ in 0..6000 {
+            let r = random_row(&mut rng, &mut src, &ids, 80);
+            sb.push(&r, rng.below(5) == 0, src.t());
+        }
+        assert!(sb.page_counts().1 > 10);
+        let view = 50;
+        let mut sum = 0usize;
+        let mut scroll = |sb: &mut Scrollback| {
+            for start in (0..sb.len() - view).step_by(7) {
+                sb.for_each_row(start, view, |cells, t| sum += cells.len() + t.base(Cell::EMPTY) as usize);
+            }
+        };
+        // The first pass grows the cache's tables to their high mark.
+        scroll(&mut sb);
+        let before = alloc_count::count();
+        scroll(&mut sb);
+        assert_eq!(alloc_count::count() - before, 0);
+        assert!(sum > 0);
+    }
+
+    #[test]
+    fn clear_drops_cold_pages_and_the_cache() {
+        let src = Src::new();
+        let mut sb = Scrollback::new(100_000, 100);
+        sb.hot_rows = 100;
+        for i in 0..3000 {
+            sb.push(&row(&format!("{i:0>100}"), 100), false, src.t());
+        }
+        assert_eq!(text(&mut sb, 5), format!("{:0>100}", 5));
+        assert!(!sb.cache.is_empty());
+        sb.clear();
+        assert!(sb.cache.is_empty());
+        assert!(sb.heap_bytes() < (POOL_MAX + 1) * PAGE_BYTES);
     }
 }

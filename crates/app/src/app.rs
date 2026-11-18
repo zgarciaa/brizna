@@ -132,7 +132,7 @@ impl App {
         let bench = self.bench;
         let (title, stats) = {
             let mut term = run.session.term.lock();
-            snapshot::update(&mut run.frame, &term, self.theme, self.cfg.cursor.shape, self.focused);
+            snapshot::update(&mut run.frame, &mut term, self.theme, self.cfg.cursor.shape, self.focused);
             term.clear_damage();
             let title = term.take_title();
             // A title arrives after all output before it has been parsed, so

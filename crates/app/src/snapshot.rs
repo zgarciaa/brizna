@@ -54,7 +54,7 @@ fn frame_cell(cell: Cell, tables: Tables<'_>, theme: &Theme) -> FrameCell {
     FrameCell { ch, fg: fg.0, bg: bg.0, flags }
 }
 
-pub fn update(frame: &mut Frame, term: &Term, theme: &Theme, cursor_cfg: CfgCursor, focused: bool) {
+pub fn update(frame: &mut Frame, term: &mut Term, theme: &Theme, cursor_cfg: CfgCursor, focused: bool) {
     frame.default_bg = theme.background.0;
     // A size change always comes with full damage in `Term` (resize marks
     // everything dirty), so every row gets refilled below.
