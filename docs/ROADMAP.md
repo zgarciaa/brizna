@@ -462,6 +462,71 @@ one parse error; changing `gpu` and `window.width` logs one restart notice;
 a temp file renamed over `config.toml` (defaults) brings 93×29 back. The
 cursor shape change was not checked visually.
 
+vttest round (milestone 11, 2026-11-18), vttest 2.7 (20251205) from
+Ubuntu 26.04 in WSL at 80×24, driven two ways: in the release build
+(screenshots with `PrintWindow`), and headless through ConPTY +
+`brizna-term` with the raw ConPTY output logged, to tell brizna's bugs from
+ConPTY's. Keys went to vttest through a pty relay in WSL, except for the
+LNM test, which used real key presses into the window.
+
+| Menu | Result |
+|---|---|
+| 1 Cursor movements | **Pass** at 80 columns: border, autowrap with control chars, controls inside ESC sequences, leading zeros. The 132-column screens come out garbled (no DECCOLM, below). |
+| 2 Screen features | **Pass** at 80 columns: wraparound, tab set/reset, DECSCNM light/dark, soft and jump scroll in regions and full screen, origin mode, SGR (bold, underline, negative), save/restore cursor with attributes. Blink is not drawn. ♦ shows as tofu (not in Hack). |
+| 3 Character sets | **Pass** (partial as planned): US ASCII, British, DEC special graphics and the alternate ROM sets select correctly with SI/SO; box drawing renders. ♦, ␉␌␍␊␤␋ and the scan-line chars ⎺⎻⎼⎽ are missing from Hack (no font fallback in Phase 1). |
+| 6 Terminal reports | **Pass**: DSR 5/6, DA1, DA2, DA3, DECREQTPARM 0/1, LNM set/reset with the real Enter key. ENQ answerback is empty. |
+| 8 VT102 insert/delete | **Pass** at 80 columns: accordion (IL/DL), insert mode, DCH, ICH, staggered right column. Its second pass uses double-width lines, drawn at single width. |
+
+Found and fixed: DECSCNM (`CSI ? 5 h`) was ignored, so the light-background
+screens stayed dark. It now inverts every cell (XOR with SGR 7, like xterm
+and Windows Terminal); the padding and cursor follow.
+
+Known failures and why:
+- **132 columns (DECCOLM).** conhost ignores `CSI ? 3 h/l` without mode 40
+  (as xterm does by default) and does not clear or home either, so every
+  132-column screen in menus 1, 2 and 8 is garbled. Alacritty has no
+  DECCOLM either.
+- **Double-size lines (DECDWL/DECDHL, `ESC # 3..6`).** ConPTY passes them
+  through; brizna ignores them, so the text is right but single width
+  (menu 4, and the second pass of menu 8).
+- **Blink (SGR 5).** Stored, not drawn: blinking needs timed redraws while
+  idle. Alacritty does not draw it either.
+- **Missing glyphs.** ♦ and the control pictures/scan lines of DEC special
+  graphics are not in Hack; font fallback comes later (see *Technical
+  decisions*).
+- **Reports are conhost's.** ConPTY answers DA, DSR and DECREQTPARM itself
+  and consumes LNM, so menu 6 measures conhost: brizna sent no reply during
+  the whole run.
+
+### Phase 1 gate (2026-11-18)
+
+| Criterion | Result |
+|---|---|
+| vttest menus 1, 2, 3, 6, 8 | **Pass**, known failures above |
+| Idle (1 window, pwsh) | **9.1 MB** private (28.5 MB WS), first frame 148 ms — < 35 MB **PASS** |
+| 100k-line scrollback | **+11.5 MB** over idle (88.8 B/line, 99 964 lines) — < 15 MB **PASS** |
+| Memory after `clear` | 2.8 MB above idle: 8.7 of the 11.5 MB come back. **Open**, see below |
+| 0 allocations per frame | **PASS** with the `alloc-count` feature (below) |
+
+The post-`clear` residue splits in two. **1.6 MB** shows up the same with
+only 64 scrollback lines (`--lines 100`), so it is not scrollback: it is the
+state kept for drawing a full screen, reused on purpose so frames do not
+allocate (the 8192-instance dynamic vertex buffer, the driver's renamed
+copies of it, the instance `Vec`). The rest grows with the history (2.2 MB
+at 5k lines, 2.8 MB at 100k), so about **1.2 MB** is the heap keeping
+memory from the freed cold-page buffers: `Term`'s accounting drops to the
+pool's 256 KiB after ED 3, and `HeapCompact` gives nothing back. Candidates:
+compressed pages in one arena per N pages, or `VirtualAlloc` for them.
+
+Allocations per frame: `cargo build --release --features alloc-count` logs
+every frame that allocates on the UI thread. With pwsh printing 15 000
+lines and then one line every 200 ms (20k-line cap), and about 15 000 wheel
+notches up and down that reached line ~3000 (deep in the cold pages) while
+output kept arriving: only startup (frames 1, 3, 4: first glyphs), one new
+glyph (frame 244) and two frames on the first entry into the cold pages
+(3 and 2 allocations, matching the two decode cache slots warming up)
+allocated. None of the thousands of later frames did.
+
 ### Known risks
 
 - **100k-line scrollback budget (< 15 MB).** That is ~150 B per line, i.e.

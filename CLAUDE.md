@@ -46,6 +46,7 @@ cargo test --workspace          # unit tests (term, pty, theme, config, ...)
 cargo xtask mem-bench           # release build + RAM measurement vs budget
 cargo xtask mem-bench --scenario scrollback   # 100k-line scrollback budget
 cargo clippy --workspace --all-targets
+cargo build --release --features alloc-count   # logs frames that allocate on the UI thread
 ```
 
 `fxc.exe` (Windows SDK) is required to build `brizna-render`; `build.rs` finds it
