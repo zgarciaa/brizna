@@ -1,0 +1,128 @@
+//! CPU side of the glyph atlas: space allocation and the glyph cache.
+//! The GPU texture lives in the backend.
+
+use etagere::{BucketedAtlasAllocator, size2};
+use std::collections::HashMap;
+
+pub const INITIAL_SIZE: u32 = 512;
+pub const MAX_SIZE: u32 = 2048;
+
+/// Where a glyph lives in the atlas and how to place it in a cell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GlyphEntry {
+    pub x: u16,
+    pub y: u16,
+    /// 0 = nothing to draw (e.g. space).
+    pub w: u16,
+    pub h: u16,
+    /// Offset from the pen position: `left` to the right, `top` above the baseline.
+    pub left: i16,
+    pub top: i16,
+}
+
+const ASCII_SLOTS: usize = 128 * 4;
+
+pub struct GlyphCache {
+    /// Fast path for ASCII: index = font * 128 + ch.
+    ascii: Box<[Option<GlyphEntry>; ASCII_SLOTS]>,
+    other: HashMap<(u32, u8), GlyphEntry>,
+    alloc: BucketedAtlasAllocator,
+    size: u32,
+}
+
+pub enum Alloc {
+    At(u16, u16),
+    /// No room: grow the texture to the given size and retry.
+    Grow(u32),
+    /// Already at `MAX_SIZE`: clear everything and start over.
+    Full,
+}
+
+impl GlyphCache {
+    pub fn new() -> Self {
+        Self {
+            ascii: Box::new([None; ASCII_SLOTS]),
+            other: HashMap::new(),
+            alloc: BucketedAtlasAllocator::new(size2(INITIAL_SIZE as i32, INITIAL_SIZE as i32)),
+            size: INITIAL_SIZE,
+        }
+    }
+
+    pub fn size(&self) -> u32 {
+        self.size
+    }
+
+    #[inline]
+    pub fn get(&self, ch: u32, font: u8) -> Option<GlyphEntry> {
+        if ch < 128 {
+            self.ascii[font as usize * 128 + ch as usize]
+        } else {
+            self.other.get(&(ch, font)).copied()
+        }
+    }
+
+    pub fn insert(&mut self, ch: u32, font: u8, entry: GlyphEntry) {
+        if ch < 128 {
+            self.ascii[font as usize * 128 + ch as usize] = Some(entry);
+        } else {
+            self.other.insert((ch, font), entry);
+        }
+    }
+
+    /// Reserves `w`×`h` px (plus 1 px of padding to avoid bleeding).
+    pub fn allocate(&mut self, w: u32, h: u32) -> Alloc {
+        match self.alloc.allocate(size2(w as i32 + 1, h as i32 + 1)) {
+            Some(a) => Alloc::At(a.rectangle.min.x as u16, a.rectangle.min.y as u16),
+            None if self.size < MAX_SIZE => Alloc::Grow(self.size * 2),
+            None => Alloc::Full,
+        }
+    }
+
+    pub fn grow(&mut self, new_size: u32) {
+        self.alloc.grow(size2(new_size as i32, new_size as i32));
+        self.size = new_size;
+    }
+
+    /// Drops every glyph (keeps the current texture size).
+    pub fn clear(&mut self) {
+        self.ascii.fill(None);
+        self.other.clear();
+        self.alloc.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_roundtrip() {
+        let mut c = GlyphCache::new();
+        let e = GlyphEntry { x: 1, y: 2, w: 3, h: 4, left: 0, top: 5 };
+        c.insert('a' as u32, 1, e);
+        c.insert('─' as u32, 0, e);
+        assert_eq!(c.get('a' as u32, 1), Some(e));
+        assert_eq!(c.get('a' as u32, 0), None);
+        assert_eq!(c.get('─' as u32, 0), Some(e));
+        c.clear();
+        assert_eq!(c.get('a' as u32, 1), None);
+    }
+
+    #[test]
+    fn grows_then_fills() {
+        let mut c = GlyphCache::new();
+        let mut grew = false;
+        for _ in 0..10_000 {
+            match c.allocate(60, 60) {
+                Alloc::At(..) => {}
+                Alloc::Grow(n) => {
+                    grew = true;
+                    c.grow(n);
+                }
+                Alloc::Full => break,
+            }
+        }
+        assert!(grew);
+        assert_eq!(c.size(), MAX_SIZE);
+    }
+}

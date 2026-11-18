@@ -18,7 +18,7 @@ brizna-theme = { path = "crates/theme" }
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 windows = "0.62"
 vte = { version = "0.15", default-features = false }
-swash = { version = "0.2", default-features = false, features = ["scale", "render"] }
+swash = { version = "0.2", default-features = false, features = ["std", "scale", "render"] }
 etagere = "0.3"
 unicode-width = { version = "0.2", default-features = false }
 parking_lot = "0.13"
