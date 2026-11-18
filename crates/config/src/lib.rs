@@ -1,7 +1,7 @@
 //! TOML configuration: `%APPDATA%\<APP_NAME>\config.toml`.
 //! A missing or invalid file falls back to the defaults (errors are reported
-//! to the caller; they never abort startup).
-//! Hot-reload via `notify` arrives in Phase 1.
+//! to the caller; they never abort startup). The app watches the directory
+//! and calls `reload` when the file changes.
 
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -9,7 +9,7 @@ use std::path::PathBuf;
 /// Used for the config directory name.
 pub const APP_NAME: &str = "brizna";
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 #[derive(Default)]
 pub struct Config {
@@ -21,7 +21,7 @@ pub struct Config {
     pub gpu: GpuPreference,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct FontConfig {
     /// Size in logical px (multiplied by the monitor scale factor).
@@ -31,7 +31,7 @@ pub struct FontConfig {
     pub line_height: f32,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct WindowConfig {
     /// Inner padding in logical px.
@@ -49,13 +49,13 @@ pub enum CursorShape {
     Underline,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct CursorConfig {
     pub shape: CursorShape,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ShellConfig {
     /// Program to launch. `None` -> `pwsh.exe`, falling back to `powershell.exe`.
@@ -65,7 +65,7 @@ pub struct ShellConfig {
     pub cwd: Option<PathBuf>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ScrollbackConfig {
     pub lines: usize,
@@ -108,16 +108,23 @@ pub fn config_path() -> Option<PathBuf> {
 
 /// Loads the config. Returns the effective config and, if something went wrong, the error.
 pub fn load() -> (Config, Option<String>) {
+    match reload() {
+        Ok(cfg) => (cfg, None),
+        Err(e) => (Config::default(), Some(e)),
+    }
+}
+
+/// Reads the config again. A missing file (or no `APPDATA`) gives the
+/// defaults; an unreadable or invalid one is an error, so a hot reload can
+/// keep the previous config.
+pub fn reload() -> Result<Config, String> {
     let Some(path) = config_path() else {
-        return (Config::default(), None);
+        return Ok(Config::default());
     };
     match std::fs::read_to_string(&path) {
-        Ok(text) => match parse(&text) {
-            Ok(cfg) => (cfg, None),
-            Err(e) => (Config::default(), Some(format!("{}: {e}", path.display()))),
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Config::default(), None),
-        Err(e) => (Config::default(), Some(format!("{}: {e}", path.display()))),
+        Ok(text) => parse(&text).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }
 
