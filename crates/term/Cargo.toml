@@ -1,0 +1,10 @@
+[package]
+name = "wisp-term"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+vte.workspace = true
+unicode-width.workspace = true
