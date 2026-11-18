@@ -31,6 +31,13 @@ impl Rgba {
     pub const fn with_alpha(self, a: u8) -> Self {
         Self((self.0 & 0x00ff_ffff) | (a as u32) << 24)
     }
+    /// `self` drawn with its alpha over the opaque color `under`; the
+    /// result is opaque.
+    pub fn over(self, under: Rgba) -> Rgba {
+        let a = self.a() as u32;
+        let mix = |o: u8, u: u8| ((o as u32 * a + u as u32 * (255 - a) + 127) / 255) as u8;
+        Rgba::rgb(mix(self.r(), under.r()), mix(self.g(), under.g()), mix(self.b(), under.b()))
+    }
     pub fn to_f32(self) -> [f32; 4] {
         [self.r(), self.g(), self.b(), self.a()].map(|c| c as f32 / 255.0)
     }
@@ -115,6 +122,14 @@ mod tests {
     fn packing() {
         let c = Rgba::hex(0x123456);
         assert_eq!((c.r(), c.g(), c.b(), c.a()), (0x12, 0x34, 0x56, 0xff));
+    }
+
+    #[test]
+    fn blending() {
+        let under = Rgba::hex(0x000000);
+        assert_eq!(Rgba::hex(0xff8040).over(under), Rgba::hex(0xff8040));
+        assert_eq!(Rgba::new(0xff, 0x80, 0x40, 0).over(Rgba::hex(0x123456)), Rgba::hex(0x123456));
+        assert_eq!(Rgba::new(0xff, 0xff, 0xff, 0x80).over(under), Rgba::hex(0x808080));
     }
 
     #[test]
