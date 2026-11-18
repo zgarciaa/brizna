@@ -8,6 +8,7 @@ mod input;
 mod mouse;
 mod session;
 mod snapshot;
+mod win32key;
 
 use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
 use windows::core::HSTRING;

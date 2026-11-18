@@ -1,10 +1,67 @@
-//! Keyboard -> bytes for the PTY (xterm-style encoding).
+//! Keyboard -> bytes for the PTY.
 //!
-//! Phase 0 sends plain VT input; ConPTY translates it to console input
-//! records. Phase 1 adds win32-input-mode (`CSI ? 9001 h`) so combos like
-//! Ctrl+Backspace reach PSReadLine losslessly.
+//! ConPTY turns on win32-input-mode (`CSI ? 9001 h`) at startup: every key
+//! press and release then goes as a console `KEY_EVENT_RECORD`
+//! (`encode_win32`), so combos like Ctrl+Backspace reach PSReadLine
+//! losslessly. Without it keys use the xterm encoding (`encode_key`).
 
+use std::io::Write;
 use winit::keyboard::{Key, ModifiersState, NamedKey};
+
+/// `dwControlKeyState` flags of a console key event.
+pub mod cs {
+    pub const RIGHT_ALT: u32 = 0x0001;
+    pub const LEFT_ALT: u32 = 0x0002;
+    pub const RIGHT_CTRL: u32 = 0x0004;
+    pub const LEFT_CTRL: u32 = 0x0008;
+    pub const SHIFT: u32 = 0x0010;
+    pub const NUMLOCK: u32 = 0x0020;
+    pub const SCROLLLOCK: u32 = 0x0040;
+    pub const CAPSLOCK: u32 = 0x0080;
+    pub const ENHANCED: u32 = 0x0100;
+}
+
+/// One key event in win32-input-mode: the fields of a console
+/// `KEY_EVENT_RECORD`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Win32Key {
+    /// Virtual-key code.
+    pub vk: u16,
+    /// Scan code (without the 0xE0 prefix; `cs::ENHANCED` carries it).
+    pub sc: u16,
+    /// UTF-16 code unit the key produces, 0 if none.
+    pub uc: u16,
+    pub down: bool,
+    /// `cs::*` flags.
+    pub cs: u32,
+}
+
+/// `CSI Vk ; Sc ; Uc ; Kd ; Cs ; Rc _` (Windows Terminal's
+/// win32-input-mode spec). Repeats arrive as separate events, so `Rc` is 1.
+pub fn encode_win32(k: Win32Key, out: &mut Vec<u8>) {
+    let _ = write!(out, "[{};{};{};{};{};1_", k.vk, k.sc, k.uc, k.down as u8, k.cs);
+}
+
+/// The key only changes modifier or lock state: pressing it does not
+/// count as typing (no scroll to the prompt, the selection stays).
+pub fn is_modifier(key: &Key) -> bool {
+    matches!(
+        key,
+        Key::Named(
+            NamedKey::Shift
+                | NamedKey::Control
+                | NamedKey::Alt
+                | NamedKey::AltGraph
+                | NamedKey::Super
+                | NamedKey::Meta
+                | NamedKey::Hyper
+                | NamedKey::CapsLock
+                | NamedKey::NumLock
+                | NamedKey::ScrollLock
+                | NamedKey::Fn
+        )
+    )
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Mods {
@@ -266,6 +323,37 @@ mod tests {
         // Other escapes and the start marker are kept.
         assert_eq!(paste("\x1b[200~\x1b[1m", true), b"\x1b[200~\x1b[200~\x1b[1m\x1b[201~");
         assert_eq!(paste("\x1b[201~", false), b"\x1b[201~");
+    }
+
+    fn win32(k: Win32Key) -> Vec<u8> {
+        let mut out = Vec::new();
+        encode_win32(k, &mut out);
+        out
+    }
+
+    #[test]
+    fn win32_input_mode_records() {
+        // 'a' down and up.
+        let a = Win32Key { vk: 0x41, sc: 0x1e, uc: 'a' as u16, down: true, cs: 0 };
+        assert_eq!(win32(a), b"[65;30;97;1;0;1_");
+        assert_eq!(win32(Win32Key { uc: 0, down: false, ..a }), b"[65;30;0;0;0;1_");
+        // Ctrl+Backspace: the case plain VT cannot tell from Backspace.
+        let k = Win32Key { vk: 0x08, sc: 0x0e, uc: 0x7f, down: true, cs: cs::LEFT_CTRL };
+        assert_eq!(win32(k), b"[8;14;127;1;8;1_");
+        // Left arrow is an enhanced key, with NumLock on.
+        let k = Win32Key { vk: 0x25, sc: 0x4b, uc: 0, down: true, cs: cs::ENHANCED | cs::NUMLOCK };
+        assert_eq!(win32(k), b"[37;75;0;1;288;1_");
+        // AltGr+Q = '@' (Latin American layout): Windows reports LCtrl + RAlt.
+        let k = Win32Key { vk: 0x51, sc: 0x10, uc: '@' as u16, down: true, cs: cs::LEFT_CTRL | cs::RIGHT_ALT };
+        assert_eq!(win32(k), b"[81;16;64;1;9;1_");
+    }
+
+    #[test]
+    fn modifiers_are_not_typing() {
+        assert!(is_modifier(&Key::Named(NamedKey::Shift)));
+        assert!(is_modifier(&Key::Named(NamedKey::CapsLock)));
+        assert!(!is_modifier(&Key::Named(NamedKey::Enter)));
+        assert!(!is_modifier(&ch("a")));
     }
 
     #[test]

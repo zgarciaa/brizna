@@ -1,10 +1,11 @@
 //! Window, event loop and wiring between input, session and renderer.
 
 use crate::clipboard;
-use crate::input::{Mods, encode_key, encode_paste};
+use crate::input::{Mods, encode_key, encode_paste, encode_win32, is_modifier};
 use crate::mouse::{self, Action, Button};
 use crate::session::Session;
 use crate::snapshot;
+use crate::win32key::{self, LastKeyMsg};
 use brizna_config::{Config, GpuPreference as CfgGpu};
 use brizna_render::{CellMetrics, D3D11Renderer, Frame, GpuPreference, RenderError, Renderer};
 use brizna_term::{MouseMode, SelectionKind, Side};
@@ -15,8 +16,9 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::platform::windows::EventLoopBuilderExtWindows;
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Window, WindowId};
@@ -95,6 +97,8 @@ pub struct App {
     bench: bool,
     shown: bool,
     key_buf: Vec<u8>,
+    /// Last key message seen by the message hook (`win32key`).
+    last_key: LastKeyMsg,
     mouse: Mouse,
     double_click: Duration,
     error: Option<String>,
@@ -316,11 +320,15 @@ impl App {
         run.window.request_redraw();
     }
 
-    fn on_key(&mut self, key: &Key, text: Option<&str>) {
+    fn on_key(&mut self, event: &KeyEvent) {
+        let msg = self.last_key.take();
+        let key = &event.logical_key;
+        let pressed = event.state == ElementState::Pressed;
         let mods = Mods::from(self.modifiers);
         // Clipboard keys (Windows Terminal style): Ctrl+Shift+C/V always,
         // Ctrl+V, and Ctrl+C while something is selected (else it is ^C).
-        if mods.ctrl
+        if pressed
+            && mods.ctrl
             && !mods.alt
             && let Key::Character(s) = key
         {
@@ -337,7 +345,7 @@ impl App {
         }
         let Some(run) = self.run.as_mut() else { return };
         // Local scrollback navigation.
-        if mods.shift && !mods.ctrl {
+        if pressed && mods.shift && !mods.ctrl {
             let page = run.rows as isize - 1;
             let delta = match key {
                 Key::Named(NamedKey::PageUp) => Some(page),
@@ -353,9 +361,23 @@ impl App {
         self.key_buf.clear();
         {
             let mut term = run.session.term.lock();
-            encode_key(key, text, mods, term.modes().app_cursor, &mut self.key_buf);
-            // Typing (not a bare modifier) goes back to the prompt.
-            if !self.key_buf.is_empty() {
+            if term.modes().win32_input {
+                // Presses and releases, modifiers included.
+                match win32key::key_event(event, msg) {
+                    Some(k) => encode_win32(k, &mut self.key_buf),
+                    None if pressed => {
+                        if let Some(t) = event.text.as_deref() {
+                            self.key_buf.extend_from_slice(t.as_bytes());
+                        }
+                    }
+                    None => {}
+                }
+            } else if pressed {
+                encode_key(key, event.text.as_deref(), mods, term.modes().app_cursor, &mut self.key_buf);
+            }
+            // Typing (not a release or a bare modifier) goes back to the
+            // prompt.
+            if pressed && !self.key_buf.is_empty() && !is_modifier(key) {
                 term.scroll_to_bottom();
                 term.clear_selection();
             }
@@ -609,9 +631,8 @@ impl ApplicationHandler<UserEvent> for App {
                     run.window.request_redraw();
                 }
             }
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                self.on_key(&event.logical_key, event.text.as_deref());
-            }
+            // Synthetic events (keys held while focus changes) are not typed.
+            WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => self.on_key(&event),
             WindowEvent::MouseWheel { delta, .. } => self.on_wheel(delta),
             WindowEvent::MouseInput { state, button, .. } => self.on_mouse_button(state, button),
             WindowEvent::CursorMoved { position, .. } => self.on_cursor_moved(position),
@@ -647,7 +668,11 @@ pub fn run(start: Instant) -> Result<(), String> {
     if let Some(e) = cfg_err {
         eprintln!("config error (using defaults): {e}");
     }
-    let event_loop = EventLoop::<UserEvent>::with_user_event().build().map_err(|e| e.to_string())?;
+    let last_key = LastKeyMsg::default();
+    let event_loop = EventLoop::<UserEvent>::with_user_event()
+        .with_msg_hook(win32key::hook(last_key.clone()))
+        .build()
+        .map_err(|e| e.to_string())?;
     let mut app = App {
         cfg,
         theme: &PHENOMENON,
@@ -658,7 +683,8 @@ pub fn run(start: Instant) -> Result<(), String> {
         start,
         bench: std::env::var_os("BRIZNA_BENCH").is_some(),
         shown: false,
-        key_buf: Vec::with_capacity(16),
+        key_buf: Vec::with_capacity(32),
+        last_key,
         mouse: Mouse::default(),
         double_click: Duration::from_millis(unsafe { GetDoubleClickTime() } as u64),
         error: None,
