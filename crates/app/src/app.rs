@@ -2,11 +2,12 @@
 
 use crate::clipboard;
 use crate::input::{Mods, encode_key, encode_paste};
+use crate::mouse::{self, Action, Button};
 use crate::session::Session;
 use crate::snapshot;
 use brizna_config::{Config, GpuPreference as CfgGpu};
 use brizna_render::{CellMetrics, D3D11Renderer, Frame, GpuPreference, RenderError, Renderer};
-use brizna_term::{SelectionKind, Side};
+use brizna_term::{MouseMode, SelectionKind, Side};
 use brizna_theme::{PHENOMENON, Theme};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -55,7 +56,33 @@ struct Mouse {
     /// Clicks in the current series (1..=3).
     clicks: u8,
     next_autoscroll: Option<Instant>,
+    /// Buttons whose press went to the application (`bit`); their drags
+    /// and release go there too, whatever the modifiers are by then.
+    reported: u8,
+    /// Cell of the last report, so motion is reported once per cell.
+    report_cell: (usize, usize),
+    /// Mouse mode seen last, so motion nothing reports skips the lock.
+    mode: MouseMode,
+    /// Scroll not applied yet, in lines (fractions from touchpads).
+    wheel: f64,
 }
+
+fn bit(b: Button) -> u8 {
+    match b {
+        Button::Left => 1,
+        Button::Middle => 2,
+        Button::Right => 4,
+        Button::WheelUp | Button::WheelDown => 0,
+    }
+}
+
+/// The held button a drag reports: the lowest one, as xterm does.
+fn held_button(reported: u8) -> Option<Button> {
+    [Button::Left, Button::Middle, Button::Right].into_iter().find(|&b| reported & bit(b) != 0)
+}
+
+/// Lines one wheel notch scrolls locally; a report is one notch.
+const LINES_PER_NOTCH: f64 = 3.0;
 
 pub struct App {
     cfg: Config,
@@ -178,6 +205,7 @@ impl App {
         let bench = self.bench;
         let (title, stats, clip) = {
             let mut term = run.session.term.lock();
+            self.mouse.mode = term.modes().mouse;
             snapshot::update(&mut run.frame, &mut term, self.theme, self.cfg.cursor.shape, self.focused);
             term.clear_damage();
             let title = term.take_title();
@@ -338,7 +366,68 @@ impl App {
         }
     }
 
+    /// Sends `count` reports of `action` at the cell under the pointer if
+    /// the application turned a mouse mode on. Returns false when none is
+    /// on, so the event is handled locally.
+    fn report_mouse(&mut self, button: Option<Button>, action: Action, count: usize) -> bool {
+        let Some(run) = self.run.as_ref() else { return false };
+        let (row, col, _) = cell_at(run, self.mouse.pos);
+        let cell = (col, clamp_row(run, row));
+        let mods = Mods::from(self.modifiers);
+        let mut buf = Vec::new();
+        {
+            let mut term = run.session.term.lock();
+            let modes = term.modes();
+            let (mode, sgr) = (modes.mouse, modes.sgr_mouse);
+            self.mouse.mode = mode;
+            if mode == MouseMode::Off {
+                return false;
+            }
+            if !mouse::wants(mode, action, self.mouse.reported != 0)
+                || (action == Action::Motion && cell == self.mouse.report_cell)
+            {
+                return true;
+            }
+            if action == Action::Press && term.has_selection() {
+                term.clear_selection();
+                run.window.request_redraw();
+            }
+            for _ in 0..count {
+                mouse::encode(button, action, mods, cell.0, cell.1, sgr, &mut buf);
+            }
+        }
+        self.mouse.report_cell = cell;
+        if !buf.is_empty() {
+            run.session.write(buf);
+        }
+        true
+    }
+
     fn on_mouse_button(&mut self, state: ElementState, button: MouseButton) {
+        let b = match button {
+            MouseButton::Left => Some(Button::Left),
+            MouseButton::Middle => Some(Button::Middle),
+            MouseButton::Right => Some(Button::Right),
+            _ => None,
+        };
+        // With a mouse mode on, buttons go to the application; Shift keeps
+        // them local (selection, paste).
+        if let Some(b) = b {
+            match state {
+                ElementState::Pressed if !self.modifiers.shift_key() => {
+                    if self.report_mouse(Some(b), Action::Press, 1) {
+                        self.mouse.reported |= bit(b);
+                        return;
+                    }
+                }
+                ElementState::Released if self.mouse.reported & bit(b) != 0 => {
+                    self.mouse.reported &= !bit(b);
+                    self.report_mouse(Some(b), Action::Release, 1);
+                    return;
+                }
+                _ => {}
+            }
+        }
         match (button, state) {
             (MouseButton::Left, ElementState::Pressed) => {
                 let Some(run) = self.run.as_ref() else { return };
@@ -378,6 +467,10 @@ impl App {
     fn on_cursor_moved(&mut self, pos: PhysicalPosition<f64>) {
         self.mouse.pos = pos;
         if !self.mouse.selecting {
+            let m = &self.mouse;
+            if m.reported != 0 || (m.mode == MouseMode::Motion && !self.modifiers.shift_key()) {
+                self.report_mouse(held_button(m.reported), Action::Motion, 1);
+            }
             return;
         }
         let Some(run) = self.run.as_ref() else { return };
@@ -422,14 +515,31 @@ impl App {
     }
 
     fn on_wheel(&mut self, delta: MouseScrollDelta) {
-        let Some(run) = self.run.as_mut() else { return };
-        let lines = match delta {
-            MouseScrollDelta::LineDelta(_, y) => (y * 3.0).round() as isize,
-            MouseScrollDelta::PixelDelta(p) => (p.y / run.renderer.cell_metrics().height as f64).round() as isize,
+        let Some(run) = self.run.as_ref() else { return };
+        self.mouse.wheel += match delta {
+            MouseScrollDelta::LineDelta(_, y) => y as f64 * LINES_PER_NOTCH,
+            MouseScrollDelta::PixelDelta(p) => p.y / run.renderer.cell_metrics().height as f64,
         };
+        // With a mouse mode on (and no Shift) each notch is a wheel button
+        // press for the application.
+        let report = !self.modifiers.shift_key() && run.session.term.lock().modes().mouse != MouseMode::Off;
+        if report {
+            let notches = (self.mouse.wheel / LINES_PER_NOTCH).trunc();
+            self.mouse.wheel -= notches * LINES_PER_NOTCH;
+            let button = if notches > 0.0 { Button::WheelUp } else { Button::WheelDown };
+            if notches == 0.0 || self.report_mouse(Some(button), Action::Press, notches.abs() as usize) {
+                return;
+            }
+            // The mode went off meanwhile: scroll locally.
+            self.mouse.wheel += notches * LINES_PER_NOTCH;
+        }
+        let lines = self.mouse.wheel.trunc();
+        self.mouse.wheel -= lines;
+        let lines = lines as isize;
         if lines == 0 {
             return;
         }
+        let Some(run) = self.run.as_mut() else { return };
         let mut term = run.session.term.lock();
         if term.is_alt_screen() {
             // Alternate scroll: TUIs (less, vim) get arrow keys.
@@ -485,6 +595,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if !f {
                     // The button release may never arrive.
                     self.mouse.selecting = false;
+                    self.mouse.reported = 0;
                 }
                 if let Some(run) = self.run.as_ref() {
                     let focus_events = {

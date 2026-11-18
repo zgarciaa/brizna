@@ -5,6 +5,7 @@
 mod app;
 mod clipboard;
 mod input;
+mod mouse;
 mod session;
 mod snapshot;
 
