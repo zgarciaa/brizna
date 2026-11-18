@@ -112,7 +112,8 @@ grapheme shaping with `rustybuzz`, font/emoji fallback, sampled theme.
 
 ### Paged scrollback
 - `PagePool`: 64 KiB pages, recycled; keeps at most ~4 free pages and gives
-  the rest back to the allocator (memory is returned after `clear` / ED 3).
+  the rest back to the allocator. An explicit clear (ED 3, RIS, a cap of 0)
+  frees the pool too, so all scrollback memory is returned.
 - A page's cells grow from the front of its buffer and its segment headers
   (`start, len, rows, wide, wrapped`, one 8-byte word each) from the back, so
   an empty line costs 8 B. A *segment* is the content of one logical line:
@@ -358,7 +359,7 @@ adapter, 1000×640 logical window at 17 px Hack, pwsh 7 idle):
 Startup breakdown: window 16 ms, D3D11 device ~90 ms (overlapped with the
 ConPTY + pwsh spawn), first present ~30 ms.
 
-### Phase 1 — in progress
+### Phase 1 — done (2026-11-18)
 
 Scrollback baseline (milestone 2, 2026-11-18) with the Phase 0 `VecDeque` of
 trimmed rows, `cargo xtask mem-bench --scenario scrollback` (100k corpus
@@ -503,20 +504,34 @@ Known failures and why:
 | Criterion | Result |
 |---|---|
 | vttest menus 1, 2, 3, 6, 8 | **Pass**, known failures above |
-| Idle (1 window, pwsh) | **9.1 MB** private (28.5 MB WS), first frame 148 ms — < 35 MB **PASS** |
-| 100k-line scrollback | **+11.5 MB** over idle (88.8 B/line, 99 964 lines) — < 15 MB **PASS** |
-| Memory after `clear` | 2.8 MB above idle: 8.7 of the 11.5 MB come back. **Open**, see below |
+| Idle (1 window, pwsh) | **9.1 MB** private (28.5 MB WS), first frame 137 ms — < 35 MB **PASS** |
+| 100k-line scrollback | **+9.3–9.5 MB** over a warm idle (88.8 B/line, 99 964 lines) — < 15 MB **PASS** |
+| Memory after `clear` | **0.4–0.6 MB** above idle over three runs — **PASS** (< 1 MB slack) |
 | 0 allocations per frame | **PASS** with the `alloc-count` feature (below) |
 
-The post-`clear` residue splits in two. **1.6 MB** shows up the same with
-only 64 scrollback lines (`--lines 100`), so it is not scrollback: it is the
-state kept for drawing a full screen, reused on purpose so frames do not
-allocate (the 8192-instance dynamic vertex buffer, the driver's renamed
-copies of it, the instance `Vec`). The rest grows with the history (2.2 MB
-at 5k lines, 2.8 MB at 100k), so about **1.2 MB** is the heap keeping
-memory from the freed cold-page buffers: `Term`'s accounting drops to the
-pool's 256 KiB after ED 3, and `HeapCompact` gives nothing back. Candidates:
-compressed pages in one arena per N pages, or `VirtualAlloc` for them.
+**Post-`clear` residue.** It used to be 2.8 MB, and it was not the
+scrollback heap. `HeapSummary` showed the process heap only 0.7 MB above
+idle after ED 3, and `VirtualQuery` placed the rest in two driver regions:
+a 1 MB write-combined block (the GPU memory behind the renamed copies of
+the dynamic instance buffer) and the driver's command memory, which grew
+with the frames in flight during the 1.5 s ingest (`IDXGIDevice3::Trim`
+gave back almost nothing). Three changes:
+- `SetMaximumFrameLatency(1)`: fewer frames in flight, so the driver keeps
+  ~0.5 MB less. It also cuts input latency, and the ingest drops from
+  1.5 s to 1.3 s.
+- The scenario's idle sample was a blank screen that had never uploaded an
+  instance, so the renderer's steady state (the write-combined block, the
+  instance `Vec`) showed up as residue. The corpus shell now draws and
+  erases one screen of text before the idle sample. The scrollback delta
+  therefore reads ~2 MB lower than milestones 2–10, which included that
+  warm-up.
+- An explicit clear frees the page pool too (256 KiB).
+
+What is left (~0.5 MB) is heap slack plus the driver's command memory.
+
+Startup and idle CPU stay the same with frame latency 1. The first frame
+took 119–137 ms across the runs, and a live check (typing, two resizes)
+used 0 ms of CPU over 5 s idle.
 
 Allocations per frame: `cargo build --release --features alloc-count` logs
 every frame that allocates on the UI thread. With pwsh printing 15 000
