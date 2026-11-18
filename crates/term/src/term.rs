@@ -194,6 +194,17 @@ impl Term {
         self.s.scrollback.cell_bytes()
     }
 
+    /// Heap bytes owned by the scrollback (see `Scrollback::heap_bytes`).
+    pub fn scrollback_heap_bytes(&self) -> usize {
+        self.s.scrollback.heap_bytes()
+    }
+
+    /// Stored (trimmed) length of scrollback line `idx`, `0` = the oldest.
+    #[cfg(test)]
+    pub(crate) fn scrollback_line_len(&self, idx: usize) -> usize {
+        self.s.scrollback.get(idx).map_or(0, |l| l.cells.len())
+    }
+
     /// Cursor position in the view (row, col), if it should be drawn.
     pub fn cursor(&self) -> Option<(usize, usize)> {
         let s = &self.s;

@@ -2,6 +2,7 @@
 //! the VT parser.
 
 pub mod cell;
+pub mod corpus;
 pub mod grid;
 pub mod style;
 mod term;

@@ -173,4 +173,10 @@ impl Scrollback {
     pub fn cell_bytes(&self) -> usize {
         self.lines.iter().map(|l| l.cells.len() * std::mem::size_of::<Cell>()).sum()
     }
+
+    /// Heap bytes owned by the scrollback: line slots plus cells. Excludes
+    /// allocator overhead (`mem-bench` measures the real process cost).
+    pub fn heap_bytes(&self) -> usize {
+        self.lines.capacity() * std::mem::size_of::<ScrollbackLine>() + self.cell_bytes()
+    }
 }
