@@ -15,7 +15,18 @@ cargo xtask mem-bench                 # builds release, launches brizna, measure
 cargo xtask mem-bench --no-build      # reuse target\release\brizna.exe
 cargo xtask mem-bench --settle 8      # wait longer for the shell to go idle
 cargo xtask mem-bench --exe <path>    # measure another terminal for comparison
+cargo xtask mem-bench --scenario scrollback            # 100k-line scrollback budget
+cargo xtask mem-bench --scenario scrollback --lines 20000
 ```
+
+The `scrollback` scenario points `APPDATA` at `target\mem-bench\scrollback`,
+whose `config.toml` makes `xtask emit-corpus` the shell. It measures idle
+first, then lets the shell print the deterministic corpus
+(`brizna_term::corpus`), waits for the `bench:done` title (the app prints
+its scrollback stats to stderr on `bench:*` titles), measures again, clears
+screen + scrollback and measures a third time. The budget is the Private
+Bytes delta over idle; "memory returned" checks the post-clear value. The
+unit-level twin is the ignored test `corpus::tests::scrollback_100k_lines_budget`.
 
 The xtask launches the exe with `BRIZNA_BENCH=1` (the app prints
 `first_frame_ms=<n>` to stderr), waits for the shell to settle, samples
@@ -39,6 +50,10 @@ budget was exceeded.
 - Startup target: first frame < 150 ms.
 
 ## Report
+
+For `scrollback`, also give the delta over idle, B/line, the line count the
+terminal reports (expect `lines - (rows - 1)`) and whether a clear returned
+the memory.
 
 Always give: Private Bytes, Working Set, first-frame time, children's totals,
 pass/fail per budget line, and the delta against the previous measurement if

@@ -231,6 +231,23 @@ adapter, 1000×640 logical window at 17 px Hack, pwsh 7 idle):
 Startup breakdown: window 16 ms, D3D11 device ~90 ms (overlapped with the
 ConPTY + pwsh spawn), first present ~30 ms.
 
+### Phase 1 — in progress
+
+Scrollback baseline (milestone 2, 2026-11-18) with the Phase 0 `VecDeque` of
+trimmed rows, `cargo xtask mem-bench --scenario scrollback` (100k corpus
+lines, 40–80 cols each, 132-col window):
+
+| Metric | Result | Budget |
+|---|---|---|
+| Private Bytes added by the scrollback | **52.5 MB** | < 15 MB |
+| `Term` heap accounting | 48.8 MB (511 B/line) | — |
+| Private Bytes after `clear` (ED 2 + ED 3) | 3.3 MB above idle (not fully returned) | ~0 |
+| Ingest through ConPTY | 1.4 s, no lines lost | — |
+
+The unit-level twin is `corpus::tests::scrollback_100k_lines_budget`
+(`cargo test -p brizna-term --release -- --ignored --nocapture`), ignored
+until cold-page compression lands.
+
 ### Known risks
 
 - **100k-line scrollback budget (< 15 MB).** That is ~150 B per line, i.e.

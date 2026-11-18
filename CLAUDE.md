@@ -44,6 +44,7 @@ cargo run                       # launch brizna (debug, has a console for logs)
 cargo build --release           # LTO fat, panic=abort, target-cpu=native
 cargo test --workspace          # unit tests (term, pty, theme, config, ...)
 cargo xtask mem-bench           # release build + RAM measurement vs budget
+cargo xtask mem-bench --scenario scrollback   # 100k-line scrollback budget
 cargo clippy --workspace --all-targets
 ```
 
