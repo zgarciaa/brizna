@@ -7,6 +7,7 @@ use crate::mouse::{self, Action, Button};
 use crate::session::Session;
 use crate::snapshot;
 use crate::system_theme;
+use crate::ui_sample;
 use crate::win32key::{self, LastKeyMsg};
 use brizna_config::{Config, GpuPreference as CfgGpu, ThemeChoice};
 use brizna_render::{
@@ -46,6 +47,8 @@ struct Running {
     surface: D3D11Surface,
     /// The window's UI primitives, refilled every frame.
     scene: Scene,
+    /// `BRIZNA_BENCH` only: draw the UI sample (`bench:ui-sample`).
+    ui_sample: bool,
     session: Session,
     /// `mem-bench` only: sessions opened by `bench:tab-new` / `bench:split`
     /// titles and never drawn, so the tabs scenario can measure the non-UI
@@ -309,6 +312,11 @@ fn bench_op(run: &mut Running, cfg: &Config, proxy: &EventLoopProxy<UserEvent>, 
             run.extra.pop();
             op
         }
+        Some(op @ "ui-sample") => {
+            run.ui_sample = true;
+            run.window.request_redraw();
+            op
+        }
         _ => return,
     };
     eprintln!("bench op={op} panes={}", 1 + run.extra.len());
@@ -373,6 +381,7 @@ impl App {
             gpu,
             surface,
             scene: Scene::default(),
+            ui_sample: false,
             session,
             extra: Vec::new(),
             frame,
@@ -411,6 +420,10 @@ impl App {
         outbox.apply(run, &self.cfg, &self.proxy);
         self.frames += 1;
         run.scene.reset(run.frame.default_bg, self.theme.text_contrast);
+        if run.ui_sample {
+            let (m, um) = (run.gpu.cell_metrics(), run.gpu.ui_metrics());
+            ui_sample::build(&mut run.scene, &mut run.frame, self.theme, m, um, run.scale);
+        }
         match run.gpu.render(&mut run.surface, &run.scene, std::iter::once(&run.frame)) {
             Ok(Presented::Shown) => {
                 if let Some((at, h)) = run.restored.take() {

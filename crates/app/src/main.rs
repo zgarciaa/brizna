@@ -12,6 +12,7 @@ mod mouse;
 mod session;
 mod snapshot;
 mod system_theme;
+mod ui_sample;
 mod win32key;
 
 use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
