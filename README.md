@@ -25,6 +25,7 @@ cargo xtask mem-bench
 Config: `%APPDATA%\brizna\config.toml`, for example:
 
 ```toml
+theme = "dark"      # "dark" | "light" | "system" (follows Windows)
 gpu = "low-power"   # "low-power" | "high-performance" | "system"
 
 [font]

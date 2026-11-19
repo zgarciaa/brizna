@@ -50,6 +50,7 @@ cargo xtask mem-bench --scenario tabs         # per-tab / per-pane cost, returne
 cargo xtask mem-bench --scenario minimized    # memory while minimized
 cargo clippy --workspace --all-targets
 cargo build --release --features alloc-count   # logs frames that allocate on the UI thread
+cargo xtask screenshot          # captures of the theme sample in both themes (target\screenshots)
 ```
 
 `fxc.exe` (Windows SDK) is required to build `brizna-render`; `build.rs` finds it
@@ -63,7 +64,7 @@ under `C:\Program Files (x86)\Windows Kits\10\bin\<ver>\x64` or via `FXC`.
 - `Term` is shared as `Arc<parking_lot::FairMutex<Term>>`; the UI thread only
   holds the lock to copy damaged rows. Parsing never happens on the UI thread.
 - Colors cross crate boundaries as packed RGBA `u32` (`brizna_theme::Rgba`).
-- Theme values in `crates/theme` are provisional until the own dark and
-  light themes land (Phase 2, milestone 4).
+- Theme colors (`DARK`, `LIGHT` in `crates/theme`) must keep passing the
+  WCAG contrast tests there; review a change with `cargo xtask screenshot`.
 - Git: this is a personal repo (`zgarciaa/brizna`, private). Commits use the
   repo-local identity; push over SSH. Create or manage the GitHub repo with `gh`.

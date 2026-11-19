@@ -81,14 +81,21 @@ window asks winit for a dark native title bar.
 - Config `theme = "dark" | "light" | "system"` at the top level
   (`ThemeChoice`, kebab-case, default `dark`), with parse tests and an
   unknown value as an error.
-- The app keeps the resolved `&'static Theme`. `system` follows the Windows
-  app mode through winit: the window is built with `with_theme(None)`, the
-  first theme comes from `Window::theme()`, and `WindowEvent::ThemeChanged`
-  (winit sends it on Windows from `WM_SETTINGCHANGE`, only while no theme
-  is forced) switches it live. `dark` and `light` pass `Some(..)`, which
-  also sets `DWMWA_USE_IMMERSIVE_DARK_MODE` on the native title bar until
-  milestone 7 draws our own. No new crates or `windows` features.
-- A theme change, from a reload or `ThemeChanged`: `set_theme` on the
+- The app keeps the resolved `&'static Theme`. The window is always built
+  with a forced theme (`with_theme(Some(..))`), which makes winit darken or
+  lighten the native title bar until milestone 7 draws our own. `system`
+  does not go through winit: in winit 0.30.13 `ThemeChanged` only reaches a
+  window built with `with_theme(None)`, `set_theme` does not change that
+  later, and such a window gets its frame reset to the system theme on
+  every `WM_SETTINGCHANGE`, even while brizna forces one. Instead
+  `crates/app/src/system_theme.rs` reads `AppsUseLightTheme` under
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`
+  (`RegGetValueW`; a missing value means light) and installs a window
+  subclass (`SetWindowSubclass`) that sends `UserEvent::SystemTheme` on
+  `WM_SETTINGCHANGE` with `"ImmersiveColorSet"`. That adds the `windows`
+  features `Win32_System_Registry` and `Win32_UI_Shell` (the latter was
+  planned for milestone 7); no crates.
+- A theme change, from a reload or `SystemTheme`: `set_theme` on the
   window, `mark_all_dirty`, one redraw. The snapshot already resolves the
   colors and `default_bg` for every dirty row, so nothing else is needed.
   While minimized only the theme is stored; the restore marks everything
@@ -426,6 +433,8 @@ The roadmap budget stays. Proposed additions:
    the window without a restart (also while minimized, seen on restore),
    `system` follows the Windows app mode live, screenshots of both themes
    are reviewed and recorded in *Results*, idle Private Bytes unchanged.
+   **Done 2026-11-19** (see *Results*; a real change of the Windows app
+   mode is still to be tried by hand).
 5. Procedural glyphs, underline styles and underline color.
 6. Renderer split into `Gpu` / `Surface`, scene with per-pane ranges, SDF
    kinds, UI text.
@@ -592,3 +601,39 @@ blocking: drawing while cloaked on another virtual desktop (moved to
 milestone 7), the locked session and the display off (not tried), and the
 cause of the GPU memory that does not come back after the restore (9 MB
 less than visible, so not a cost).
+
+### Milestone 4 — themes (done 2026-11-19)
+
+Release build, Intel UHD, 1400×800 logical at 125 % (1750×1000 physical).
+
+| Done when | Result |
+|---|---|
+| Contrast tests pass for both themes | **Pass** (`terminal_contrast`, `chrome_contrast`) |
+| Changing `theme` recolors without a restart | **Pass**: `cargo xtask screenshot` switches dark → light through `config.toml`; the capture's padding is `#f7f8fa` |
+| Also while minimized, seen on restore | **Pass**: light → dark while minimized, the first capture after `SW_RESTORE` is `#141518` |
+| `system` follows the Windows app mode | Partly checked: with `AppsUseLightTheme = 0` the window starts dark, and a broadcast `WM_SETTINGCHANGE` "ImmersiveColorSet" reaches the subclass (`bench op=system-theme light=false`). Flipping the real setting was not tried, because it changes the whole desktop |
+| Screenshots reviewed | Dark and light at 125 % (below) |
+| Idle Private Bytes unchanged | **9.1 MB** (was 9.1) |
+
+Contrast of the shipped values: dark foreground 13.3:1, ANSI 6.1–16:1
+(bright black 3.4:1); light foreground 14.1:1, ANSI 4.6–14:1; the
+foreground on the selection 7.7:1 (dark) and 9.0:1 (light).
+
+Screenshot review (`cargo xtask screenshot`, `target\screenshots`):
+
+- Both themes read well: the 16 colors are distinct as text and as
+  backgrounds, dim and italic stay legible, the diff, the directory listing
+  and PSReadLine's token colors look as intended. Light text at
+  `text_contrast` 0.2 has the same apparent weight as dark text at 0.6.
+- The native title bar follows a live switch (a full-window
+  `PrintWindow` after the reload shows it light).
+- Light theme: bright white text, and so PSReadLine's default inline
+  prediction (`\x1b[97;2;3m`), is unreadable, as expected for the exempt
+  pair. With the light theme, set a darker prediction in the profile:
+  ``Set-PSReadLineOption -Colors @{ InlinePrediction = "`e[90;3m" }``.
+- Curly, dotted and dashed underlines and the SGR 58 color still draw as a
+  plain underline in the foreground color (milestone 5).
+
+The other scenarios are unchanged: `minimized` passes every check (GPU
+21.5 → 1.9 MB, 0 frames, restore 2 ms), Private Bytes 9.3–9.6 MB. First
+frame 183–301 ms, over 150 ms at startup as before this milestone.
