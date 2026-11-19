@@ -13,6 +13,7 @@ pub const APP_NAME: &str = "brizna";
 #[serde(default, deny_unknown_fields)]
 #[derive(Default)]
 pub struct Config {
+    pub theme: ThemeChoice,
     pub font: FontConfig,
     pub window: WindowConfig,
     pub cursor: CursorConfig,
@@ -21,11 +22,21 @@ pub struct Config {
     pub gpu: GpuPreference,
 }
 
+/// Color theme. A top-level key: `theme = "light"`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ThemeChoice {
+    #[default]
+    Dark,
+    Light,
+    /// Follows the Windows app mode (Settings > Personalization > Colors).
+    System,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct FontConfig {
     /// Size in logical px (multiplied by the monitor scale factor).
-    /// 17 matches the author's current Warp setting.
     pub size: f32,
     /// Line height relative to the font size.
     pub line_height: f32,
@@ -146,6 +157,15 @@ mod tests {
         assert_eq!(c.font.size, 17.0);
         assert_eq!(c.cursor.shape, CursorShape::Bar);
         assert_eq!(c.gpu, GpuPreference::LowPower);
+        assert_eq!(c.theme, ThemeChoice::Dark);
+    }
+
+    #[test]
+    fn theme() {
+        assert_eq!(parse("theme = \"light\"\n").unwrap().theme, ThemeChoice::Light);
+        assert_eq!(parse("theme = \"system\"\n[font]\nsize = 14\n").unwrap().theme, ThemeChoice::System);
+        assert_eq!(parse("theme = \"dark\"\n").unwrap().theme, ThemeChoice::Dark);
+        assert!(parse("theme = \"solarized\"\n").is_err());
     }
 
     #[test]
