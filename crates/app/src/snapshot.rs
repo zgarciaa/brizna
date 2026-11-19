@@ -61,6 +61,7 @@ pub fn update(frame: &mut Frame, term: &mut Term, theme: &Theme, cursor_cfg: Cfg
     // refilled below with the new colors.
     let reverse = term.modes().reverse_screen;
     frame.default_bg = if reverse { theme.foreground.0 } else { theme.background.0 };
+    frame.text_contrast = theme.text_contrast;
     // A size change always comes with full damage in `Term` (resize marks
     // everything dirty), so every row gets refilled below.
     frame.resize(term.cols(), term.lines());

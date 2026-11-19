@@ -62,6 +62,8 @@ pub struct Frame {
     /// Row-major, `cols * rows` entries.
     pub cells: Vec<FrameCell>,
     pub default_bg: u32,
+    /// Glyph coverage contrast boost of the theme (0 = linear).
+    pub text_contrast: f32,
     pub cursor: Option<FrameCursor>,
     /// Padding in physical px (x, y).
     pub padding: [f32; 2],

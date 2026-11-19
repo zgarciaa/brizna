@@ -43,8 +43,8 @@ float4 ps_main(VSOut i) : SV_Target {
     float a = i.color.a;
     if (i.kind == 1) {
         float m = atlas.Load(int3(floor(i.uv), 0));
-        // DirectWrite-style contrast boost: slightly thickens thin strokes of
-        // light text on dark backgrounds.
+        // DirectWrite-style contrast boost: slightly thickens thin strokes.
+        // Light text on a dark background needs more of it (set per theme).
         float k = text_contrast;
         m = m * (k + 1.0) / (m * k + 1.0);
         a *= m;

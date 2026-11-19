@@ -23,8 +23,6 @@ static PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quad_ps.cso"));
 
 const KIND_RECT: u32 = 0;
 const KIND_GLYPH: u32 = 1;
-/// Contrast boost for light-on-dark text; tuned against Warp in Phase 2.
-const TEXT_CONTRAST: f32 = 0.6;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -510,7 +508,7 @@ impl Renderer for D3D11Renderer {
         let globals = Globals {
             viewport: [self.width as f32, self.height as f32],
             atlas_size: [size, size],
-            text_contrast: TEXT_CONTRAST,
+            text_contrast: frame.text_contrast,
             _pad: [0.0; 3],
         };
         let ctx = &self.ctx;
