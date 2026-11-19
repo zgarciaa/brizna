@@ -1,6 +1,6 @@
-//! `theme-sample`, `glyph-sample` and `screenshot`: fixed screens for
-//! reviewing the themes and the procedural glyphs, and captures of them in
-//! each theme.
+//! `theme-sample`, `glyph-sample`, `ui-sample` and `screenshot`: fixed
+//! screens for reviewing the themes, the procedural glyphs and the UI
+//! primitives, and captures of them in each theme.
 //!
 //! `screenshot` launches the terminal with one of the samples as its shell and
 //! captures the client area with `PrintWindow(PW_RENDERFULLCONTENT)` (a GDI
@@ -36,6 +36,53 @@ pub fn theme_sample() -> Result<(), String> {
 /// Like `theme_sample`, with the glyph sample.
 pub fn glyph_sample() -> Result<(), String> {
     print_sample(glyphs)
+}
+
+/// The shell of `screenshot --sample ui`: terminal text across the column
+/// where the app's UI sample clips the pane (`ui_sample::CLIP_COL` in
+/// `brizna-app`, 60.5), then the title `bench:ui-sample` that turns the
+/// sample on. A counter redraws a row every 100 ms, so the sample keeps
+/// drawing frames (`alloc-count` checks them).
+pub fn ui_sample() -> Result<(), String> {
+    let mut out = open_console().map_err(|e| format!("open CONOUT$: {e}"))?;
+    let mut s = String::with_capacity(16 * 1024);
+    ui(&mut s);
+    out.write_all(s.as_bytes()).and_then(|()| out.flush()).map_err(|e| format!("write: {e}"))?;
+    for n in 0u64.. {
+        std::thread::sleep(Duration::from_millis(100));
+        let tick = format!("\x1b[30;3Hframe {n}");
+        out.write_all(tick.as_bytes()).and_then(|()| out.flush()).map_err(|e| format!("write: {e}"))?;
+    }
+    Ok(())
+}
+
+fn ui(s: &mut String) {
+    use std::fmt::Write;
+    s.push_str("\x1b[H\x1b[2J\x1b[1mbrizna ui sample\x1b[0m: the pane ends in the middle of column 61\r\n");
+    // A ruler: tens, then units, so the clipped column shows.
+    for i in 0..8 {
+        let _ = write!(s, "{i:<10}");
+    }
+    s.push_str("\r\n");
+    for _ in 0..8 {
+        s.push_str("0123456789");
+    }
+    s.push_str("\r\n\r\n");
+    // Each starts a few columns before the edge and runs past it.
+    let rows = [
+        format!("{:56}\x1b[3mWWWWWWWWWW italic overhang ffff\x1b[0m", ""),
+        format!("{:56}\x1b[1;3mWWWWWWWWWW bold italic ffff\x1b[0m", ""),
+        format!("{:52}├────────┼────────┼────────┤", ""),
+        format!("{:52}███████▓▓▓▓▒▒▒▒░░░░", ""),
+        format!("{:50}\x1b[30;44m blue background across the edge \x1b[0m", ""),
+        format!("{:50}\x1b[4:3;58:5:1mcurly red underline across the edge\x1b[0m", ""),
+        format!("{:54}\x1b[7m inverse \x1b[0m 漢字漢字漢字", ""),
+    ];
+    for row in rows {
+        s.push_str(&row);
+        s.push_str("\r\n\r\n");
+    }
+    s.push_str("\x1b]0;bench:ui-sample\x07");
 }
 
 fn print_sample(f: fn(&mut String)) -> Result<(), String> {
@@ -203,6 +250,8 @@ struct Shot {
     prefix: &'static str,
     /// `font.line_height`, when not the default.
     line_height: Option<f32>,
+    /// The terminal's log line that says the sample is on screen.
+    ready: &'static str,
 }
 
 impl Shot {
@@ -230,7 +279,8 @@ fn write_config(dir: &Path, theme: &str, shot: &Shot) -> Result<(), String> {
 
 pub fn screenshot(args: &[String]) -> Result<bool, String> {
     let mut themes = vec!["dark", "light"];
-    let mut shot = Shot { shell: "theme-sample", prefix: "", line_height: None };
+    const SAMPLE_TITLE: &str = "bench title=bench:sample";
+    let mut shot = Shot { shell: "theme-sample", prefix: "", line_height: None, ready: SAMPLE_TITLE };
     let mut opts =
         Opts { build: true, settle: 0, exe: None, budget: None, scenario: Scenario::Idle, lines: 0 };
     let mut it = args.iter();
@@ -241,9 +291,10 @@ pub fn screenshot(args: &[String]) -> Result<bool, String> {
                 themes = vec![t.ok_or("--theme needs dark or light")?];
             }
             "--sample" => match it.next().map(String::as_str) {
-                Some("themes") => (shot.shell, shot.prefix) = ("theme-sample", ""),
-                Some("glyphs") => (shot.shell, shot.prefix) = ("glyph-sample", "glyphs-"),
-                _ => return Err("--sample needs themes or glyphs".into()),
+                Some("themes") => (shot.shell, shot.prefix, shot.ready) = ("theme-sample", "", SAMPLE_TITLE),
+                Some("glyphs") => (shot.shell, shot.prefix, shot.ready) = ("glyph-sample", "glyphs-", SAMPLE_TITLE),
+                Some("ui") => (shot.shell, shot.prefix, shot.ready) = ("ui-sample", "ui-", "bench op=ui-sample"),
+                _ => return Err("--sample needs themes, glyphs or ui".into()),
             },
             "--line-height" => {
                 let l = it.next().and_then(|l| l.parse::<f32>().ok()).filter(|l| (1.0..=2.5).contains(l));
@@ -262,7 +313,7 @@ pub fn screenshot(args: &[String]) -> Result<bool, String> {
 
     let mut t = Launched::spawn(&exe, &[("APPDATA", &dir)])?;
     // The title can come before the first frame's log line.
-    if t.wait_line("bench title=bench:sample", Duration::from_secs(10))?.is_none() {
+    if t.wait_line(shot.ready, Duration::from_secs(10))?.is_none() {
         return Err("the sample did not set its title".into());
     }
     // The window shows with its first frame, which may come after the title.
