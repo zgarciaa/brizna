@@ -51,6 +51,7 @@ cargo xtask mem-bench --scenario minimized    # memory while minimized
 cargo clippy --workspace --all-targets
 cargo build --release --features alloc-count   # logs frames that allocate on the UI thread
 cargo xtask screenshot          # captures of the theme sample in both themes (target\screenshots)
+cargo xtask screenshot --sample glyphs [--line-height 1.5]   # box drawing, blocks, Powerline, underlines
 ```
 
 `fxc.exe` (Windows SDK) is required to build `brizna-render`; `build.rs` finds it

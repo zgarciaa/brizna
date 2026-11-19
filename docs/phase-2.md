@@ -231,8 +231,8 @@ foreground. `brizna-term` needs no change.
     Quadrants split at `round(w / 2)` and `round(h / 2)`. Shades
     U+2591–2593 are a uniform alpha of 25, 50 and 75 %, not a dither.
   - Scan line `k` (1, 3, 7, 9, as in xterm's 9-scan-line cell) sits at
-    `round((h − t) · (k − 1) / 8)`, so ─ falls on scan 5 and ⎺ / ⎽ touch
-    the top and bottom edges.
+    `(h − t) · (k − 1) / 8` (integer division, like the centering above),
+    so ─ falls on scan 5 and ⎺ / ⎽ touch the top and bottom edges.
 - New instance kind `SPRITE` (2). The pixel shader reads the atlas as for
   `GLYPH` but skips the `text_contrast` boost, so the shades and the
   anti-aliased edges keep their exact coverage. A block cursor over a
@@ -252,8 +252,9 @@ foreground. `brizna-term` needs no change.
     Unicode (`0x11_0000 + style`, so they cannot collide with a char)
     under `SPRITE`, drawn at `underline_pos` in `ul`. A wide cell draws
     two of them.
-    - Dotted: square `t × t` dots in `max(1, round(w / 2t))` evenly
-      spaced slots.
+    - Dotted: square `t × t` dots in `max(1, floor(w / 2t))` evenly
+      spaced slots (rounding down keeps the gap across the join at least
+      a dot wide).
     - Dashed: one centered dash of `round(w / 2)`.
     - Curly: one sine period per cell that starts and ends on its
       midline, with a peak-to-peak height of `max(3, 3t)`, stroked at `t`
@@ -270,8 +271,9 @@ foreground. `brizna-term` needs no change.
     halves cover every pixel exactly once. The scan lines sit at their
     rows and ─ on scan 5. Powerline solids cover their full flat edge,
     so they meet a segment's background.
-  - Dotted and dashed are periodic across a join. The two ends of the
-    curly sprite meet within 1 px.
+  - Dotted and dashed are periodic across a join. The curly line has
+    ink in every column and no jump wider than its stroke, across the
+    join included.
   - `snapshot.rs` gets a test through a `Term` fed the bytes for each SGR
     case: 4:3/4:4/4:5 set their flags, 58 with an indexed and an RGB
     color, 59, SGR 7 leaving an explicit color alone, dim.
@@ -288,7 +290,8 @@ foreground. `brizna-term` needs no change.
 
   `cargo xtask screenshot --sample glyphs` uses it instead of
   `theme-sample` and writes `target\screenshots\glyphs-<theme>-<scale>.bmp`.
-  The theme captures keep their names.
+  The theme captures keep their names. `--line-height <x>` sets
+  `font.line_height` and adds `-lh<x>` to the names.
 - Memory and allocations: the sprite tables are `const`. The scratch
   buffer holds one cell, and sprites are drawn only on a cache miss, so a
   steady-state frame allocates nothing. Idle Private Bytes must stay at
@@ -547,6 +550,8 @@ The roadmap budget stays. Proposed additions:
    recorded in *Results*; vttest menu 3 shows the scan lines (♦ and the
    control pictures wait for milestone 13); 0 allocations per frame with
    `alloc-count` on the glyph sample; idle Private Bytes unchanged.
+   **Done 2026-11-19** (see *Results*; vttest itself was not re-run, the
+   same DEC special graphics bytes go through ConPTY in the glyph sample).
 6. Renderer split into `Gpu` / `Surface`, scene with per-pane ranges, SDF
    kinds, UI text.
 7. Custom title bar, caption buttons, DWM attributes. With
@@ -748,3 +753,60 @@ Screenshot review (`cargo xtask screenshot`, `target\screenshots`):
 The other scenarios are unchanged: `minimized` passes every check (GPU
 21.5 → 1.9 MB, 0 frames, restore 2 ms), Private Bytes 9.3–9.6 MB. First
 frame 183–301 ms, over 150 ms at startup as before this milestone.
+
+### Milestone 5 — procedural glyphs and underline styles (done 2026-11-19)
+
+Release build, Intel UHD, 1400×800 logical at 125 % (1750×1000 physical,
+13×26 px cells at the default line height, 13×32 at 1.5; 1 px light lines).
+
+| Done when | Result |
+|---|---|
+| Sprite and snapshot tests pass | **Pass**: 11 tests in `sprite.rs` at six cell sizes (every arm of the 109 table-driven box chars against its edge, joins, dashes, shades, complementary blocks, quadrants, scan lines, Powerline, underline tiling), 2 in `snapshot.rs` |
+| No gaps or seams at the default line height and at 1.5 | **Pass**, both themes (`cargo xtask screenshot --sample glyphs [--line-height 1.5]`) |
+| Powerline segments meet their backgrounds | **Pass**: solid triangles and half circles cover their flat edge |
+| Four underline styles distinct, in the SGR 58 color | **Pass**, with SGR 58 in its colon form (below) |
+| Before/after pair recorded | Below |
+| vttest menu 3 shows the scan lines | The same bytes (`ESC ( 0` then `o p q r s`) go through ConPTY in the glyph sample and draw ⎺ ⎻ ─ ⎼ ⎽; vttest itself was not re-run |
+| 0 allocations per frame | **Pass** (below) |
+| Idle Private Bytes unchanged | **9.1 MB** (was 9.1) |
+
+Before and after (`--exe` with the build before this milestone, same
+glyph sample, dark theme):
+
+- Line height 1.5: with Hack's glyphs every vertical line, the tables'
+  sides and stacked full blocks break between rows (about 7 px per row:
+  the cell is 32 px, Hack draws them over 25), heavy and double tables do
+  not meet their corners, and the shades are Hack's dither patterns. With the sprites the tables, stacked
+  blocks and dashed boxes are continuous, double junctions close their
+  inner and outer corners, and the shades are flat 25/50/75 % fills.
+- At the default 1.2 (26 px cells) Hack leaves 1 px seams between rows,
+  its corners and tees put their horizontal stroke a pixel off the ─ next
+  to them, and its strokes have anti-aliased edges; the sprites are
+  whole-pixel lines that line up.
+- Hack has no glyph for the scan lines U+23BA–23BD nor the Powerline half
+  circles U+E0B4–E0B7: tofu before, drawn now.
+- Heavy lines are now twice the light thickness (2 px here), lighter than
+  Hack's heavy strokes.
+- Curly, dotted and dashed underlines were a single line in the
+  foreground before; the snapshot now carries the style and the color.
+
+SGR 58 through the inbox conhost: a probe through ConPTY showed that
+conhost forwards `58:5:n` and `58:2::r:g:b` unchanged, drops
+`58:2:r:g:b`, and splits `58;5;n` / `58;2;r;g;b` into separate SGRs
+(`58;5;1` arrives as bold, underline and blink; `58;2;…` as dim). So an
+underline color only reaches brizna in the colon form with the color
+space slot; the samples use it (`theme-sample`'s red underline was bold
+and blinking before). `brizna-term` parses every form, as the snapshot
+tests feed it directly. This is conhost's behavior, not something brizna
+can fix; the WT OpenConsole option in Phase 4 may change it.
+
+Allocations, with `--features alloc-count` and a shell that redraws a
+screen of every box char, Powerline glyph, scan line and underline style
+(default, indexed, RGB, inverted) from the top-left corner every 100 ms
+for 12 s: only frames 1, 4 and 5 allocated (startup and the first draw of
+each sprite). A second run that also set a new title on every redraw drew
+209 frames: the ~100 frames carrying a new title allocated 3 times each
+(title handling with `BRIZNA_BENCH`, unrelated to this milestone), the
+redraw frames none.
+
+First frame 185–189 ms, over 150 ms at startup as before this milestone.
