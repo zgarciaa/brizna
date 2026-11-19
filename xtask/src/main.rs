@@ -12,8 +12,11 @@
 //!   Opens 4 tabs and 4 split panes with `bench:tab-new` / `bench:split`
 //!   titles, then closes them with `bench:close`. Reports the cost of each
 //!   and whether closing returns it.
-//! - `minimized`: minimizes the window, prints output while minimized and
-//!   restores it, sampling at each step.
+//! - `minimized`: minimizes the window, streams output and sets a title
+//!   while minimized, restores it; samples Private Bytes and the GPU memory
+//!   of the process at each step. Checks that nothing is drawn while
+//!   minimized, the title still reaches the window, the GPU memory drops by
+//!   at least the back buffers and the restore draws within 50 ms.
 
 use brizna_term::corpus::Corpus;
 use std::io::{BufRead, BufReader, Write};
@@ -21,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT};
 use windows::Win32::System::Console::{
     CONSOLE_MODE, CONSOLE_SCREEN_BUFFER_INFO, ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
     GetConsoleMode, GetConsoleScreenBufferInfo, SetConsoleMode, SetConsoleOutputCP,
@@ -30,14 +33,19 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+use windows::Win32::System::Performance::{
+    PDH_CSTATUS_VALID_DATA, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_LARGE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA,
+    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
+};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, PROCESS_VM_READ, TerminateProcess,
 };
+use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SHOW_WINDOW_CMD, SW_MINIMIZE, SW_RESTORE,
-    ShowWindow,
+    EnumWindows, GetClientRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SHOW_WINDOW_CMD,
+    SW_MINIMIZE, SW_RESTORE, ShowWindow,
 };
-use windows::core::BOOL;
+use windows::core::{BOOL, PCWSTR, w};
 
 /// Budgets from docs/ROADMAP.md.
 const IDLE_BUDGET_MB: f64 = 35.0;
@@ -48,6 +56,10 @@ const PANE_BUDGET_MB: f64 = 3.0;
 const TABS: usize = 4;
 const PANES: usize = 4;
 const FIRST_FRAME_BUDGET_MS: u64 = 150;
+/// Restoring a minimized window: from the resize to the first frame.
+const RESTORE_BUDGET_MS: u64 = 50;
+/// Output while minimized in the minimized scenario.
+const STREAM_MS: u64 = 3000;
 const SCROLLBACK_LINES: usize = 100_000;
 /// Memory still held after a clear below this counts as "returned".
 const RETURNED_SLACK_MB: f64 = 1.0;
@@ -64,8 +76,9 @@ tasks:
       < 15 MB), and whether a clear gives it back.
       tabs: 4 extra tabs and 4 split panes (< 3 MB each), and whether
       closing them gives the memory back.
-      minimized: memory while minimized, after output while minimized and
-      after restoring.
+      minimized: memory and GPU memory while minimized, after output while
+      minimized and after restoring; no frames while minimized, restore
+      < 50 ms.
   emit-corpus <dir> <lines>
       Internal: the shell used by the scrollback scenario.
   bench-shell <dir>
@@ -528,6 +541,17 @@ fn fill_screen(out: &mut std::fs::File, corpus: &mut Corpus, buf: &mut String) -
     Ok(())
 }
 
+/// Constant output for `ms` milliseconds without growing the scrollback:
+/// one screen of corpus text after another, each from the top-left corner.
+fn stream(out: &mut std::fs::File, corpus: &mut Corpus, buf: &mut String, ms: u64) -> std::io::Result<()> {
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_millis(ms) {
+        out.write_all(b"\x1b[H")?;
+        fill_screen(out, corpus, buf)?;
+    }
+    Ok(())
+}
+
 /// Warms the renderer before the idle sample: draws one screen of corpus
 /// text and erases it. The instance buffer and the driver's upload memory
 /// then exist both at idle and after the measured step, so the steps
@@ -561,7 +585,8 @@ impl Commands {
 /// it, so the first instance to create `<dir>/driver` is the driver; the
 /// others print one line and stay idle. The driver warms the renderer,
 /// then runs `<dir>/cmd.0`, `cmd.1`, ... in order: `title <name>` sets the
-/// title `bench:<name>`, `fill` prints one screen of corpus text.
+/// title `bench:<name>`, `fill` prints one screen of corpus text,
+/// `stream <ms>` keeps printing screens of it for that long.
 fn bench_shell(args: &[String]) -> Result<(), String> {
     let [dir] = args else { return Err("bench-shell needs <dir>".into()) };
     let dir = PathBuf::from(dir);
@@ -586,6 +611,10 @@ fn bench_shell(args: &[String]) -> Result<(), String> {
             Some(("title", name)) => {
                 out.write_all(format!("\x1b]0;bench:{name}\x07").as_bytes()).map_err(io)?;
                 out.flush().map_err(io)?;
+            }
+            Some(("stream", ms)) => {
+                let ms = ms.parse().map_err(|_| format!("bench-shell: bad stream time {ms:?}"))?;
+                stream(&mut out, &mut corpus, &mut buf, ms).map_err(io)?;
             }
             _ if cmd == "fill" => fill_screen(&mut out, &mut corpus, &mut buf).map_err(io)?,
             _ => return Err(format!("bench-shell: unknown command {cmd:?}")),
@@ -689,6 +718,104 @@ fn show(hwnd: HWND, cmd: SHOW_WINDOW_CMD) {
     let _ = unsafe { ShowWindow(hwnd, cmd) };
 }
 
+fn window_title(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// Client size in physical px. xtask is not DPI aware, so without the
+/// per-monitor context Windows would report it scaled to 96 DPI.
+fn client_size(hwnd: HWND) -> (u32, u32) {
+    let mut r = RECT::default();
+    unsafe {
+        let old = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = GetClientRect(hwnd, &mut r);
+        SetThreadDpiAwarenessContext(old);
+    }
+    ((r.right - r.left).max(0) as u32, (r.bottom - r.top).max(0) as u32)
+}
+
+/// GPU memory of a process in bytes, summed over adapters.
+#[derive(Clone, Copy, Default)]
+struct Gpu {
+    dedicated: u64,
+    shared: u64,
+}
+
+impl Gpu {
+    fn total(self) -> u64 {
+        self.dedicated + self.shared
+    }
+}
+
+/// Reads the `GPU Process Memory` counters of `pid` (instances are
+/// `pid_<pid>_luid_<adapter>_phys_<n>`, one per adapter it uses). The
+/// swapchain and the atlas live there, not in Private Bytes.
+fn gpu_memory(pid: u32) -> Option<Gpu> {
+    unsafe {
+        let mut q = PDH_HQUERY::default();
+        if PdhOpenQueryW(PCWSTR::null(), 0, &mut q) != 0 {
+            return None;
+        }
+        let (mut ded, mut shared) = (PDH_HCOUNTER::default(), PDH_HCOUNTER::default());
+        let prefix = format!("pid_{pid}_");
+        let gpu = (PdhAddEnglishCounterW(q, w!("\\GPU Process Memory(*)\\Dedicated Usage"), 0, &mut ded) == 0
+            && PdhAddEnglishCounterW(q, w!("\\GPU Process Memory(*)\\Shared Usage"), 0, &mut shared) == 0
+            && PdhCollectQueryData(q) == 0)
+            .then(|| Some(Gpu { dedicated: counter_sum(ded, &prefix)?, shared: counter_sum(shared, &prefix)? }))
+            .flatten();
+        PdhCloseQuery(q);
+        gpu
+    }
+}
+
+/// Sum of the instances of a wildcard counter whose name starts with `prefix`.
+unsafe fn counter_sum(c: PDH_HCOUNTER, prefix: &str) -> Option<u64> {
+    // The instances can change between the size query and the read.
+    for _ in 0..4 {
+        let (mut size, mut count) = (0u32, 0u32);
+        if unsafe { PdhGetFormattedCounterArrayW(c, PDH_FMT_LARGE, &mut size, &mut count, None) } != PDH_MORE_DATA {
+            return None;
+        }
+        // Items first, then their names, in one buffer of `size` bytes.
+        let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+        let items = buf.as_mut_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+        match unsafe { PdhGetFormattedCounterArrayW(c, PDH_FMT_LARGE, &mut size, &mut count, Some(items)) } {
+            0 => {}
+            PDH_MORE_DATA => continue,
+            _ => return None,
+        }
+        let items = unsafe { std::slice::from_raw_parts(items, count as usize) };
+        let sum = items
+            .iter()
+            .filter(|i| i.FmtValue.CStatus == PDH_CSTATUS_VALID_DATA)
+            .filter(|i| unsafe { i.szName.to_string() }.is_ok_and(|n| n.starts_with(prefix)))
+            .map(|i| unsafe { i.FmtValue.Anonymous.largeValue }.max(0) as u64)
+            .sum();
+        return Some(sum);
+    }
+    None
+}
+
+/// Fields of a `key=value ...` line.
+fn field(line: &str, key: &str) -> Option<u64> {
+    line.split_whitespace().find_map(|kv| kv.strip_prefix(key)?.strip_prefix('=')?.parse().ok())
+}
+
+fn print_gpu(label: &str, g: Option<Gpu>) {
+    match g {
+        Some(g) => println!(
+            "  {:<30} {:>9.1} MB dedicated {:>9.1} MB shared {:>9.1} MB total",
+            label,
+            mb(g.dedicated as usize),
+            mb(g.shared as usize),
+            mb(g.total() as usize)
+        ),
+        None => println!("  {label:<30} GPU counters not available"),
+    }
+}
+
 fn bench_minimized(o: &Opts) -> Result<bool, String> {
     let exe = terminal_exe(o)?;
     let dir = bench_setup("minimized", "bench-shell", &[], "")?;
@@ -697,11 +824,13 @@ fn bench_minimized(o: &Opts) -> Result<bool, String> {
     let first_frame = t.first_frame_ms()?;
     std::thread::sleep(Duration::from_secs(o.settle));
     let visible = sample(t.pid);
+    let visible_gpu = gpu_memory(t.pid);
     let Some(hwnd) = window_of(t.pid) else {
         let (_, log) = t.finish();
         print_log(&log);
         return Err("no visible window found for the terminal".into());
     };
+    let (w, h) = client_size(hwnd);
 
     show(hwnd, SW_MINIMIZE);
     if !unsafe { IsIconic(hwnd) }.as_bool() {
@@ -711,24 +840,39 @@ fn bench_minimized(o: &Opts) -> Result<bool, String> {
         return Err("the terminal did not see the minimize (no `bench op=minimized` line)".into());
     }
     let minimized = sample_stable(t.pid, Duration::from_secs(30));
-    // No title sync point here: a minimized window may draw nothing, so
-    // a title would not be seen until the window is restored.
-    cmds.send("fill")?;
-    std::thread::sleep(Duration::from_secs(1));
+    let minimized_gpu = gpu_memory(t.pid);
+    // Constant output, then a title: a minimized window draws nothing, but
+    // its background tick must still take the title.
+    cmds.send(&format!("stream {STREAM_MS}"))?;
+    let title = format!("hidden#{}", cmds.next + 1);
+    cmds.send(&format!("title {title}"))?;
+    let seen = t.wait_line(&format!("bench title=bench:{title} "), Duration::from_secs(30))?.is_some();
+    let taskbar = window_title(hwnd);
     let after_output = sample_stable(t.pid, Duration::from_secs(30));
+    let after_output_gpu = gpu_memory(t.pid);
+    // Something else (a click on the taskbar button, focus moving to it)
+    // restoring the window would make the steps above meaningless.
+    if !unsafe { IsIconic(hwnd) }.as_bool() {
+        return Err("the window was restored before the scenario restored it; run it again without touching the window".into());
+    }
     show(hwnd, SW_RESTORE);
-    std::thread::sleep(Duration::from_secs(1));
+    let restore = t.wait_line("bench op=restored ", Duration::from_secs(10))?;
     let restored = sample_stable(t.pid, Duration::from_secs(30));
+    let restored_gpu = gpu_memory(t.pid);
     let (kids, log) = t.finish();
 
     let name = exe_name(&exe);
-    println!("mem-bench: minimized (settle {} s)", o.settle);
+    println!("mem-bench: minimized, {STREAM_MS} ms of output while minimized (settle {} s)", o.settle);
     print_header();
     print_mem(&format!("{name} visible"), visible, "");
     print_mem(&format!("{name} minimized"), minimized, "");
     print_mem(&format!("{name} minimized + output"), after_output, "");
     print_mem(&format!("{name} restored"), restored, "");
     print_children(&kids);
+    print_gpu("GPU visible", visible_gpu);
+    print_gpu("GPU minimized", minimized_gpu);
+    print_gpu("GPU minimized + output", after_output_gpu);
+    print_gpu("GPU restored", restored_gpu);
     print_first_frame(first_frame);
     print_log(&log);
     let drop = |m: Mem| mb(visible.private) - mb(m.private);
@@ -740,7 +884,51 @@ fn bench_minimized(o: &Opts) -> Result<bool, String> {
         drop(after_output),
         drop_ws(after_output)
     );
-    Ok(true)
+    let verdict = |ok: bool| if ok { "PASS" } else { "FAIL" };
+
+    // Two BGRA back buffers at the client size.
+    let back_buffers = 2 * 4 * u64::from(w) * u64::from(h);
+    let gpu_ok = match (visible_gpu, minimized_gpu) {
+        (Some(v), Some(m)) => {
+            let freed = v.total().saturating_sub(m.total());
+            let ok = freed >= back_buffers;
+            println!(
+                "  GPU freed when minimized: {:.1} MB, back buffers {w}x{h}: {:.1} MB: {}",
+                mb(freed as usize),
+                mb(back_buffers as usize),
+                verdict(ok)
+            );
+            ok
+        }
+        _ => {
+            println!("  GPU freed when minimized: not measured");
+            false
+        }
+    };
+    let private_ok = minimized.private <= visible.private && after_output.private <= visible.private;
+    println!("  private while minimized not above visible: {}", verdict(private_ok));
+    let title_ok = seen && taskbar == format!("bench:{title}");
+    println!("  title while minimized: window title {taskbar:?}: {}", verdict(title_ok));
+    let restore_ok = match &restore {
+        Some(line) => {
+            let get = |k| field(line, k).unwrap_or(u64::MAX);
+            let (frame_ms, hidden_ms, frames, ticks, cpu_ms) =
+                (get("frame_ms"), get("hidden_ms"), get("frames_hidden"), get("ticks"), get("ui_cpu_ms"));
+            let frames_ok = frames == 0;
+            // GetThreadTimes counts in scheduler ticks (~15.6 ms).
+            let cpu_ok = cpu_ms.saturating_mul(100) < hidden_ms;
+            let fast = frame_ms < RESTORE_BUDGET_MS;
+            println!("  frames while minimized: {frames} ({ticks} background ticks): {}", verdict(frames_ok));
+            println!("  UI thread CPU while minimized: {cpu_ms} ms over {hidden_ms} ms (< 1 %): {}", verdict(cpu_ok));
+            println!("  restore to first frame: {frame_ms} ms (budget {RESTORE_BUDGET_MS} ms): {}", verdict(fast));
+            frames_ok && cpu_ok && fast
+        }
+        None => {
+            println!("  restore: no `bench op=restored` line: FAIL");
+            false
+        }
+    };
+    Ok(gpu_ok && private_ok && title_ok && restore_ok)
 }
 
 /// The shell of the scrollback scenario: draws and erases one screen of
