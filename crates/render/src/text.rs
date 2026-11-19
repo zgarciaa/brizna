@@ -19,6 +19,9 @@ pub const REGULAR: u8 = 0;
 pub const BOLD: u8 = 1;
 pub const ITALIC: u8 = 2;
 pub const BOLD_ITALIC: u8 = 3;
+/// Cache slot of the procedural glyphs (`sprite.rs`), drawn the same in
+/// every style. Ids 4–7 are kept for the UI text.
+pub const SPRITE: u8 = 8;
 
 /// Cell geometry in physical px (all relative to the cell's top-left).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

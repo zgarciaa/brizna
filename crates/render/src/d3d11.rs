@@ -2,10 +2,11 @@
 //!
 //! One instanced draw call per frame: every background run, glyph,
 //! decoration and the cursor is a 32-byte instance in a single dynamic
-//! vertex buffer. Glyphs come from an R8 atlas that grows on demand.
-//! The swapchain is flip-model with 2 buffers and vsync.
+//! vertex buffer. Glyphs and procedural sprites come from an R8 atlas that
+//! grows on demand. The swapchain is flip-model with 2 buffers and vsync.
 
 use crate::atlas::{self, Alloc, GlyphCache, GlyphEntry};
+use crate::sprite;
 use crate::text::{self, CellMetrics, Text};
 use crate::{CursorShape, Frame, GpuPreference, Presented, RenderError, Renderer, Result, cell_flags};
 use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, HMODULE, HWND};
@@ -23,6 +24,9 @@ static PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quad_ps.cso"));
 
 const KIND_RECT: u32 = 0;
 const KIND_GLYPH: u32 = 1;
+/// An atlas mask drawn without the text contrast boost (sprites keep their
+/// exact coverage).
+const KIND_SPRITE: u32 = 2;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -75,6 +79,8 @@ pub struct D3D11Renderer {
     atlas_srv: ID3D11ShaderResourceView,
     cache: GlyphCache,
     text: Text,
+    /// Scratch mask for `sprite::draw` (one cell, reused).
+    sprite_buf: Vec<u8>,
     instances: Vec<Instance>,
     width: u32,
     height: u32,
@@ -235,6 +241,7 @@ impl D3D11Renderer {
                 atlas_srv,
                 cache,
                 text: Text::new(font_px, line_height),
+                sprite_buf: Vec::new(),
                 instances: Vec::new(),
                 width: width.max(1),
                 height: height.max(1),
@@ -254,24 +261,28 @@ impl D3D11Renderer {
         Ok(())
     }
 
-    /// Looks up a glyph, rasterizing and uploading it on a miss.
+    /// Looks up a glyph, rasterizing (or drawing, for `text::SPRITE`) and
+    /// uploading it on a miss.
     fn glyph(&mut self, ch: u32, font: u8) -> Result<std::result::Result<GlyphEntry, AtlasReset>> {
         if let Some(e) = self.cache.get(ch, font) {
             return Ok(Ok(e));
         }
         let c = char::from_u32(ch).unwrap_or('\u{fffd}');
-        let Some((p, _)) = self.text.rasterize(font, c) else {
+        let m = self.text.metrics();
+        // Size and placement: `left` to the right of the pen, `top` above
+        // the baseline.
+        let placed = if font == text::SPRITE {
+            sprite::draw(ch, &m, &mut self.sprite_buf).map(|s| (s.w, s.h, 0, m.baseline as i32 - s.y as i32))
+        } else {
+            self.text.rasterize(font, c).map(|(p, _)| (p.width, p.height, p.left, p.top))
+        };
+        let Some((w, h, left, top)) = placed.filter(|&(w, h, ..)| w > 0 && h > 0) else {
             let empty = GlyphEntry::default();
             self.cache.insert(ch, font, empty);
             return Ok(Ok(empty));
         };
-        if p.width == 0 || p.height == 0 {
-            let empty = GlyphEntry::default();
-            self.cache.insert(ch, font, empty);
-            return Ok(Ok(empty));
-        }
         let (x, y) = loop {
-            match self.cache.allocate(p.width, p.height) {
+            match self.cache.allocate(w, h) {
                 Alloc::At(x, y) => break (x, y),
                 Alloc::Grow(n) => self.grow_atlas(n)?,
                 Alloc::Full => {
@@ -282,26 +293,16 @@ impl D3D11Renderer {
         };
         // Re-borrow the bitmap: `grow_atlas` doesn't touch `text`, but the
         // borrow checker can't see through the loop above.
-        let (p, data) = self.text.rasterize(font, c).expect("rasterized above");
-        let dst = D3D11_BOX {
-            left: x as u32,
-            top: y as u32,
-            front: 0,
-            right: x as u32 + p.width,
-            bottom: y as u32 + p.height,
-            back: 1,
+        let data = if font == text::SPRITE {
+            &self.sprite_buf[..]
+        } else {
+            self.text.rasterize(font, c).expect("rasterized above").1
         };
+        let dst = D3D11_BOX { left: x as u32, top: y as u32, front: 0, right: x as u32 + w, bottom: y as u32 + h, back: 1 };
         unsafe {
-            self.ctx.UpdateSubresource(&self.atlas_tex, 0, Some(&dst), data.as_ptr().cast(), p.width, 0);
+            self.ctx.UpdateSubresource(&self.atlas_tex, 0, Some(&dst), data.as_ptr().cast(), w, 0);
         }
-        let e = GlyphEntry {
-            x,
-            y,
-            w: p.width as u16,
-            h: p.height as u16,
-            left: p.left as i16,
-            top: p.top as i16,
-        };
+        let e = GlyphEntry { x, y, w: w as u16, h: h as u16, left: left as i16, top: top as i16 };
         self.cache.insert(ch, font, e);
         Ok(Ok(e))
     }
@@ -373,7 +374,9 @@ impl D3D11Renderer {
                 let under_cursor = block.is_some_and(|cur| cur.row == r && cur.col == c);
                 let fg = if under_cursor { block.unwrap().text_color } else { cell.fg };
                 if cell.ch != 0 {
+                    let is_sprite = sprite::covers(cell.ch);
                     let font = match (cell.flags & cell_flags::BOLD != 0, cell.flags & cell_flags::ITALIC != 0) {
+                        _ if is_sprite => text::SPRITE,
                         (false, false) => text::REGULAR,
                         (true, false) => text::BOLD,
                         (false, true) => text::ITALIC,
@@ -389,7 +392,7 @@ impl D3D11Renderer {
                             size: [g.w as f32, g.h as f32],
                             uv: [g.x as f32, g.y as f32],
                             color: fg,
-                            kind: KIND_GLYPH,
+                            kind: if is_sprite { KIND_SPRITE } else { KIND_GLYPH },
                         });
                     }
                 }

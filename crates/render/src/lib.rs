@@ -7,6 +7,7 @@
 
 mod atlas;
 pub mod d3d11;
+mod sprite;
 pub mod text;
 
 pub use d3d11::D3D11Renderer;

@@ -1,6 +1,7 @@
 // A single instanced pipeline: each instance is a rectangle in px.
 //   kind 0 = solid rect (backgrounds, cursor, underlines)
-//   kind 1 = glyph (alpha mask from the R8 atlas)
+//   kind 1 = glyph (alpha mask from the R8 atlas, with the contrast boost)
+//   kind 2 = sprite (alpha mask from the atlas, exact coverage)
 // Compiled with fxc in build.rs (4_0 profiles -> runs on feature level 10_0+).
 
 cbuffer Globals : register(b0) {
@@ -41,12 +42,16 @@ VSOut vs_main(VSIn i) {
 
 float4 ps_main(VSOut i) : SV_Target {
     float a = i.color.a;
-    if (i.kind == 1) {
+    if (i.kind != 0) {
         float m = atlas.Load(int3(floor(i.uv), 0));
-        // DirectWrite-style contrast boost: slightly thickens thin strokes.
-        // Light text on a dark background needs more of it (set per theme).
-        float k = text_contrast;
-        m = m * (k + 1.0) / (m * k + 1.0);
+        if (i.kind == 1) {
+            // DirectWrite-style contrast boost: slightly thickens thin
+            // strokes. Light text on a dark background needs more of it
+            // (set per theme). Sprites skip it: shades and anti-aliased
+            // edges keep their exact coverage.
+            float k = text_contrast;
+            m = m * (k + 1.0) / (m * k + 1.0);
+        }
         a *= m;
     }
     // Premultiplied output (blend ONE / INV_SRC_ALPHA).
