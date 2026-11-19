@@ -19,23 +19,104 @@ tab off into a new window.
 The terminal font stays the embedded Hack; no font is added.
 
 ### Themes
-- `brizna-theme` ships `DARK` (the default) and `LIGHT`, both designed for
-  brizna: a near-neutral dark background with a soft foreground, the 16 ANSI
-  colors tuned for contrast against it, and the selection as a translucent
-  accent. The exact values are set in milestone 4 by reviewing screenshots
-  of a fixed test script (below).
-- New chrome tokens: `titlebar`, `tab_active`, `tab_hover`, `tab_text`,
-  `tab_text_inactive`, `divider`, `button_hover`, `close_hover`, `scrollbar`,
-  `pane_dim`. The text contrast boost moves from a renderer constant into
-  `Theme` (dark text on a light background wants a different value).
-- Unit tests check WCAG contrast ratios (relative luminance): foreground on
-  background ≥ 7:1, ANSI 1–7 and 9–15 ≥ 4.5:1 on the background (black and
-  bright black are exempt).
-- Config `theme = "dark" | "light"`, hot-reloaded: the snapshot resolves
-  colors per frame, so a change only needs `mark_all_dirty` and a chrome
-  redraw. DECSCNM keeps inverting on top of either theme.
-- The provisional theme constant and the comments that refer to it go away
-  in milestone 4.
+Milestone 4. Today `brizna-theme` has one provisional constant,
+`PHENOMENON`, with approximated values; the renderer holds the text
+contrast boost as a constant (`TEXT_CONTRAST = 0.6` in `d3d11.rs`), and the
+window asks winit for a dark native title bar.
+
+- `brizna-theme` ships `pub const DARK` (the default) and `pub const LIGHT`,
+  both designed for brizna. `PHENOMENON`, the `TEXT_CONTRAST` constant and
+  every comment that refers to the provisional theme or to another
+  terminal's settings go away (`d3d11.rs`, `crates/config`, and the
+  provisional note in `CLAUDE.md`).
+- `Theme` tokens:
+  - Terminal: `background`, `foreground`, `cursor`, `cursor_text` (the
+    glyph under a block cursor; today it is the background), `selection`
+    (a translucent accent, blended with `over` as now) and `ansi[16]`.
+    Indexes 16–255 stay the xterm palette in both themes.
+  - Chrome: `accent`, `titlebar`, `tab_active`, `tab_hover`, `tab_text`,
+    `tab_text_inactive`, `divider`, `button_hover`, `close_hover`,
+    `scrollbar`, `pane_dim`. Nothing draws them until milestones 6–11, but
+    they get values and contrast tests now, so both themes are designed as
+    a whole.
+  - `text_contrast: f32` (the shader's boost: dark text on a light
+    background needs less thickening) and `dark: bool` (for winit and DWM).
+  - `surface`, `border` and `error` are dropped: nothing uses them, and
+    Phase 3 adds the block card tokens it needs.
+- Starting values, which the contrast tests and the screenshot review
+  adjust. Both themes share a near-neutral, slightly cool gray and a blue
+  accent.
+
+  | Token | Dark | Light |
+  |---|---|---|
+  | `background` | `#141518` | `#f7f8fa` |
+  | `foreground` | `#d8dce4` | `#24272e` |
+  | `accent` | `#6e9cf7` | `#2f63c8` |
+  | `cursor` | `#8fb0f7` | `#2f63c8` |
+  | `selection` | accent, alpha `0x50` | accent, alpha `0x50` |
+  | ANSI 0–7 | `#1e2026 #ef6b73 #8ccf7e #e5c76b #6e9cf7 #c792ea #67cbe7 #b9bec9` | `#24272e #c4313b #2b7a2f #8a6200 #2f63c8 #8e44ad #11798a #d3d6dc` |
+  | ANSI 8–15 | `#636a78 #ff8a92 #a6e394 #f2d88a #93b6fa #dab0f5 #8adcf0 #eef0f4` | `#5f6672 #b8303a #23802a #7d5c00 #2a5bd8 #9a3cc0 #0b7d8f #eceef2` |
+  | `text_contrast` | 0.6 (today's value) | 0.2 |
+
+  In the light theme the bright colors are more saturated rather than
+  lighter, so they stay readable as text; white and bright white are light
+  grays, used as backgrounds.
+- Unit tests in `brizna-theme` check WCAG contrast ratios (relative
+  luminance, `fn contrast(a, b)`) for both themes:
+  - `foreground` on `background` ≥ 7:1.
+  - ANSI ≥ 4.5:1 on `background`, except the pair on the background's side:
+    0 and 8 in the dark theme, 7 and 15 in the light one. Bright black in
+    the dark theme still needs ≥ 3:1, since pwsh draws comments and
+    parameters with it; in the light theme it is ordinary text (≥ 4.5:1).
+  - `foreground` on `selection.over(background)` ≥ 4.5:1.
+  - `cursor` on `background` ≥ 3:1 (a non-text element), `cursor_text` on
+    `cursor` ≥ 4.5:1.
+  - `tab_text` on `tab_active` and on `titlebar` ≥ 4.5:1,
+    `tab_text_inactive` on `titlebar` ≥ 3:1, `divider` on `background`
+    ≥ 1.5:1 (visible without weight).
+
+  The starting values above pass all of these (dark: foreground 13.3:1,
+  ANSI 6.1–16:1, bright black 3.4:1; light: foreground 14.1:1, ANSI
+  4.6–14:1).
+- Config `theme = "dark" | "light" | "system"` at the top level
+  (`ThemeChoice`, kebab-case, default `dark`), with parse tests and an
+  unknown value as an error.
+- The app keeps the resolved `&'static Theme`. `system` follows the Windows
+  app mode through winit: the window is built with `with_theme(None)`, the
+  first theme comes from `Window::theme()`, and `WindowEvent::ThemeChanged`
+  (winit sends it on Windows from `WM_SETTINGCHANGE`, only while no theme
+  is forced) switches it live. `dark` and `light` pass `Some(..)`, which
+  also sets `DWMWA_USE_IMMERSIVE_DARK_MODE` on the native title bar until
+  milestone 7 draws our own. No new crates or `windows` features.
+- A theme change, from a reload or `ThemeChanged`: `set_theme` on the
+  window, `mark_all_dirty`, one redraw. The snapshot already resolves the
+  colors and `default_bg` for every dirty row, so nothing else is needed.
+  While minimized only the theme is stored; the restore marks everything
+  dirty anyway. DECSCNM keeps inverting on top of either theme.
+- `text_contrast` reaches the renderer as a field of `Frame`, set by the
+  snapshot (one `f32` copy, no allocation) and written into `Globals` in
+  `render` as the constant is today.
+- Screenshots for the review:
+  - `cargo xtask theme-sample` prints a fixed screen: the 16 ANSI colors
+    as text and as backgrounds, normal, bold, dim, italic, underlined and
+    struck text, the 256-color cube and grays, a truecolor gradient, a
+    sample diff and directory listing, a PSReadLine prediction
+    (`\x1b[97;2;3m`) and a prompt with the cursor; then it sets the title
+    `bench:sample`.
+  - `cargo xtask screenshot [--theme dark|light]` launches the release
+    build with a `config.toml` under `target\screenshots` whose shell is
+    `xtask theme-sample`, waits for the title's ack, captures the window
+    with `PrintWindow(PW_RENDERFULLCONTENT)` (a GDI screen capture is not
+    valid for flip-model windows, see milestone 3) and writes
+    `target\screenshots\<theme>-<scale>.bmp` (BMP needs no dependency). It
+    uses the current monitor's scale; 100, 125 and 150 % are covered in the
+    gate round.
+  - Known: PSReadLine's default prediction color is dim bright white,
+    unreadable on a light background in any light theme. *Results* records
+    the `Set-PSReadLineOption -Colors` line for the profile; the theme does
+    not compensate for it.
+- Memory: themes are `const` data (no heap), and `Frame` grows by 4 B, not
+  per cell. Idle Private Bytes must not move (9.1 MB).
 
 ### Window and title bar
 - The window keeps `WS_OVERLAPPEDWINDOW`, so native resize borders, Aero
@@ -59,7 +140,8 @@ The terminal font stays the embedded Hack; no font is added.
   through `dwRefData`; the app writes it after each layout, and a hover
   change sends `UserEvent::Chrome` for a redraw. Everything stays on the UI
   thread.
-- DWM: `DWMWA_USE_IMMERSIVE_DARK_MODE` follows the theme,
+- DWM: `DWMWA_USE_IMMERSIVE_DARK_MODE` follows the theme (before milestone
+  7, winit sets it through `set_theme`; see *Themes*),
   `DWMWA_BORDER_COLOR` takes the `divider` token (Windows 11, ignored on 10),
   and `DwmExtendFrameIntoClientArea` keeps the shadow on Windows 10.
 - The caption buttons are drawn by the renderer with SDF segments
@@ -337,8 +419,13 @@ The roadmap budget stays. Proposed additions:
    window still show its content, and restoring shows no flash or wrong
    size (if the 1×1 swapchain breaks either, it is dropped and the rest
    stays). **Done 2026-11-18** (see *Results*).
-4. Dark and light themes, chrome tokens, contrast tests, `theme` config
-   with hot-reload; the provisional theme removed.
+4. Dark and light themes, chrome tokens, contrast tests,
+   `theme = "dark" | "light" | "system"` with hot-reload, `xtask
+   screenshot`; the provisional theme removed. Done when: the contrast
+   tests pass for both themes, changing `theme` in `config.toml` recolors
+   the window without a restart (also while minimized, seen on restore),
+   `system` follows the Windows app mode live, screenshots of both themes
+   are reviewed and recorded in *Results*, idle Private Bytes unchanged.
 5. Procedural glyphs, underline styles and underline color.
 6. Renderer split into `Gpu` / `Surface`, scene with per-pane ranges, SDF
    kinds, UI text.
