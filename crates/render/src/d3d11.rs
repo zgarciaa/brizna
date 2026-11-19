@@ -5,10 +5,10 @@
 //! vertex buffer. Glyphs come from an R8 atlas that grows on demand.
 //! The swapchain is flip-model with 2 buffers and vsync.
 
-use crate::atlas::{Alloc, GlyphCache, GlyphEntry};
+use crate::atlas::{self, Alloc, GlyphCache, GlyphEntry};
 use crate::text::{self, CellMetrics, Text};
-use crate::{CursorShape, Frame, GpuPreference, RenderError, Renderer, Result, cell_flags};
-use windows::Win32::Foundation::{HMODULE, HWND};
+use crate::{CursorShape, Frame, GpuPreference, Presented, RenderError, Renderer, Result, cell_flags};
+use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, HMODULE, HWND};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0,
     D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
@@ -494,7 +494,7 @@ impl Renderer for D3D11Renderer {
         Ok(())
     }
 
-    fn render(&mut self, frame: &Frame) -> Result<()> {
+    fn render(&mut self, frame: &Frame) -> Result<Presented> {
         if self.rtv.is_none() {
             self.create_rtv()?;
         }
@@ -546,9 +546,13 @@ impl Renderer for D3D11Renderer {
             if !self.instances.is_empty() {
                 ctx.DrawInstanced(4, self.instances.len() as u32, 0, 0);
             }
-            self.swapchain.Present(1, DXGI_PRESENT(0)).ok()?;
+            presented(self.swapchain.Present(1, DXGI_PRESENT(0)))
         }
-        Ok(())
+    }
+
+    fn probe(&mut self) -> Result<Presented> {
+        // Draws nothing: only reports whether a present would be seen.
+        unsafe { presented(self.swapchain.Present(0, DXGI_PRESENT_TEST)) }
     }
 
     fn trim(&mut self) {
@@ -556,11 +560,37 @@ impl Renderer for D3D11Renderer {
         self.inst_cap = 0;
         self.instances = Vec::new();
         unsafe {
+            // Every reference to the back buffers must go before
+            // `ResizeBuffers`: our RTV and the one bound to the context.
+            self.ctx.OMSetRenderTargets(None, None);
+            self.rtv = None;
             self.ctx.ClearState();
+            match self.swapchain.ResizeBuffers(0, 1, 1, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0)) {
+                // `resize` back to the window size recreates the RTV.
+                Ok(()) => (self.width, self.height) = (1, 1),
+                Err(e) => eprintln!("trim: shrink swapchain: {e}"),
+            }
+            if self.cache.size() > atlas::INITIAL_SIZE {
+                match create_atlas(&self.device, atlas::INITIAL_SIZE) {
+                    Ok((tex, srv)) => {
+                        self.atlas_tex = tex;
+                        self.atlas_srv = srv;
+                        self.cache.reset();
+                    }
+                    Err(e) => eprintln!("trim: shrink atlas: {e}"),
+                }
+            }
             self.ctx.Flush();
             if let Ok(d) = self.device.cast::<IDXGIDevice3>() {
                 d.Trim();
             }
         }
     }
+}
+
+/// `Present` result: failures are errors, `DXGI_STATUS_OCCLUDED` (a success
+/// code) means nothing was seen.
+fn presented(hr: windows::core::HRESULT) -> Result<Presented> {
+    hr.ok()?;
+    Ok(if hr == DXGI_STATUS_OCCLUDED { Presented::Occluded } else { Presented::Shown })
 }

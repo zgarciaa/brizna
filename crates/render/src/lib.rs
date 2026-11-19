@@ -115,13 +115,26 @@ impl std::error::Error for RenderError {}
 
 pub type Result<T> = std::result::Result<T, RenderError>;
 
+/// Whether a presented frame (or a test present) can be seen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Presented {
+    Shown,
+    /// The window is occluded (`DXGI_STATUS_OCCLUDED`): stop drawing and
+    /// `probe` until it is shown again.
+    Occluded,
+}
+
 pub trait Renderer {
     fn cell_metrics(&self) -> CellMetrics;
     /// New backbuffer size in physical px. Zero sizes are ignored.
     fn resize(&mut self, width: u32, height: u32) -> Result<()>;
     /// New font size in physical px (e.g. after a DPI change).
     fn set_font(&mut self, px: f32, line_height: f32) -> Result<()>;
-    fn render(&mut self, frame: &Frame) -> Result<()>;
-    /// Releases transient GPU memory (minimized window, hidden tab).
+    fn render(&mut self, frame: &Frame) -> Result<Presented>;
+    /// Asks whether a frame would be seen now, without drawing one.
+    fn probe(&mut self) -> Result<Presented>;
+    /// Releases what a minimized window does not need: the instance buffer,
+    /// the back buffers (the swapchain shrinks to 1×1 until the next
+    /// `resize`) and an atlas grown past its initial size.
     fn trim(&mut self);
 }

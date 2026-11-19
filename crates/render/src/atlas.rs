@@ -89,6 +89,16 @@ impl GlyphCache {
         self.other.clear();
         self.alloc.clear();
     }
+
+    /// Drops every glyph and goes back to `INITIAL_SIZE`, also giving back
+    /// the map's capacity (minimized window). The caller recreates the
+    /// texture at that size.
+    pub fn reset(&mut self) {
+        self.ascii.fill(None);
+        self.other = HashMap::new();
+        self.alloc = BucketedAtlasAllocator::new(size2(INITIAL_SIZE as i32, INITIAL_SIZE as i32));
+        self.size = INITIAL_SIZE;
+    }
 }
 
 #[cfg(test)]
@@ -124,5 +134,22 @@ mod tests {
         }
         assert!(grew);
         assert_eq!(c.size(), MAX_SIZE);
+    }
+
+    #[test]
+    fn reset_goes_back_to_the_initial_size() {
+        let mut c = GlyphCache::new();
+        let e = GlyphEntry { x: 1, y: 2, w: 3, h: 4, left: 0, top: 5 };
+        c.insert('a' as u32, 0, e);
+        c.insert('─' as u32, 0, e);
+        c.grow(INITIAL_SIZE * 2);
+        c.reset();
+        assert_eq!(c.size(), INITIAL_SIZE);
+        assert_eq!(c.get('a' as u32, 0), None);
+        assert_eq!(c.get('─' as u32, 0), None);
+        // The allocator matches the size again: a glyph that only fits after
+        // growing asks to grow.
+        assert!(matches!(c.allocate(INITIAL_SIZE, 10), Alloc::Grow(n) if n == INITIAL_SIZE * 2));
+        assert!(matches!(c.allocate(60, 60), Alloc::At(..)));
     }
 }

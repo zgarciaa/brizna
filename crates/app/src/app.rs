@@ -8,12 +8,13 @@ use crate::session::Session;
 use crate::snapshot;
 use crate::win32key::{self, LastKeyMsg};
 use brizna_config::{Config, GpuPreference as CfgGpu};
-use brizna_render::{CellMetrics, D3D11Renderer, Frame, GpuPreference, RenderError, Renderer};
-use brizna_term::{MouseMode, SelectionKind, Side};
+use brizna_render::{CellMetrics, D3D11Renderer, Frame, GpuPreference, Presented, RenderError, Renderer};
+use brizna_term::{MouseMode, SelectionKind, Side, Term};
 use brizna_theme::{PHENOMENON, Theme};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{FILETIME, HWND};
+use windows::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -46,11 +47,105 @@ struct Running {
     scale: f64,
     cols: usize,
     rows: usize,
+    visibility: Visibility,
+    /// A layout change (DPI, font or padding) that arrived while minimized,
+    /// applied on restore; `true` if the font changed too.
+    pending_layout: Option<bool>,
+    /// Hidden window: when to clear `wakeup_pending` and tick again (see
+    /// `background_tick`).
+    tick_at: Option<Instant>,
+    /// Occluded window: when to `probe` next.
+    probe_at: Option<Instant>,
+    /// `BRIZNA_BENCH` only: what happened while minimized.
+    hidden: Option<HiddenStats>,
+    /// `BRIZNA_BENCH` only: the restore, logged after its first frame.
+    restored: Option<(Instant, HiddenStats)>,
+}
+
+/// Only a `Visible` window draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Visibility {
+    Visible,
+    /// Resized to 0×0: frame, decode cache and GPU memory released.
+    Minimized,
+    /// `Present` reported `DXGI_STATUS_OCCLUDED`: drawing stops, nothing is
+    /// released (the window can come back at any moment).
+    Occluded,
+}
+
+/// `mem-bench` minimized scenario: counters taken at the minimize.
+#[derive(Clone, Copy)]
+struct HiddenStats {
+    since: Instant,
+    /// `App::frames` at the minimize.
+    frames: u64,
+    /// UI thread CPU time at the minimize (100 ns units).
+    cpu: u64,
+    /// Background ticks since the minimize.
+    ticks: u32,
 }
 
 /// Delay between auto-scroll steps while dragging a selection outside
 /// the window.
 const AUTOSCROLL_EVERY: Duration = Duration::from_millis(40);
+/// A hidden window looks at its terminal at most this often under output.
+const TICK_EVERY: Duration = Duration::from_millis(250);
+/// An occluded window asks whether it is visible again this often.
+const PROBE_EVERY: Duration = Duration::from_millis(500);
+
+/// CPU time of the calling thread (kernel + user), in 100 ns units.
+fn thread_cpu() -> u64 {
+    let [mut c, mut e, mut k, mut u] = [FILETIME::default(); 4];
+    let _ = unsafe { GetThreadTimes(GetCurrentThread(), &mut c, &mut e, &mut k, &mut u) };
+    let v = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
+    v(k) + v(u)
+}
+
+/// What the UI takes from the terminal besides the cells: the title, an
+/// OSC 52 clipboard write and, for `mem-bench`, the stats of a `bench:`
+/// title. Taken on every frame and by the background tick of a hidden
+/// window.
+struct Outbox {
+    title: Option<String>,
+    stats: Option<(usize, usize, usize)>,
+    clip: Option<String>,
+}
+
+impl Outbox {
+    fn take(term: &mut Term, bench: bool) -> Self {
+        let title = term.take_title();
+        // A title arrives after all output before it has been parsed, so
+        // `mem-bench` uses `bench:*` titles as sync points.
+        let stats = (bench && title.as_deref().is_some_and(|t| t.starts_with("bench:")))
+            .then(|| (term.cols(), term.scrollback_len(), term.scrollback_heap_bytes()));
+        Self { title, stats, clip: term.take_clipboard_write() }
+    }
+
+    fn apply(self, run: &mut Running, cfg: &Config, proxy: &EventLoopProxy<UserEvent>) {
+        if let Some(text) = self.clip
+            && let Err(e) = clipboard::set_text(run.hwnd, &text)
+        {
+            eprintln!("OSC 52: {e}");
+        }
+        if let Some(t) = self.title {
+            if let Some((cols, lines, bytes)) = self.stats {
+                eprintln!("bench title={t} cols={cols} scrollback_lines={lines} scrollback_heap_bytes={bytes}");
+                bench_op(run, cfg, proxy, &t);
+            }
+            run.window.set_title(&t);
+        }
+    }
+}
+
+/// Applies the configured padding (and the font, if `font`) at the
+/// window's current scale.
+fn apply_layout(run: &mut Running, cfg: &Config, font: bool) {
+    let pad = (cfg.window.padding as f64 * run.scale).round() as f32;
+    run.frame.padding = [pad, pad];
+    if font && let Err(e) = run.renderer.set_font(cfg.font.size * run.scale as f32, cfg.font.line_height) {
+        eprintln!("set_font: {e}");
+    }
+}
 
 #[derive(Default)]
 struct Mouse {
@@ -103,6 +198,9 @@ pub struct App {
     start: Instant,
     bench: bool,
     shown: bool,
+    /// Frames rendered so far (`mem-bench` checks none are drawn while
+    /// minimized).
+    frames: u64,
     key_buf: Vec<u8>,
     /// Last key message seen by the message hook (`win32key`).
     last_key: LastKeyMsg,
@@ -234,7 +332,23 @@ impl App {
         let session = session.map_err(|e| format!("start shell: {e}"))?;
         let pad = self.padding_px(scale);
         let frame = Frame { padding: [pad, pad], ..Default::default() };
-        self.run = Some(Running { window, hwnd, renderer, session, extra: Vec::new(), frame, scale, cols, rows });
+        self.run = Some(Running {
+            window,
+            hwnd,
+            renderer,
+            session,
+            extra: Vec::new(),
+            frame,
+            scale,
+            cols,
+            rows,
+            visibility: Visibility::Visible,
+            pending_layout: None,
+            tick_at: None,
+            probe_at: None,
+            hidden: None,
+            restored: None,
+        });
         self.draw(el);
         Ok(())
     }
@@ -250,33 +364,41 @@ impl App {
     fn draw_frame(&mut self, el: &ActiveEventLoop) {
         let Some(run) = self.run.as_mut() else { return };
         run.session.wakeup_pending.store(false, Ordering::Release);
-        let bench = self.bench;
-        let (title, stats, clip) = {
+        let outbox = {
             let mut term = run.session.term.lock();
             self.mouse.mode = term.modes().mouse;
             snapshot::update(&mut run.frame, &mut term, self.theme, self.cfg.cursor.shape, self.focused);
             term.clear_damage();
-            let title = term.take_title();
-            // A title arrives after all output before it has been parsed, so
-            // `mem-bench` uses `bench:*` titles as sync points.
-            let stats = (bench && title.as_deref().is_some_and(|t| t.starts_with("bench:")))
-                .then(|| (term.cols(), term.scrollback_len(), term.scrollback_heap_bytes()));
-            (title, stats, term.take_clipboard_write())
+            Outbox::take(&mut term, self.bench)
         };
-        if let Some(text) = clip
-            && let Err(e) = clipboard::set_text(run.hwnd, &text)
-        {
-            eprintln!("OSC 52: {e}");
-        }
-        if let Some(t) = title {
-            if let Some((cols, lines, bytes)) = stats {
-                eprintln!("bench title={t} cols={cols} scrollback_lines={lines} scrollback_heap_bytes={bytes}");
-                bench_op(run, &self.cfg, &self.proxy, &t);
-            }
-            run.window.set_title(&t);
-        }
+        outbox.apply(run, &self.cfg, &self.proxy);
+        self.frames += 1;
         match run.renderer.render(&run.frame) {
-            Ok(()) => {}
+            Ok(Presented::Shown) => {
+                if let Some((at, h)) = run.restored.take() {
+                    eprintln!(
+                        "bench op=restored frame_ms={} hidden_ms={} frames_hidden={} ticks={} ui_cpu_ms={}",
+                        at.elapsed().as_millis(),
+                        at.duration_since(h.since).as_millis(),
+                        self.frames - 1 - h.frames,
+                        h.ticks,
+                        (thread_cpu() - h.cpu) / 10_000,
+                    );
+                }
+            }
+            // The window is still hidden before its first frame; that is
+            // not occlusion.
+            Ok(Presented::Occluded) if self.shown => {
+                run.visibility = Visibility::Occluded;
+                // Wakeups that came before this frame cleared the flag are
+                // picked up by the first tick.
+                run.tick_at = Some(Instant::now());
+                run.probe_at = Some(Instant::now() + PROBE_EVERY);
+                if self.bench {
+                    eprintln!("bench op=occluded");
+                }
+            }
+            Ok(Presented::Occluded) => {}
             Err(RenderError::DeviceLost) => {
                 // Recreate the device; the next frame repaints everything.
                 let size = run.window.inner_size();
@@ -311,15 +433,108 @@ impl App {
         }
     }
 
+    /// A hidden window draws nothing, but the terminal's title (shown on the
+    /// taskbar button and in Alt+Tab), OSC 52 writes and `bench:` ops must
+    /// not wait for the restore. Takes them under a short lock, without a
+    /// snapshot. `wakeup_pending` stays set, so the reader sends nothing
+    /// more until `hidden_timers` clears it `TICK_EVERY` later: at most 4
+    /// ticks a second under output, none when idle.
+    fn background_tick(&mut self) {
+        let Some(run) = self.run.as_mut() else { return };
+        let outbox = Outbox::take(&mut run.session.term.lock(), self.bench);
+        outbox.apply(run, &self.cfg, &self.proxy);
+        if let Some(h) = run.hidden.as_mut() {
+            h.ticks += 1;
+        }
+    }
+
+    /// Ticks and probes of a hidden window that are due; returns the next
+    /// deadline.
+    fn hidden_timers(&mut self) -> Option<Instant> {
+        let now = Instant::now();
+        let run = self.run.as_mut()?;
+        if run.tick_at.is_some_and(|t| now >= t) {
+            // Set: output was parsed since the flag was last cleared, maybe
+            // after the last tick. Clear it first so later output wakes us.
+            if run.session.wakeup_pending.swap(false, Ordering::AcqRel) {
+                run.tick_at = Some(now + TICK_EVERY);
+                self.background_tick();
+            } else {
+                run.tick_at = None;
+            }
+        }
+        let run = self.run.as_mut()?;
+        if run.probe_at.is_some_and(|t| now >= t) {
+            match run.renderer.probe() {
+                Ok(Presented::Occluded) => run.probe_at = Some(now + PROBE_EVERY),
+                Ok(Presented::Shown) => self.reveal(),
+                // The redraw handles a lost device.
+                Err(e) => {
+                    eprintln!("probe: {e}");
+                    self.reveal();
+                }
+            }
+        }
+        let run = self.run.as_ref()?;
+        match (run.tick_at, run.probe_at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Minimized: frees the frame, the decode cache and the renderer's
+    /// window-sized memory. Nothing draws until the next non-zero resize.
+    fn minimize(&mut self) {
+        let Some(run) = self.run.as_mut() else { return };
+        if run.visibility == Visibility::Minimized {
+            return;
+        }
+        run.visibility = Visibility::Minimized;
+        run.probe_at = None;
+        // A wakeup whose redraw will not happen left the flag set: the
+        // first tick clears it.
+        run.tick_at = Some(Instant::now());
+        // `Frame::resize(0, 0)` would keep the capacity. The next snapshot
+        // refills every row (the restore marks everything dirty).
+        run.frame.cells = Vec::new();
+        (run.frame.cols, run.frame.rows) = (0, 0);
+        run.session.term.lock().release_caches();
+        run.renderer.trim();
+        if self.bench {
+            run.hidden = Some(HiddenStats { since: Instant::now(), frames: self.frames, cpu: thread_cpu(), ticks: 0 });
+            eprintln!("bench op=minimized");
+        }
+    }
+
+    /// Back to `Visible` from either hidden state: repaint everything.
+    fn reveal(&mut self) {
+        let Some(run) = self.run.as_mut() else { return };
+        if run.visibility == Visibility::Visible {
+            return;
+        }
+        if self.bench && run.visibility == Visibility::Occluded {
+            eprintln!("bench op=visible");
+        }
+        run.visibility = Visibility::Visible;
+        run.tick_at = None;
+        run.probe_at = None;
+        run.session.term.lock().mark_all_dirty();
+        run.window.request_redraw();
+    }
+
     fn on_resize(&mut self, size: PhysicalSize<u32>) {
         let Some(run) = self.run.as_mut() else { return };
         if size.width == 0 || size.height == 0 {
-            // Minimized: give transient GPU memory back.
-            run.renderer.trim();
-            if self.bench {
-                eprintln!("bench op=minimized");
-            }
+            self.minimize();
             return;
+        }
+        if run.visibility == Visibility::Minimized {
+            if let Some(font) = run.pending_layout.take() {
+                apply_layout(run, &self.cfg, font);
+            }
+            if let Some(h) = run.hidden.take() {
+                run.restored = Some((Instant::now(), h));
+            }
         }
         if let Err(e) = run.renderer.resize(size.width, size.height) {
             eprintln!("resize: {e}");
@@ -334,19 +549,19 @@ impl App {
             run.session.term.lock().mark_all_dirty();
         }
         run.window.request_redraw();
+        self.reveal();
     }
 
     /// Applies the font (if `font`) and padding at the current scale and
-    /// fits the grid to the window again.
+    /// fits the grid to the window again. While minimized (a 0×0 window)
+    /// it only records the change for the restore.
     fn relayout(&mut self, font: bool) {
         let Some(run) = self.run.as_mut() else { return };
-        let pad = (self.cfg.window.padding as f64 * run.scale).round() as f32;
-        run.frame.padding = [pad, pad];
-        if font
-            && let Err(e) = run.renderer.set_font(self.cfg.font.size * run.scale as f32, self.cfg.font.line_height)
-        {
-            eprintln!("set_font: {e}");
+        if run.visibility == Visibility::Minimized {
+            run.pending_layout = Some(run.pending_layout.unwrap_or(false) || font);
+            return;
         }
+        apply_layout(run, &self.cfg, font);
         let size = run.window.inner_size();
         self.on_resize(size);
     }
@@ -623,17 +838,14 @@ impl App {
     /// While a selection is dragged above or below the view, scrolls one
     /// step (more the farther the pointer is) every `AUTOSCROLL_EVERY` and
     /// extends the selection to the row that came in.
-    fn autoscroll(&mut self, el: &ActiveEventLoop) {
-        let Some(run) = self.run.as_ref().filter(|_| self.mouse.selecting) else {
-            el.set_control_flow(ControlFlow::Wait);
-            return;
-        };
+    /// Returns when the next step is due, if a drag is scrolling.
+    fn autoscroll(&mut self) -> Option<Instant> {
+        let run = self.run.as_ref().filter(|_| self.mouse.selecting)?;
         let (row, col, side) = cell_at(run, self.mouse.pos);
         let distance = if row < 0 { -row } else { (row - run.rows as isize + 1).max(0) };
         if distance == 0 {
             self.mouse.next_autoscroll = None;
-            el.set_control_flow(ControlFlow::Wait);
-            return;
+            return None;
         }
         let now = Instant::now();
         let due = *self.mouse.next_autoscroll.get_or_insert(now);
@@ -641,9 +853,7 @@ impl App {
             let lines = distance.min(8) * if row < 0 { 1 } else { -1 };
             let mut term = run.session.term.lock();
             if term.is_alt_screen() {
-                drop(term);
-                el.set_control_flow(ControlFlow::Wait);
-                return;
+                return None;
             }
             term.scroll_display(lines);
             term.extend_selection(clamp_row(run, row), col, side);
@@ -651,7 +861,7 @@ impl App {
             run.window.request_redraw();
             self.mouse.next_autoscroll = Some(now + AUTOSCROLL_EVERY);
         }
-        el.set_control_flow(ControlFlow::WaitUntil(self.mouse.next_autoscroll.unwrap_or(now + AUTOSCROLL_EVERY)));
+        Some(self.mouse.next_autoscroll.unwrap_or(now + AUTOSCROLL_EVERY))
     }
 
     fn on_wheel(&mut self, delta: MouseScrollDelta) {
@@ -711,9 +921,29 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let occluded = self.run.as_ref().is_some_and(|r| r.visibility == Visibility::Occluded);
+        if occluded
+            && matches!(
+                event,
+                WindowEvent::KeyboardInput { .. }
+                    | WindowEvent::MouseInput { .. }
+                    | WindowEvent::MouseWheel { .. }
+                    | WindowEvent::CursorMoved { .. }
+                    | WindowEvent::Focused(true)
+            )
+        {
+            // Input means the user can see the window.
+            self.reveal();
+        }
         match event {
             WindowEvent::CloseRequested => el.exit(),
-            WindowEvent::RedrawRequested => self.draw(el),
+            // Whatever asked for it (a wakeup, a focus change, a config
+            // reload, the OS's `WM_PAINT`), a hidden window draws nothing.
+            WindowEvent::RedrawRequested => {
+                if self.run.as_ref().is_some_and(|r| r.visibility == Visibility::Visible) {
+                    self.draw(el);
+                }
+            }
             WindowEvent::Resized(size) => self.on_resize(size),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 if let Some(run) = self.run.as_mut() {
@@ -751,14 +981,24 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        self.autoscroll(el);
+        let deadline = match (self.autoscroll(), self.hidden_timers()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        el.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
     fn user_event(&mut self, el: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::Wakeup => {
-                if let Some(run) = self.run.as_ref() {
+                let Some(run) = self.run.as_mut() else { return };
+                if run.visibility == Visibility::Visible {
                     run.window.request_redraw();
+                } else if run.tick_at.is_none() {
+                    // While a tick is scheduled the flag stays set and
+                    // `hidden_timers` picks this output up.
+                    run.tick_at = Some(Instant::now() + TICK_EVERY);
+                    self.background_tick();
                 }
             }
             UserEvent::ChildExited(code) => {
@@ -799,6 +1039,7 @@ pub fn run(start: Instant) -> Result<(), String> {
         start,
         bench: std::env::var_os("BRIZNA_BENCH").is_some(),
         shown: false,
+        frames: 0,
         key_buf: Vec::with_capacity(32),
         last_key,
         mouse: Mouse::default(),
