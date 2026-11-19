@@ -27,9 +27,12 @@ files. `tabs` opens 4 tabs and 4 panes with `bench:tab-new#n` /
 `bench:split#n` titles (unique: ConPTY drops a repeated title), waits for the
 app's `bench op=<op>` ack after each, then closes all 8 with `bench:close#n`.
 Until real tabs land (Phase 2 milestones 8 and 10) these open headless
-sessions. `minimized` minimizes the window with `ShowWindow`, prints a
-screen while minimized and restores it. Design: `docs/phase-2.md`
-(*Measurement*).
+sessions. `minimized` minimizes the window with `ShowWindow`, streams output
+for 3 s and sets a title while minimized, then restores it. Besides Private
+Bytes it samples the GPU memory of the process (PDH `GPU Process Memory`),
+and it checks: 0 frames while minimized, UI thread CPU < 1 %, the title
+reaches the window, the GPU memory drops by at least the back buffers and
+the restore draws within 50 ms. Design: `docs/phase-2.md` (*Measurement*).
 
 The `scrollback` scenario points `APPDATA` at `target\mem-bench\scrollback`,
 whose `config.toml` makes `xtask emit-corpus` the shell. It measures idle
@@ -69,7 +72,10 @@ budget was exceeded.
 For `scrollback`, also give the delta over idle, B/line, the line count the
 terminal reports (expect `lines - (rows - 1)`) and whether a clear returned
 the memory. For `tabs`, give the per-step deltas, per tab, per pane and the
-residue after closing. For `minimized`, give all four samples and the drop.
+residue after closing. For `minimized`, give all four samples (Private, WS and GPU), the drop and
+each check (frames, ticks, UI CPU, title, GPU freed vs back buffers, restore
+ms). A "restored before the scenario restored it" error means something
+else restored the window: run it again.
 A child named like an unrelated tool (e.g. `vctip.exe`) is a reused parent
 PID, not the terminal's.
 

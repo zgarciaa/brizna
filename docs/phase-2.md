@@ -205,24 +205,31 @@ swapchain nobody sees (see the milestone 2 baseline).
 - Restoring: the first non-zero `Resized` sets `Visible`, resizes the
   swapchain back (the stored size is now 1×1, so the same-size check does
   not skip it), marks everything dirty and requests one redraw. With
-  `BRIZNA_BENCH` the app logs `bench op=restored frame_ms=<n>`, the time
-  from that `Resized` to the end of the first `Present`: the cost of the
-  cold atlas and the reallocations.
-- Layout changes while hidden (DPI, or font and padding from a config
-  reload) only store the new values; `relayout` runs on restore. Today a
-  reload while minimized calls `on_resize` with the 0×0 size and trims
-  again.
+  `BRIZNA_BENCH` the app logs `bench op=restored frame_ms=<n> hidden_ms=<n>
+  frames_hidden=<n> ticks=<n> ui_cpu_ms=<n>`: the time from that `Resized`
+  to the end of the first `Present` (the cost of the cold atlas and the
+  reallocations), how long the window was minimized, the frames drawn and
+  background ticks run meanwhile, and the UI thread's CPU time over it
+  (`GetThreadTimes`).
+- Layout changes while minimized (DPI, or font and padding from a config
+  reload) only store the new values; `relayout` runs on restore. Before
+  milestone 3 a reload while minimized called `on_resize` with the 0×0 size
+  and trimmed again. An occluded window keeps its real size and lays out as
+  usual.
 - Wakeups while hidden: the UI clears `wakeup_pending` only when it draws,
   so a window that draws nothing would also miss titles (the taskbar button
   and Alt+Tab show them), OSC 52 writes and `bench:` ops. A hidden wakeup
   runs a *background tick* instead: a short lock to take the title, the
   clipboard write and the bench stats, with no snapshot. The flag stays set
-  after a tick, so the reader sends nothing more; 250 ms later
-  (`ControlFlow::WaitUntil`, the earliest of this and the autoscroll
-  deadline) the UI clears the flag and then runs one more tick, so output
-  that arrives after the tick sends a new wakeup. Under constant output that
-  is at most 4 locks per second, and none when idle. Milestone 8 runs the
-  same tick for hidden tabs.
+  after a tick, so the reader sends nothing more. 250 ms later
+  (`ControlFlow::WaitUntil`, the earliest of this, the probe and the
+  autoscroll deadline) the UI swaps the flag to clear. If it was set, output
+  was parsed since, maybe after the tick: it ticks again and schedules the
+  next deadline. If not, it stops, and the next output sends a new wakeup.
+  Under constant output that is at most 4 locks per second, and none when
+  idle. Entering a hidden state schedules a deadline at once, because a
+  wakeup whose redraw never happens leaves the flag set. Milestone 8 runs
+  the same tick for hidden tabs.
 - Occluded: winit 0.30 does not emit `WindowEvent::Occluded` on Windows (its
   docs list Windows as unsupported), so the only signal is `Present`
   returning `DXGI_STATUS_OCCLUDED`. That is a success code, which the
@@ -249,8 +256,9 @@ swapchain nobody sees (see the milestone 2 baseline).
   stay idle. The driver warms the renderer (one screen of corpus, then
   erased, shared with `emit-corpus`) and runs `<dir>/cmd.0`, `cmd.1`, … in
   order: `title <name>` sets the title `bench:<name>`, `fill` prints one
-  screen of corpus. The xtask writes each command under a temporary name and
-  renames it, so the driver never reads half a file.
+  screen of corpus, `stream <ms>` keeps printing screens of it from the
+  top-left corner for that long. The xtask writes each command under a
+  temporary name and renames it, so the driver never reads half a file.
 - ConPTY only forwards a title that changed, so repeated operations carry a
   suffix: `bench:tab-new#3`. The app ignores the suffix and acks on stderr
   with `bench op=<op> panes=<n>`. Without `BRIZNA_BENCH` the titles are just
@@ -268,17 +276,24 @@ swapchain nobody sees (see the milestone 2 baseline).
   tabs) / 4, both < 3 MB; after closing within 1 MB of idle.
 - `minimized`: visible, then `ShowWindow(SW_MINIMIZE)` (the window found
   with `EnumWindows` by process id, `IsIconic` checked, the app acks
-  `bench op=minimized` from its zero-size `Resized`), `fill` while
-  minimized, `SW_RESTORE`; a stable sample at each step. No title sync point
-  after the minimize: from milestone 3 a minimized window draws nothing.
-  No budget yet; it reports the drop against visible.
-- From milestone 3, `minimized` also reports the GPU memory of the process.
-  The baseline shows that the swapchain and the atlas are not part of its
+  `bench op=minimized` from its zero-size `Resized`); `stream 3000` while
+  minimized (screens of corpus from the top-left corner for 3 s: constant
+  output without growing the scrollback), then `title hidden#<n>`, acked by
+  the background tick's `bench title=` line and checked against
+  `GetWindowTextW`; `IsIconic` again (a window restored by something else
+  fails the run); `SW_RESTORE` and its `bench op=restored` line. A stable
+  sample at each step.
+- `minimized` also reports the GPU memory of the process: the milestone 2
+  baseline shows that the swapchain and the atlas are not part of its
   Private Bytes. The xtask reads the PDH counters
-  `\GPU Process Memory(pid_<pid>_*)\Dedicated Usage` and `Shared Usage`,
-  summed over adapters (`Win32_System_Performance`, xtask only; the counter
-  names are checked when it lands). It also waits for
-  `bench op=restored frame_ms=<n>` after `SW_RESTORE` and prints that time.
+  `\GPU Process Memory(*)\Dedicated Usage` and `Shared Usage` and sums the
+  instances named `pid_<pid>_luid_…_phys_<n>` (one per adapter;
+  `Win32_System_Performance`, xtask only). It passes when nothing is drawn
+  while minimized, the UI thread's CPU time is under 1 % of the minimized
+  time, the window title follows the shell, the GPU memory drops by at
+  least two BGRA back buffers at the client size (physical px: the xtask
+  reads it in a per-monitor DPI context), Private Bytes do not rise above
+  visible, and the restore draws within 50 ms.
 - A scenario that fails midway still kills the terminal and its children.
 
 ### Keybindings
@@ -401,3 +416,56 @@ against this table, not a large drop.
 Idle (9.1 MB) and `--scenario scrollback` (+9.5 MB, 88.8 B/line, 0.4 MB
 above idle after `clear`) are unchanged by the shared warm-up. First frame
 136–239 ms across the runs, the machine state already seen in Phase 1.
+
+### Milestone 3 — minimized and occluded windows (2026-11-18)
+
+Same machine and window as the baseline: Intel UHD, 1400×800 logical at
+125 % (1750×1000 physical, 13.4 MB of back buffers). Release build.
+
+`cargo xtask mem-bench --scenario minimized`, five passing runs (Private
+Bytes and Working Set from three of them, GPU memory and checks from all
+five):
+
+| Step | Private MB | WS MB | GPU MB (shared; dedicated 0) |
+|---|---|---|---|
+| Visible | 9.2–9.4 | 28.8–29.0 | 21.3–21.5 |
+| Minimized | 9.1–9.4 | 28.7–29.0 | **1.8–2.0** |
+| 3 s of output while minimized | 9.1–9.4 | 28.7–29.0 | 1.8–2.0 |
+| Restored | 9.4–9.6 | 29.0–29.2 | 12.2–12.4 |
+
+| Done when | Result |
+|---|---|
+| 0 frames while minimized under constant output | **0 frames**, 13 background ticks over ~6 s |
+| 0 % CPU while minimized | UI thread 0–15 ms over ~6 s (one scheduler tick at most) |
+| The title follows the shell while minimized | `bench:hidden#2` reached the window title in every run |
+| GPU memory drops by at least the back buffers | **−19.4 to −19.5 MB** against 13.4 MB of back buffers |
+| Restore to first frame < 50 ms | **2–6 ms** |
+| Private Bytes not above the baseline | 9.1–9.4 MB minimized (baseline 9.3–9.4) |
+
+Minimizing now gives back ~90 % of the process's GPU memory: the back
+buffers, the instance buffer, the grown atlas and what the driver held. The
+Private Bytes barely move, as the baseline predicted: the frame (16 B ×
+132×37 cells, ~78 KB) and the decode cache (empty unless the view was
+scrolled into cold pages) are small at this size. After the restore the
+GPU memory is 9 MB below the visible sample: the startup state the trim
+dropped (a 512² atlas instead of a grown one, the driver's buffers from the
+startup resizes) is not rebuilt. The cause of the rest is not traced yet.
+
+One run out of ten failed: during the output while minimized the GPU
+memory came back to 21.5 MB, Private Bytes rose by 0.3 MB and the
+`bench op=restored` line was not seen after `SW_RESTORE`. Everything points
+to the window being restored from outside the scenario before that. It
+did not happen again in the eight runs after it, six of them logging every
+`Resized` (only the minimize and the scenario's restore arrived). The
+scenario now checks `IsIconic` before restoring and fails with that reason.
+
+The other scenarios are unchanged: idle 9.1 MB, `tabs` 0.24 MB per tab,
+0.25 MB per pane, 0.0 MB left after closing, `scrollback` +9.3 MB (88.8
+B/line), 0.4 MB above idle after `clear`. First frame 159–266 ms, still over
+150 ms at startup as in Phase 1 (`renderer ready` alone takes 148–185 ms).
+
+Still to check by hand: the taskbar thumbnail and the Alt+Tab preview of
+a minimized window, restoring without a flash or wrong size, and which
+cases report `DXGI_STATUS_OCCLUDED` (`BRIZNA_BENCH=1` logs
+`bench op=occluded` / `bench op=visible`): another virtual desktop, a
+locked session, the display off.
