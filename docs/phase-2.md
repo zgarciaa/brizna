@@ -194,8 +194,9 @@ sample and tests on WARP. No shadows: nothing floats until Phase 3.
       fn ui_metrics(&self) -> UiMetrics;
       fn set_font(&mut self, px: f32, line_height: f32, ui_px: f32) -> Result<()>;
       fn resize(&mut self, s: &mut Self::Surface, width: u32, height: u32) -> Result<()>;
-      fn render<'f>(&mut self, s: &mut Self::Surface, scene: &Scene,
-                    panes: impl Iterator<Item = &'f Frame> + Clone) -> Result<Presented>;
+      fn render<'f, I>(&mut self, s: &mut Self::Surface, scene: &Scene, panes: I) -> Result<Presented>
+      where
+          I: Iterator<Item = &'f Frame> + Clone;
       fn probe(&mut self, s: &mut Self::Surface) -> Result<Presented>;
       fn trim_surface(&mut self, s: &mut Self::Surface);
       fn trim(&mut self);
@@ -296,16 +297,21 @@ sample and tests on WARP. No shadows: nothing floats until Phase 3.
   (the scissor only; grid and PTY keep their size) so it ends in the middle
   of a column:
   - Rounded rects of radius 0, 4 and 8 and a pill: filled, with 1 and 2 px
-    borders, and outline only.
+    borders, and outline only, on a `titlebar` panel (where `tab_active`
+    fills sit; on the light background they would not show).
   - Segments at 0°, 90°, 45° and 30°, 1, 1.5 and 2 px wide.
-  - A caption button row on `titlebar`: minimize, maximize, restore, and
-    close with its ✕ on `close_hover`.
-  - UI text, regular and bold: `tab_text` on a `tab_active` pill,
+  - A title bar: an active tab pill, a hovered tab with its ✕, and the
+    caption buttons (minimize hovered, maximize, restore, close with its ✕
+    on `close_hover`), the icons on whole pixels.
+  - UI text, regular and bold: `tab_text` on `tab_active` pills,
     `tab_text_inactive` on `titlebar`, a long title cut at three widths.
 
-  `xtask ui-sample` is its shell: italic text and box chars across the clip
-  column, then the titles `bench:ui-sample` and `bench:sample`.
-  `cargo xtask screenshot --sample ui` writes
+  `xtask ui-sample` is its shell: italic, bold italic, box and block
+  chars, a background run, a curly underline and wide chars across the
+  clip column, then the title `bench:ui-sample`. A counter then redraws a
+  row every 100 ms, so the sample keeps drawing frames for `alloc-count`.
+  `cargo xtask screenshot --sample ui` waits for the app's
+  `bench op=ui-sample` line and writes
   `target\screenshots\ui-<theme>-<scale>.bmp`.
 - WARP tests (`brizna-render`, no GPU needed: WARP ships with Windows). A
   test-only constructor creates the device with `D3D_DRIVER_TYPE_WARP` and
@@ -722,6 +728,7 @@ The roadmap budget stays. Proposed additions:
    *Results*; 0 allocations per frame with `alloc-count` on the UI sample;
    idle Private Bytes unchanged (9.1 MB), `--scenario minimized` still
    passes (GPU drop, restore < 50 ms) and `--scenario tabs` unchanged.
+   **Done 2026-11-19** (see *Results*).
 7. Custom title bar, caption buttons, DWM attributes. With
    `Win32_Graphics_Dwm` in, a cloaked window (`DWMWA_CLOAKED`, e.g. on
    another virtual desktop) stops drawing like an occluded one: milestone 3
@@ -978,3 +985,46 @@ each sprite). A second run that also set a new title on every redraw drew
 redraw frames none.
 
 First frame 185–189 ms, over 150 ms at startup as before this milestone.
+
+### Milestone 6 — renderer split, scene, SDF kinds and UI text (done 2026-11-19)
+
+Release build, Intel UHD, 1400×800 logical at 125 % (1750×1000 physical).
+
+| Done when | Result |
+|---|---|
+| WARP and text fitting tests pass | **Pass**: 9 tests in `d3d11.rs` on WARP (rounded rect fill, edges and corners; border and outline; horizontal, vertical and diagonal segments; the pane scissor against the unclipped layers; per-pane fills; UI text cut at its width), `fit`, the UI metrics and the ellipsis in `text.rs`, the scene buffers in `scene.rs`. With the scissor turned off, the scissor test fails |
+| Theme and glyph captures identical to milestone 5 | **Pass**: `dark`, `light`, `glyphs-dark` and `glyphs-light` are identical byte for byte. The `*-restored` captures differ in one cell, the cursor's (13×26 px), and differ the same way between two runs of the milestone 5 build: the cursor's state after the restore, not the split |
+| UI sample reviewed | Both themes at 125 % (below) |
+| 0 allocations per frame | **Pass**: `alloc-count` on the UI sample for 12 s with a redraw every 100 ms; only frame 1 allocated (startup, the first UI glyphs, the scene buffers growing) |
+| Idle Private Bytes unchanged | **9.1–9.2 MB** in three runs alternating with the milestone 5 build, which gave 9.1–9.2 MB |
+| `--scenario minimized` passes | **Pass**: GPU 21.3 → 1.8 MB (19.5 MB freed against 13.4 MB of back buffers), 0 frames and 13 background ticks while minimized, 0 ms of UI thread CPU, restore 2 ms |
+| `--scenario tabs` unchanged | 0.25 MB per tab, 0.25 MB per pane, 0.0 MB above idle after closing |
+
+UI sample review (`cargo xtask screenshot --sample ui`):
+
+- The pane ends in the middle of column 61. The italic and bold italic
+  overhangs, the box and block chars, the background run, the curly
+  underline, the inverse run and the wide chars all stop at the same pixel
+  column; the outline that straddles the edge is drawn on both sides.
+- Rounded rects: whole-pixel straight edges are crisp, the corners and the
+  pill ends get 1 px of anti-aliasing and match in every corner, and the
+  1 and 2 px borders measure 1 and 2 px.
+- Segments: 1 and 2 px horizontal and vertical lines centered on pixel rows
+  or columns are crisp; 1.5 px lines and the diagonals are smooth and keep
+  an even width.
+- UI text: Hack at 13 logical px (16.25 px here) reads well in both
+  weights, and the long title is cut with `…` at all three widths.
+- The first capture put the maximize and restore icons on half pixels
+  (`cx − 6.5`), which blurred their 1 px outlines. The sample now puts
+  icon boxes on whole pixels, as milestone 7's title bar must.
+- In the light theme `tab_active` barely differs from the background, so
+  the sample puts the pills and the rect grid on `titlebar` panels, where
+  they sit in the real title bar.
+
+The device-lost path (a new `Gpu`, then `recreate_surface`, which drops
+the old swapchain before creating the new one) was not exercised: nothing
+here can remove the device on demand.
+
+First frame 121–174 ms in the alternating runs (one outlier at 401 ms),
+against 129–186 ms for the milestone 5 build: unchanged, still around the
+150 ms budget at startup.

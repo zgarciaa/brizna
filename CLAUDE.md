@@ -28,7 +28,7 @@ Roadmap, budget and design rationale: [docs/ROADMAP.md](docs/ROADMAP.md).
 | `crates/app` | `brizna-app` (bin `brizna`) | event loop, window, input → PTY, wiring, manifest |
 | `crates/pty` | `brizna-pty` | ConPTY spawn/read/write/resize/exit notification |
 | `crates/term` | `brizna-term` | `Cell` (u64), `StyleTable`, grid, scrollback, VT (`vte::Perform`) |
-| `crates/render` | `brizna-render` | `Renderer` trait, D3D11 backend, glyph atlas, HLSL (`fxc` in `build.rs`) |
+| `crates/render` | `brizna-render` | `Renderer` trait, D3D11 backend (shared `Gpu`, per-window `Surface`), `Scene`, glyph atlas, HLSL (`fxc` in `build.rs`) |
 | `crates/theme` | `brizna-theme` | color tokens, dark and light themes, 256-color palette |
 | `crates/config` | `brizna-config` | TOML config at `%APPDATA%\brizna\config.toml` |
 | `xtask` | `xtask` | `mem-bench` and other dev tasks |
@@ -52,6 +52,7 @@ cargo clippy --workspace --all-targets
 cargo build --release --features alloc-count   # logs frames that allocate on the UI thread
 cargo xtask screenshot          # captures of the theme sample in both themes (target\screenshots)
 cargo xtask screenshot --sample glyphs [--line-height 1.5]   # box drawing, blocks, Powerline, underlines
+cargo xtask screenshot --sample ui   # rounded rects, segments, UI text, the pane scissor
 ```
 
 `fxc.exe` (Windows SDK) is required to build `brizna-render`; `build.rs` finds it
