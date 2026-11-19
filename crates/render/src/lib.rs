@@ -1,17 +1,20 @@
-//! Rendering: a backend-neutral `Frame` description plus the `Renderer`
-//! trait, with a direct Direct3D 11 backend.
+//! Rendering: a backend-neutral `Frame` per pane and `Scene` per window,
+//! plus the `Renderer` trait, with a direct Direct3D 11 backend.
 //!
-//! The app fills a `Frame` (resolved colors, one entry per cell) while
-//! holding the terminal lock for as short as possible, then hands it to the
-//! renderer outside the lock.
+//! The app fills each pane's `Frame` (resolved colors, one entry per cell)
+//! while holding the terminal lock for as short as possible, and the
+//! window's `Scene` (UI primitives), then hands both to the renderer
+//! outside the lock.
 
 mod atlas;
 pub mod d3d11;
+mod scene;
 mod sprite;
 pub mod text;
 
-pub use d3d11::D3D11Renderer;
-pub use text::CellMetrics;
+pub use d3d11::{D3D11Gpu, D3D11Surface};
+pub use scene::{Prim, Rect, Scene};
+pub use text::{CellMetrics, UiMetrics};
 
 /// Per-cell flags in `FrameCell::flags`.
 pub mod cell_flags {
@@ -68,10 +71,12 @@ pub struct Frame {
     /// Row-major, `cols * rows` entries.
     pub cells: Vec<FrameCell>,
     pub default_bg: u32,
-    /// Glyph coverage contrast boost of the theme (0 = linear).
-    pub text_contrast: f32,
     pub cursor: Option<FrameCursor>,
-    /// Padding in physical px (x, y).
+    /// The pane's area in physical px: nothing it draws leaves it, and it
+    /// is filled with `default_bg` where that differs from the scene's
+    /// clear color.
+    pub rect: Rect,
+    /// Offset of the first cell from `rect`'s top-left, physical px (x, y).
     pub padding: [f32; 2],
 }
 
@@ -132,17 +137,31 @@ pub enum Presented {
     Occluded,
 }
 
+/// A GPU shared by every window of the process; each window draws into its
+/// own `Surface`. Construction is backend specific (`D3D11Gpu::new`,
+/// `D3D11Gpu::create_surface`).
 pub trait Renderer {
+    type Surface;
     fn cell_metrics(&self) -> CellMetrics;
+    fn ui_metrics(&self) -> UiMetrics;
+    /// New font sizes in physical px (e.g. after a DPI change): the
+    /// terminal font with its line height, and the UI text.
+    fn set_font(&mut self, px: f32, line_height: f32, ui_px: f32) -> Result<()>;
     /// New backbuffer size in physical px. Zero sizes are ignored.
-    fn resize(&mut self, width: u32, height: u32) -> Result<()>;
-    /// New font size in physical px (e.g. after a DPI change).
-    fn set_font(&mut self, px: f32, line_height: f32) -> Result<()>;
-    fn render(&mut self, frame: &Frame) -> Result<Presented>;
+    fn resize(&mut self, surface: &mut Self::Surface, width: u32, height: u32) -> Result<()>;
+    /// Draws `scene.under`, then each pane clipped to its `rect`, then
+    /// `scene.over`, and presents. `panes` is walked again if the atlas
+    /// has to be reset midway.
+    fn render<'f, I>(&mut self, surface: &mut Self::Surface, scene: &Scene, panes: I) -> Result<Presented>
+    where
+        I: Iterator<Item = &'f Frame> + Clone;
     /// Asks whether a frame would be seen now, without drawing one.
-    fn probe(&mut self) -> Result<Presented>;
-    /// Releases what a minimized window does not need: the instance buffer,
-    /// the back buffers (the swapchain shrinks to 1×1 until the next
-    /// `resize`) and an atlas grown past its initial size.
+    fn probe(&mut self, surface: &mut Self::Surface) -> Result<Presented>;
+    /// Releases what a minimized window does not need: its back buffers
+    /// (the swapchain shrinks to 1×1 until the next `resize`).
+    fn trim_surface(&mut self, surface: &mut Self::Surface);
+    /// Releases what no window needs while none is visible: the instance
+    /// buffer, an atlas grown past its initial size and the driver's
+    /// transient memory.
     fn trim(&mut self);
 }

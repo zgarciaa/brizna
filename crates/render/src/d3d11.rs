@@ -1,17 +1,23 @@
 //! Direct3D 11 backend.
 //!
-//! One instanced draw call per frame: every background run, glyph,
-//! decoration and the cursor is a 32-byte instance in a single dynamic
-//! vertex buffer. Glyphs and procedural sprites come from an R8 atlas that
-//! grows on demand. The swapchain is flip-model with 2 buffers and vsync.
+//! `D3D11Gpu` holds what every window shares: the device, the pipeline,
+//! the R8 atlas that glyphs and procedural sprites come from (it grows on
+//! demand) and one dynamic instance buffer. `D3D11Surface` is one window's
+//! flip-model swapchain (2 buffers, vsync).
+//!
+//! A frame is one list of 36-byte instances, in order: the scene's `under`
+//! layer, each pane (background runs, glyphs, decorations, cursor), the
+//! `over` layer. Each of those ranges is one instanced draw with its own
+//! scissor: a pane's `rect`, or the whole surface for the two layers.
 
 use crate::atlas::{self, Alloc, GlyphCache, GlyphEntry};
+use crate::scene::{Prim, Rect, Scene};
 use crate::sprite;
-use crate::text::{self, CellMetrics, Text};
+use crate::text::{self, CellMetrics, Text, UiMetrics};
 use crate::{CursorShape, Frame, GpuPreference, Presented, RenderError, Renderer, Result, cell_flags};
-use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, HMODULE, HWND};
+use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0,
+    D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0,
     D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
 };
 use windows::Win32::Graphics::Direct3D11::*;
@@ -27,16 +33,27 @@ const KIND_GLYPH: u32 = 1;
 /// An atlas mask drawn without the text contrast boost (sprites keep their
 /// exact coverage).
 const KIND_SPRITE: u32 = 2;
+/// Rounded rect from an SDF: `uv` = (radius, border width), `color2` = the
+/// border color.
+const KIND_ROUNDED: u32 = 3;
+/// Capsule: `uv` = (half width, diagonal). Its endpoints are the quad's
+/// opposite corners inset by half width + 1 px: diagonal 0 runs from the
+/// top-left to the bottom-right, 1 from the bottom-left to the top-right.
+const KIND_SEGMENT: u32 = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct Instance {
     pos: [f32; 2],
     size: [f32; 2],
+    /// Atlas corner for glyphs and sprites, SDF parameters for kinds 3–4.
     uv: [f32; 2],
     color: u32,
+    color2: u32,
     kind: u32,
 }
+
+const _: () = assert!(size_of::<Instance>() == 36);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -58,21 +75,49 @@ impl From<windows::core::Error> for RenderError {
     }
 }
 
-/// The atlas was cleared while building a frame; glyph UVs pushed so far
-/// are stale and the frame must be rebuilt.
-struct AtlasReset;
+/// Why building a frame's instances stopped.
+enum Build {
+    /// The atlas was cleared midway: glyph UVs pushed so far are stale and
+    /// the frame must be rebuilt.
+    AtlasReset,
+    Failed(RenderError),
+}
 
-pub struct D3D11Renderer {
+impl From<RenderError> for Build {
+    fn from(e: RenderError) -> Self {
+        Build::Failed(e)
+    }
+}
+
+impl From<windows::core::Error> for Build {
+    fn from(e: windows::core::Error) -> Self {
+        Build::Failed(e.into())
+    }
+}
+
+/// One draw: `count` instances from `start`, clipped to `clip` (a pane's
+/// rect) or to the whole target.
+#[derive(Clone, Copy)]
+struct DrawRange {
+    start: u32,
+    count: u32,
+    clip: Option<Rect>,
+}
+
+/// What every window shares: one per process.
+pub struct D3D11Gpu {
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
-    swapchain: IDXGISwapChain1,
-    rtv: Option<ID3D11RenderTargetView>,
+    factory: IDXGIFactory2,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
     layout: ID3D11InputLayout,
     cbuf: ID3D11Buffer,
     blend: ID3D11BlendState,
     raster: ID3D11RasterizerState,
+    /// Windows are drawn one at a time and a `WRITE_DISCARD` buffer can
+    /// feed any swapchain of the device, so one buffer, sized for the
+    /// largest window, serves them all.
     inst_buf: Option<ID3D11Buffer>,
     inst_cap: usize,
     atlas_tex: ID3D11Texture2D,
@@ -82,8 +127,23 @@ pub struct D3D11Renderer {
     /// Scratch mask for `sprite::draw` (one cell, reused).
     sprite_buf: Vec<u8>,
     instances: Vec<Instance>,
+    ranges: Vec<DrawRange>,
+}
+
+/// One window's swapchain.
+pub struct D3D11Surface {
+    hwnd: HWND,
+    /// `None` only while `recreate_surface` replaces it.
+    swapchain: Option<IDXGISwapChain1>,
+    rtv: Option<ID3D11RenderTargetView>,
     width: u32,
     height: u32,
+}
+
+impl D3D11Surface {
+    fn swapchain(&self) -> Result<&IDXGISwapChain1> {
+        self.swapchain.as_ref().ok_or(RenderError::DeviceLost)
+    }
 }
 
 fn pick_adapter(pref: GpuPreference) -> Option<IDXGIAdapter> {
@@ -120,10 +180,52 @@ fn create_atlas(device: &ID3D11Device, size: u32) -> Result<(ID3D11Texture2D, ID
     }
 }
 
-impl D3D11Renderer {
-    pub fn new(hwnd: HWND, width: u32, height: u32, font_px: f32, line_height: f32, gpu: GpuPreference) -> Result<Self> {
+/// The scissor of a range: a pane's rect out to whole pixels, within the
+/// target.
+fn scissor(clip: Option<Rect>, width: u32, height: u32) -> RECT {
+    let (w, h) = (width as i32, height as i32);
+    match clip {
+        None => RECT { left: 0, top: 0, right: w, bottom: h },
+        Some(r) => RECT {
+            left: (r.x.floor() as i32).clamp(0, w),
+            top: (r.y.floor() as i32).clamp(0, h),
+            right: ((r.x + r.w).ceil() as i32).clamp(0, w),
+            bottom: ((r.y + r.h).ceil() as i32).clamp(0, h),
+        },
+    }
+}
+
+/// The instance of a segment from `a` to `b`: its bounding box grown by
+/// the half width plus 1 px of anti-aliasing, and which diagonal of it the
+/// segment runs along.
+fn segment(a: [f32; 2], b: [f32; 2], width: f32, color: u32) -> Instance {
+    let hw = width / 2.0;
+    let m = hw + 1.0;
+    let (x0, x1) = (a[0].min(b[0]) - m, a[0].max(b[0]) + m);
+    let (y0, y1) = (a[1].min(b[1]) - m, a[1].max(b[1]) + m);
+    // Down-right (or flat) when x and y grow together.
+    let diagonal = if (a[0] <= b[0]) == (a[1] <= b[1]) { 0.0 } else { 1.0 };
+    Instance { pos: [x0, y0], size: [x1 - x0, y1 - y0], uv: [hw, diagonal], color, kind: KIND_SEGMENT, ..Default::default() }
+}
+
+impl D3D11Gpu {
+    /// Creates the device on the adapter `gpu` asks for. Font sizes are in
+    /// physical px: the terminal font with its line height, and the UI
+    /// text. No window is needed.
+    pub fn new(gpu: GpuPreference, font_px: f32, line_height: f32, ui_px: f32) -> Result<Self> {
+        let adapter = pick_adapter(gpu);
+        let driver = if adapter.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE };
+        Self::with_driver(adapter.as_ref(), driver, font_px, line_height, ui_px)
+    }
+
+    fn with_driver(
+        adapter: Option<&IDXGIAdapter>,
+        driver: D3D_DRIVER_TYPE,
+        font_px: f32,
+        line_height: f32,
+        ui_px: f32,
+    ) -> Result<Self> {
         unsafe {
-            let adapter = pick_adapter(gpu);
             // Single-threaded device and no driver worker threads: fewer
             // threads and less driver memory, and we only touch the device
             // from the UI thread anyway.
@@ -131,11 +233,10 @@ impl D3D11Renderer {
                 | D3D11_CREATE_DEVICE_SINGLETHREADED
                 | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
             let levels = [D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0];
-            let driver = if adapter.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE };
             let (mut device, mut ctx) = (None, None);
             let mut level = D3D_FEATURE_LEVEL::default();
             D3D11CreateDevice(
-                adapter.as_ref(),
+                adapter,
                 driver,
                 HMODULE::default(),
                 flags,
@@ -148,31 +249,18 @@ impl D3D11Renderer {
             let device: ID3D11Device = device.unwrap();
             let ctx: ID3D11DeviceContext = ctx.unwrap();
 
-            let factory: IDXGIFactory2 = device.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent()?;
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: width.max(1),
-                Height: height.max(1),
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
-                Scaling: DXGI_SCALING_NONE,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-                ..Default::default()
-            };
-            let swapchain = factory.CreateSwapChainForHwnd(&device, hwnd, &desc, None, None)?;
-            device.cast::<IDXGIDevice1>()?.SetMaximumFrameLatency(1)?;
-            let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+            let dxgi = device.cast::<IDXGIDevice1>()?;
+            let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
+            dxgi.SetMaximumFrameLatency(1)?;
 
             let mut vs = None;
             device.CreateVertexShader(VS, None, Some(&mut vs))?;
             let mut ps = None;
             device.CreatePixelShader(PS, None, Some(&mut ps))?;
 
-            let el = |name, format, offset| D3D11_INPUT_ELEMENT_DESC {
+            let el = |name, index, format, offset| D3D11_INPUT_ELEMENT_DESC {
                 SemanticName: name,
-                SemanticIndex: 0,
+                SemanticIndex: index,
                 Format: format,
                 InputSlot: 0,
                 AlignedByteOffset: offset,
@@ -180,17 +268,18 @@ impl D3D11Renderer {
                 InstanceDataStepRate: 1,
             };
             let elements = [
-                el(s!("POS"), DXGI_FORMAT_R32G32_FLOAT, 0),
-                el(s!("SIZE"), DXGI_FORMAT_R32G32_FLOAT, 8),
-                el(s!("UV"), DXGI_FORMAT_R32G32_FLOAT, 16),
-                el(s!("COLOR"), DXGI_FORMAT_R8G8B8A8_UNORM, 24),
-                el(s!("KIND"), DXGI_FORMAT_R32_UINT, 28),
+                el(s!("POS"), 0, DXGI_FORMAT_R32G32_FLOAT, 0),
+                el(s!("SIZE"), 0, DXGI_FORMAT_R32G32_FLOAT, 8),
+                el(s!("UV"), 0, DXGI_FORMAT_R32G32_FLOAT, 16),
+                el(s!("COLOR"), 0, DXGI_FORMAT_R8G8B8A8_UNORM, 24),
+                el(s!("COLOR"), 1, DXGI_FORMAT_R8G8B8A8_UNORM, 28),
+                el(s!("KIND"), 0, DXGI_FORMAT_R32_UINT, 32),
             ];
             let mut layout = None;
             device.CreateInputLayout(&elements, VS, Some(&mut layout))?;
 
             let cb_desc = D3D11_BUFFER_DESC {
-                ByteWidth: std::mem::size_of::<Globals>() as u32,
+                ByteWidth: size_of::<Globals>() as u32,
                 Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
                 ..Default::default()
@@ -216,6 +305,7 @@ impl D3D11Renderer {
                 FillMode: D3D11_FILL_SOLID,
                 CullMode: D3D11_CULL_NONE,
                 DepthClipEnable: true.into(),
+                ScissorEnable: true.into(),
                 ..Default::default()
             };
             let mut raster = None;
@@ -224,11 +314,10 @@ impl D3D11Renderer {
             let cache = GlyphCache::new();
             let (atlas_tex, atlas_srv) = create_atlas(&device, cache.size())?;
 
-            let mut r = Self {
+            Ok(Self {
                 device,
                 ctx,
-                swapchain,
-                rtv: None,
+                factory,
                 vs: vs.unwrap(),
                 ps: ps.unwrap(),
                 layout: layout.unwrap(),
@@ -240,32 +329,65 @@ impl D3D11Renderer {
                 atlas_tex,
                 atlas_srv,
                 cache,
-                text: Text::new(font_px, line_height),
+                text: Text::new(font_px, line_height, ui_px),
                 sprite_buf: Vec::new(),
                 instances: Vec::new(),
-                width: width.max(1),
-                height: height.max(1),
-            };
-            r.create_rtv()?;
-            Ok(r)
+                ranges: Vec::new(),
+            })
         }
     }
 
-    fn create_rtv(&mut self) -> Result<()> {
+    /// A swapchain for `hwnd`, `width`×`height` physical px.
+    pub fn create_surface(&self, hwnd: HWND, width: u32, height: u32) -> Result<D3D11Surface> {
+        let mut s = D3D11Surface { hwnd, swapchain: None, rtv: None, width: width.max(1), height: height.max(1) };
+        self.attach(&mut s)?;
+        Ok(s)
+    }
+
+    /// Gives `surface` a new swapchain on this device (after a device
+    /// loss, `surface` comes from the old one). The old swapchain goes
+    /// first: a window holds at most one flip-model swapchain.
+    pub fn recreate_surface(&self, surface: &mut D3D11Surface) -> Result<()> {
+        surface.rtv = None;
+        surface.swapchain = None;
+        self.attach(surface)
+    }
+
+    fn attach(&self, s: &mut D3D11Surface) -> Result<()> {
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: s.width,
+            Height: s.height,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_NONE,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+            ..Default::default()
+        };
         unsafe {
-            let back: ID3D11Texture2D = self.swapchain.GetBuffer(0)?;
+            s.swapchain = Some(self.factory.CreateSwapChainForHwnd(&self.device, s.hwnd, &desc, None, None)?);
+            let _ = self.factory.MakeWindowAssociation(s.hwnd, DXGI_MWA_NO_ALT_ENTER);
+        }
+        self.create_rtv(s)
+    }
+
+    fn create_rtv(&self, s: &mut D3D11Surface) -> Result<()> {
+        unsafe {
+            let back: ID3D11Texture2D = s.swapchain()?.GetBuffer(0)?;
             let mut rtv = None;
             self.device.CreateRenderTargetView(&back, None, Some(&mut rtv))?;
-            self.rtv = rtv;
+            s.rtv = rtv;
         }
         Ok(())
     }
 
     /// Looks up a glyph, rasterizing (or drawing, for `text::SPRITE`) and
     /// uploading it on a miss.
-    fn glyph(&mut self, ch: u32, font: u8) -> Result<std::result::Result<GlyphEntry, AtlasReset>> {
+    fn glyph(&mut self, ch: u32, font: u8) -> std::result::Result<GlyphEntry, Build> {
         if let Some(e) = self.cache.get(ch, font) {
-            return Ok(Ok(e));
+            return Ok(e);
         }
         let c = char::from_u32(ch).unwrap_or('\u{fffd}');
         let m = self.text.metrics();
@@ -279,7 +401,7 @@ impl D3D11Renderer {
         let Some((w, h, left, top)) = placed.filter(|&(w, h, ..)| w > 0 && h > 0) else {
             let empty = GlyphEntry::default();
             self.cache.insert(ch, font, empty);
-            return Ok(Ok(empty));
+            return Ok(empty);
         };
         let (x, y) = loop {
             match self.cache.allocate(w, h) {
@@ -287,7 +409,7 @@ impl D3D11Renderer {
                 Alloc::Grow(n) => self.grow_atlas(n)?,
                 Alloc::Full => {
                     self.cache.clear();
-                    return Ok(Err(AtlasReset));
+                    return Err(Build::AtlasReset);
                 }
             }
         };
@@ -304,7 +426,7 @@ impl D3D11Renderer {
         }
         let e = GlyphEntry { x, y, w: w as u16, h: h as u16, left: left as i16, top: top as i16 };
         self.cache.insert(ch, font, e);
-        Ok(Ok(e))
+        Ok(e)
     }
 
     fn grow_atlas(&mut self, new_size: u32) -> Result<()> {
@@ -318,12 +440,95 @@ impl D3D11Renderer {
         Ok(())
     }
 
-    fn build_instances(&mut self, frame: &Frame) -> Result<std::result::Result<(), AtlasReset>> {
+    /// Closes the range that started where the last one ended.
+    fn end_range(&mut self, clip: Option<Rect>) {
+        let start = self.ranges.last().map_or(0, |r| r.start + r.count);
+        let count = self.instances.len() as u32 - start;
+        if count > 0 {
+            self.ranges.push(DrawRange { start, count, clip });
+        }
+    }
+
+    fn build<'f, I>(&mut self, scene: &Scene, panes: I) -> std::result::Result<(), Build>
+    where
+        I: Iterator<Item = &'f Frame>,
+    {
         self.instances.clear();
+        self.ranges.clear();
+        self.push_prims(scene, &scene.under)?;
+        self.end_range(None);
+        for frame in panes {
+            self.push_pane(frame, scene.clear)?;
+            self.end_range(Some(frame.rect));
+        }
+        self.push_prims(scene, &scene.over)?;
+        self.end_range(None);
+        Ok(())
+    }
+
+    fn push_prims(&mut self, scene: &Scene, prims: &[Prim]) -> std::result::Result<(), Build> {
+        for p in prims {
+            match *p {
+                Prim::Rect { rect, color } => self.instances.push(Instance {
+                    pos: [rect.x, rect.y],
+                    size: [rect.w, rect.h],
+                    color,
+                    kind: KIND_RECT,
+                    ..Default::default()
+                }),
+                Prim::Rounded { rect, radius, fill, border, border_width } => self.instances.push(Instance {
+                    pos: [rect.x, rect.y],
+                    size: [rect.w, rect.h],
+                    uv: [radius, border_width],
+                    color: fill,
+                    color2: border,
+                    kind: KIND_ROUNDED,
+                }),
+                Prim::Segment { a, b, width, color } => self.instances.push(segment(a, b, width, color)),
+                Prim::Text { x, y, max_width, color, bold, ref range } => {
+                    let um = self.text.ui_metrics();
+                    let s = scene.text_of(range);
+                    let max_cols = (max_width / um.advance as f32).floor().max(0.0) as usize;
+                    let (n, ellipsis) = text::fit(s, max_cols);
+                    let font = if bold { text::UI_BOLD } else { text::UI_REGULAR };
+                    let (x, baseline) = (x.round(), y.round() + um.baseline as f32);
+                    let chars = s.chars().filter(|c| !c.is_control()).take(n).chain(ellipsis.then_some(text::ELLIPSIS));
+                    for (i, c) in chars.enumerate() {
+                        let g = self.glyph(c as u32, font)?;
+                        if g.w > 0 {
+                            self.instances.push(Instance {
+                                pos: [x + (i as u32 * um.advance) as f32 + g.left as f32, baseline - g.top as f32],
+                                size: [g.w as f32, g.h as f32],
+                                uv: [g.x as f32, g.y as f32],
+                                color,
+                                kind: KIND_GLYPH,
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn push_pane(&mut self, frame: &Frame, clear: u32) -> std::result::Result<(), Build> {
         let m = self.text.metrics();
         let (cw, chh) = (m.width as f32, m.height as f32);
-        let [px, py] = frame.padding;
+        let px = frame.rect.x + frame.padding[0];
+        let py = frame.rect.y + frame.padding[1];
         let cols = frame.cols;
+
+        if frame.default_bg != clear {
+            let r = frame.rect;
+            self.instances.push(Instance {
+                pos: [r.x, r.y],
+                size: [r.w, r.h],
+                color: frame.default_bg,
+                kind: KIND_RECT,
+                ..Default::default()
+            });
+        }
 
         // Backgrounds, merged into horizontal runs.
         for r in 0..frame.rows {
@@ -382,10 +587,7 @@ impl D3D11Renderer {
                         (false, true) => text::ITALIC,
                         (true, true) => text::BOLD_ITALIC,
                     };
-                    let g = match self.glyph(cell.ch, font)? {
-                        Ok(g) => g,
-                        Err(reset) => return Ok(Err(reset)),
-                    };
+                    let g = self.glyph(cell.ch, font)?;
                     if g.w > 0 {
                         self.instances.push(Instance {
                             pos: [x + g.left as f32, y + m.baseline as f32 - g.top as f32],
@@ -393,6 +595,7 @@ impl D3D11Renderer {
                             uv: [g.x as f32, g.y as f32],
                             color: fg,
                             kind: if is_sprite { KIND_SPRITE } else { KIND_GLYPH },
+                            ..Default::default()
                         });
                     }
                 }
@@ -421,10 +624,7 @@ impl D3D11Renderer {
                     _ => Some(sprite::DASHED),
                 };
                 if let Some(code) = styled {
-                    let g = match self.glyph(code, text::SPRITE)? {
-                        Ok(g) => g,
-                        Err(reset) => return Ok(Err(reset)),
-                    };
+                    let g = self.glyph(code, text::SPRITE)?;
                     // One sprite per cell, so a wide char gets two.
                     for i in 0..span as usize {
                         if g.w > 0 {
@@ -434,6 +634,7 @@ impl D3D11Renderer {
                                 uv: [g.x as f32, g.y as f32],
                                 color: ul,
                                 kind: KIND_SPRITE,
+                                ..Default::default()
                             });
                         }
                     }
@@ -463,7 +664,7 @@ impl D3D11Renderer {
                 }
             }
         }
-        Ok(Ok(()))
+        Ok(())
     }
 
     fn upload_instances(&mut self) -> Result<()> {
@@ -471,7 +672,7 @@ impl D3D11Renderer {
         if n > self.inst_cap || self.inst_buf.is_none() {
             let cap = n.next_power_of_two().max(1024);
             let desc = D3D11_BUFFER_DESC {
-                ByteWidth: (cap * std::mem::size_of::<Instance>()) as u32,
+                ByteWidth: (cap * size_of::<Instance>()) as u32,
                 Usage: D3D11_USAGE_DYNAMIC,
                 BindFlags: D3D11_BIND_VERTEX_BUFFER.0 as u32,
                 CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
@@ -494,62 +695,41 @@ impl D3D11Renderer {
         }
         Ok(())
     }
-}
 
-impl Renderer for D3D11Renderer {
-    fn cell_metrics(&self) -> CellMetrics {
-        self.text.metrics()
-    }
-
-    fn resize(&mut self, width: u32, height: u32) -> Result<()> {
-        if width == 0 || height == 0 || (width == self.width && height == self.height) {
-            return Ok(());
-        }
-        unsafe {
-            self.ctx.OMSetRenderTargets(None, None);
-            self.rtv = None;
-            self.swapchain.ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
-        }
-        self.width = width;
-        self.height = height;
-        self.create_rtv()
-    }
-
-    fn set_font(&mut self, px: f32, line_height: f32) -> Result<()> {
-        self.text.set_size(px, line_height);
-        self.cache.clear();
-        Ok(())
-    }
-
-    fn render(&mut self, frame: &Frame) -> Result<Presented> {
-        if self.rtv.is_none() {
-            self.create_rtv()?;
-        }
-        if self.build_instances(frame)?.is_err() {
+    /// Builds, uploads and draws a frame into `rtv` (`width`×`height`),
+    /// without presenting.
+    fn draw_scene<'f, I>(&mut self, rtv: &ID3D11RenderTargetView, width: u32, height: u32, scene: &Scene, panes: I) -> Result<()>
+    where
+        I: Iterator<Item = &'f Frame> + Clone,
+    {
+        match self.build(scene, panes.clone()) {
+            Ok(()) => {}
+            Err(Build::Failed(e)) => return Err(e),
             // The atlas was full and got cleared: rebuild once with a fresh atlas.
-            if self.build_instances(frame)?.is_err() {
-                return Err(RenderError::Backend("glyph atlas too small for one frame".into()));
-            }
+            Err(Build::AtlasReset) => match self.build(scene, panes) {
+                Ok(()) => {}
+                Err(Build::Failed(e)) => return Err(e),
+                Err(Build::AtlasReset) => return Err(RenderError::Backend("glyph atlas too small for one frame".into())),
+            },
         }
         self.upload_instances()?;
 
         let size = self.cache.size() as f32;
         let globals = Globals {
-            viewport: [self.width as f32, self.height as f32],
+            viewport: [width as f32, height as f32],
             atlas_size: [size, size],
-            text_contrast: frame.text_contrast,
+            text_contrast: scene.text_contrast,
             _pad: [0.0; 3],
         };
         let ctx = &self.ctx;
         unsafe {
             ctx.UpdateSubresource(&self.cbuf, 0, None, std::ptr::from_ref(&globals).cast(), 0, 0);
-            let bg = [(frame.default_bg & 0xff) as f32, ((frame.default_bg >> 8) & 0xff) as f32, ((frame.default_bg >> 16) & 0xff) as f32, 255.0]
-                .map(|c| c / 255.0);
-            let rtv = self.rtv.as_ref().unwrap();
+            let c = scene.clear;
+            let bg = [(c & 0xff) as f32, ((c >> 8) & 0xff) as f32, ((c >> 16) & 0xff) as f32, 255.0].map(|c| c / 255.0);
             ctx.ClearRenderTargetView(rtv, &bg);
 
             // Rebind everything each frame: cheap, and `trim()` clears state.
-            let stride = std::mem::size_of::<Instance>() as u32;
+            let stride = size_of::<Instance>() as u32;
             let offset = 0u32;
             ctx.IASetInputLayout(&self.layout);
             ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
@@ -563,40 +743,93 @@ impl Renderer for D3D11Renderer {
             ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
                 TopLeftX: 0.0,
                 TopLeftY: 0.0,
-                Width: self.width as f32,
-                Height: self.height as f32,
+                Width: width as f32,
+                Height: height as f32,
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             }]));
             ctx.OMSetBlendState(&self.blend, None, 0xffff_ffff);
             ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
-            if !self.instances.is_empty() {
-                ctx.DrawInstanced(4, self.instances.len() as u32, 0, 0);
+            for r in &self.ranges {
+                ctx.RSSetScissorRects(Some(&[scissor(r.clip, width, height)]));
+                ctx.DrawInstanced(4, r.count, 0, r.start);
             }
-            presented(self.swapchain.Present(1, DXGI_PRESENT(0)))
         }
+        Ok(())
+    }
+}
+
+impl Renderer for D3D11Gpu {
+    type Surface = D3D11Surface;
+
+    fn cell_metrics(&self) -> CellMetrics {
+        self.text.metrics()
     }
 
-    fn probe(&mut self) -> Result<Presented> {
+    fn ui_metrics(&self) -> UiMetrics {
+        self.text.ui_metrics()
+    }
+
+    fn set_font(&mut self, px: f32, line_height: f32, ui_px: f32) -> Result<()> {
+        self.text.set_size(px, line_height, ui_px);
+        self.cache.clear();
+        Ok(())
+    }
+
+    fn resize(&mut self, s: &mut D3D11Surface, width: u32, height: u32) -> Result<()> {
+        if width == 0 || height == 0 || (width == s.width && height == s.height) {
+            return Ok(());
+        }
+        unsafe {
+            self.ctx.OMSetRenderTargets(None, None);
+            s.rtv = None;
+            s.swapchain()?.ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
+        }
+        s.width = width;
+        s.height = height;
+        self.create_rtv(s)
+    }
+
+    fn render<'f, I>(&mut self, s: &mut D3D11Surface, scene: &Scene, panes: I) -> Result<Presented>
+    where
+        I: Iterator<Item = &'f Frame> + Clone,
+    {
+        if s.rtv.is_none() {
+            self.create_rtv(s)?;
+        }
+        let rtv = s.rtv.as_ref().unwrap();
+        self.draw_scene(rtv, s.width, s.height, scene, panes)?;
+        unsafe { presented(s.swapchain()?.Present(1, DXGI_PRESENT(0))) }
+    }
+
+    fn probe(&mut self, s: &mut D3D11Surface) -> Result<Presented> {
         // Draws nothing: only reports whether a present would be seen.
-        unsafe { presented(self.swapchain.Present(0, DXGI_PRESENT_TEST)) }
+        unsafe { presented(s.swapchain()?.Present(0, DXGI_PRESENT_TEST)) }
+    }
+
+    fn trim_surface(&mut self, s: &mut D3D11Surface) {
+        unsafe {
+            // Every reference to the back buffers must go before
+            // `ResizeBuffers`: our RTV and the one bound to the context.
+            self.ctx.OMSetRenderTargets(None, None);
+            s.rtv = None;
+            self.ctx.ClearState();
+            let Some(sc) = &s.swapchain else { return };
+            match sc.ResizeBuffers(0, 1, 1, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0)) {
+                // `resize` back to the window size recreates the RTV.
+                Ok(()) => (s.width, s.height) = (1, 1),
+                Err(e) => eprintln!("trim: shrink swapchain: {e}"),
+            }
+        }
     }
 
     fn trim(&mut self) {
         self.inst_buf = None;
         self.inst_cap = 0;
         self.instances = Vec::new();
+        self.ranges = Vec::new();
         unsafe {
-            // Every reference to the back buffers must go before
-            // `ResizeBuffers`: our RTV and the one bound to the context.
-            self.ctx.OMSetRenderTargets(None, None);
-            self.rtv = None;
             self.ctx.ClearState();
-            match self.swapchain.ResizeBuffers(0, 1, 1, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0)) {
-                // `resize` back to the window size recreates the RTV.
-                Ok(()) => (self.width, self.height) = (1, 1),
-                Err(e) => eprintln!("trim: shrink swapchain: {e}"),
-            }
             if self.cache.size() > atlas::INITIAL_SIZE {
                 match create_atlas(&self.device, atlas::INITIAL_SIZE) {
                     Ok((tex, srv)) => {
@@ -620,4 +853,274 @@ impl Renderer for D3D11Renderer {
 fn presented(hr: windows::core::HRESULT) -> Result<Presented> {
     hr.ok()?;
     Ok(if hr == DXGI_STATUS_OCCLUDED { Presented::Occluded } else { Presented::Shown })
+}
+
+#[cfg(test)]
+mod tests {
+    //! Draws on WARP, the software rasterizer every Windows install has,
+    //! into an offscreen texture, and checks the pixels.
+
+    use super::*;
+    use crate::FrameCell;
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+
+    const W: u32 = 64;
+    const H: u32 = 64;
+
+    /// Packed RGBA, as `brizna_theme::Rgba`.
+    const fn rgba(r: u8, g: u8, b: u8, a: u8) -> u32 {
+        u32::from_le_bytes([r, g, b, a])
+    }
+    const BLACK: u32 = rgba(0, 0, 0, 255);
+    const WHITE: u32 = rgba(255, 255, 255, 255);
+    const RED: u32 = rgba(255, 0, 0, 255);
+    const GREEN: u32 = rgba(0, 255, 0, 255);
+
+    struct Image(Vec<u8>);
+
+    impl Image {
+        /// The pixel at (x, y) as packed RGBA.
+        fn at(&self, x: u32, y: u32) -> u32 {
+            let i = ((y * W + x) * 4) as usize;
+            let [b, g, r, a] = [self.0[i], self.0[i + 1], self.0[i + 2], self.0[i + 3]];
+            rgba(r, g, b, a)
+        }
+        /// Red channel: the coverage of a white shape on black.
+        fn red(&self, x: u32, y: u32) -> u8 {
+            self.at(x, y).to_le_bytes()[0]
+        }
+    }
+
+    fn warp() -> D3D11Gpu {
+        D3D11Gpu::with_driver(None, D3D_DRIVER_TYPE_WARP, 17.0, 1.2, 13.0).expect("WARP device")
+    }
+
+    fn draw<'f>(gpu: &mut D3D11Gpu, scene: &Scene, panes: impl Iterator<Item = &'f Frame> + Clone) -> Image {
+        unsafe {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: W,
+                Height: H,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                ..Default::default()
+            };
+            let mut tex = None;
+            gpu.device.CreateTexture2D(&desc, None, Some(&mut tex)).unwrap();
+            let tex = tex.unwrap();
+            let mut rtv = None;
+            gpu.device.CreateRenderTargetView(&tex, None, Some(&mut rtv)).unwrap();
+            gpu.draw_scene(&rtv.unwrap(), W, H, scene, panes).unwrap();
+
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                ..desc
+            };
+            let mut staging = None;
+            gpu.device.CreateTexture2D(&staging_desc, None, Some(&mut staging)).unwrap();
+            let staging = staging.unwrap();
+            gpu.ctx.CopyResource(&staging, &tex);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            gpu.ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
+            let mut px = Vec::with_capacity((W * H * 4) as usize);
+            for y in 0..H as usize {
+                let row = std::slice::from_raw_parts(mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize), (W * 4) as usize);
+                px.extend_from_slice(row);
+            }
+            gpu.ctx.Unmap(&staging, 0);
+            Image(px)
+        }
+    }
+
+    fn scene_with(over: Vec<Prim>) -> Scene {
+        Scene { clear: BLACK, over, ..Default::default() }
+    }
+
+    fn rounded(rect: Rect, radius: f32, fill: u32, border: u32, border_width: f32) -> Prim {
+        Prim::Rounded { rect, radius, fill, border, border_width }
+    }
+
+    #[test]
+    fn instance_is_36_bytes() {
+        assert_eq!(size_of::<Instance>(), 36);
+    }
+
+    #[test]
+    fn rounded_rect_fill_edges_and_corners() {
+        let mut gpu = warp();
+        let img = draw(&mut gpu, &scene_with(vec![rounded(Rect::new(8.0, 8.0, 48.0, 32.0), 8.0, WHITE, 0, 0.0)]), std::iter::empty());
+        assert_eq!(img.at(32, 24), WHITE, "interior");
+        // Whole-pixel straight edges: fully covered, and nothing outside.
+        for (x, y) in [(8, 24), (55, 24), (32, 8), (32, 39)] {
+            assert_eq!(img.at(x, y), WHITE, "edge pixel ({x}, {y})");
+        }
+        for (x, y) in [(7, 24), (56, 24), (32, 7), (32, 40), (2, 2), (60, 60)] {
+            assert_eq!(img.at(x, y), BLACK, "outside ({x}, {y})");
+        }
+        // The corners are cut, with some partial coverage on the arc.
+        for (x, y) in [(8, 8), (55, 8), (8, 39), (55, 39)] {
+            assert_eq!(img.at(x, y), BLACK, "corner ({x}, {y})");
+        }
+        let partial = (8..16).flat_map(|x| (8..16).map(move |y| (x, y))).filter(|&(x, y)| (1..255).contains(&img.red(x, y))).count();
+        assert!(partial >= 4, "{partial} anti-aliased pixels on the arc");
+        // Symmetric: the arc is the same in every corner.
+        for d in 0..8 {
+            assert_eq!(img.red(8 + d, 10), img.red(55 - d, 37), "corner symmetry at {d}");
+        }
+    }
+
+    #[test]
+    fn rounded_rect_border_and_outline() {
+        let mut gpu = warp();
+        let scene = scene_with(vec![
+            rounded(Rect::new(4.0, 4.0, 24.0, 24.0), 0.0, RED, WHITE, 2.0),
+            rounded(Rect::new(36.0, 4.0, 24.0, 24.0), 6.0, 0, WHITE, 1.0),
+        ]);
+        let img = draw(&mut gpu, &scene, std::iter::empty());
+        // The border is exactly 2 px at the edge midpoints, inside the rect.
+        for (x, y) in [(4, 16), (5, 16), (27, 16), (26, 16), (16, 4), (16, 5), (16, 27), (16, 26)] {
+            assert_eq!(img.at(x, y), WHITE, "border ({x}, {y})");
+        }
+        for (x, y) in [(6, 16), (25, 16), (16, 6), (16, 25), (16, 16)] {
+            assert_eq!(img.at(x, y), RED, "fill ({x}, {y})");
+        }
+        assert_eq!(img.at(3, 16), BLACK);
+        // Outline: 1 px ring, clear inside.
+        assert_eq!(img.at(36, 16), WHITE);
+        assert_eq!(img.at(37, 16), BLACK);
+        assert_eq!(img.at(48, 16), BLACK, "outline center");
+        assert_eq!(img.at(48, 4), WHITE);
+        assert_eq!(img.at(48, 5), BLACK);
+    }
+
+    #[test]
+    fn horizontal_segment_covers_its_rows() {
+        let mut gpu = warp();
+        let seg = Prim::Segment { a: [10.0, 20.0], b: [50.0, 20.0], width: 2.0, color: WHITE };
+        let img = draw(&mut gpu, &scene_with(vec![seg]), std::iter::empty());
+        for x in [10, 30, 49] {
+            assert_eq!(img.at(x, 19), WHITE, "row 19 at {x}");
+            assert_eq!(img.at(x, 20), WHITE, "row 20 at {x}");
+            assert_eq!(img.at(x, 18), BLACK, "row 18 at {x}");
+            assert_eq!(img.at(x, 21), BLACK, "row 21 at {x}");
+        }
+        // Round caps: nothing past an end by more than the half width + 1 px.
+        for y in 17..23 {
+            assert_eq!(img.at(7, y), BLACK);
+            assert_eq!(img.at(52, y), BLACK);
+        }
+    }
+
+    #[test]
+    fn vertical_segment_covers_its_columns() {
+        let mut gpu = warp();
+        let seg = Prim::Segment { a: [20.0, 50.0], b: [20.0, 10.0], width: 1.0, color: WHITE };
+        let img = draw(&mut gpu, &scene_with(vec![seg]), std::iter::empty());
+        // A 1 px line centered on a pixel edge covers two columns by half.
+        for y in [12, 30, 48] {
+            let (l, r) = (img.red(19, y), img.red(20, y));
+            assert!(l.abs_diff(r) <= 1 && (126..=129).contains(&l), "row {y}: {l} {r}");
+            assert_eq!(img.at(18, y), BLACK);
+            assert_eq!(img.at(21, y), BLACK);
+        }
+    }
+
+    #[test]
+    fn diagonal_segments_are_symmetric() {
+        let mut gpu = warp();
+        let down = Prim::Segment { a: [10.0, 10.0], b: [50.0, 50.0], width: 2.0, color: WHITE };
+        // The mirror image of `down` (pixel row y ↔ H − 1 − y is y ↔ 64 − y).
+        let up = Prim::Segment { a: [10.0, 54.0], b: [50.0, 14.0], width: 2.0, color: WHITE };
+        let d = draw(&mut gpu, &scene_with(vec![down]), std::iter::empty());
+        let u = draw(&mut gpu, &scene_with(vec![up]), std::iter::empty());
+        let mut ink = 0;
+        for x in 0..W {
+            for y in 0..H {
+                // Symmetric about its own axis (x = y)...
+                assert!(d.red(x, y).abs_diff(d.red(y, x)) <= 1, "({x}, {y})");
+                // ...and the other diagonal is its mirror image.
+                assert!(d.red(x, y).abs_diff(u.red(x, H - 1 - y)) <= 1, "mirror ({x}, {y})");
+                ink += (d.red(x, y) > 0) as u32;
+            }
+        }
+        assert!(ink > 100, "{ink} pixels drawn");
+        assert_eq!(d.at(30, 30), WHITE, "on the axis");
+        assert_eq!(d.at(30, 36), BLACK, "off the axis");
+    }
+
+    fn pane(rect: Rect, cols: usize, rows: usize, default_bg: u32, bg: u32) -> Frame {
+        let mut f = Frame { default_bg, rect, ..Default::default() };
+        f.resize(cols, rows);
+        for c in &mut f.cells {
+            *c = FrameCell { fg: WHITE, bg, ..Default::default() };
+        }
+        f
+    }
+
+    #[test]
+    fn panes_are_clipped_to_their_rect_and_layers_are_not() {
+        let mut gpu = warp();
+        let cw = gpu.cell_metrics().width;
+        // Red cells run past the pane's right edge at x = 32.
+        let cols = (W / cw + 1) as usize;
+        let left = pane(Rect::new(0.0, 0.0, 32.0, 64.0), cols, 2, BLACK, RED);
+        let line = Prim::Rect { rect: Rect::new(0.0, 56.0, 64.0, 4.0), color: GREEN };
+        let img = draw(&mut gpu, &scene_with(vec![line]), std::iter::once(&left));
+        assert_eq!(img.at(2, 2), RED);
+        assert_eq!(img.at(31, 2), RED);
+        for x in 32..W {
+            for y in 0..50 {
+                assert_eq!(img.at(x, y), BLACK, "outside the pane ({x}, {y})");
+            }
+        }
+        assert_eq!(img.at(40, 57), GREEN, "the over layer is not clipped");
+    }
+
+    #[test]
+    fn each_pane_fills_its_rect() {
+        let mut gpu = warp();
+        let a = pane(Rect::new(0.0, 0.0, 32.0, 64.0), 0, 0, RED, RED);
+        let b = pane(Rect::new(32.0, 0.0, 32.0, 64.0), 0, 0, GREEN, GREEN);
+        let under = Prim::Rect { rect: Rect::new(0.0, 0.0, 64.0, 8.0), color: WHITE };
+        let scene = Scene { clear: BLACK, under: vec![under], ..Default::default() };
+        let img = draw(&mut gpu, &scene, [&a, &b].into_iter());
+        assert_eq!(img.at(10, 30), RED);
+        assert_eq!(img.at(50, 30), GREEN);
+        // `under` is drawn first, so the panes cover it.
+        assert_eq!(img.at(10, 2), RED);
+        // A pane on the scene's clear color draws no fill.
+        let c = pane(Rect::new(0.0, 0.0, 64.0, 64.0), 0, 0, BLACK, BLACK);
+        let img = draw(&mut gpu, &scene, std::iter::once(&c));
+        assert_eq!(img.at(10, 2), WHITE);
+        assert_eq!(img.at(10, 30), BLACK);
+    }
+
+    #[test]
+    fn ui_text_is_cut_at_its_width() {
+        let mut gpu = warp();
+        let adv = gpu.ui_metrics().advance;
+        let mut scene = scene_with(Vec::new());
+        // Room for 4 advances: 3 chars and the ellipsis.
+        let t = scene.text("WWWWWWWWWW", 2.0, 2.0, (4 * adv) as f32 + 0.5, WHITE, false);
+        scene.over.push(t);
+        let full = scene.text("WWWW", 2.0, 30.0, (4 * adv) as f32, WHITE, true);
+        scene.over.push(full);
+        let img = draw(&mut gpu, &scene, std::iter::empty());
+        let ink = |x0: u32, x1: u32, y0: u32, y1: u32| (x0..x1).flat_map(|x| (y0..y1).map(move |y| (x, y))).filter(|&(x, y)| img.red(x, y) > 0).count();
+        let right = 2 + 4 * adv;
+        assert!(ink(2, right, 2, 26) > 0);
+        assert_eq!(ink(right + 1, W, 2, 26), 0, "nothing past the max width");
+        // The 4th advance holds the ellipsis: ink only in its lower half.
+        let cell4 = 2 + 3 * adv;
+        let um = gpu.ui_metrics();
+        assert!(ink(cell4, cell4 + adv, 2 + um.baseline - 3, 2 + um.baseline + 1) > 0);
+        assert_eq!(ink(cell4, cell4 + adv, 2, 2 + um.baseline / 2), 0, "the 4th char is an ellipsis");
+        // A string that fits is not cut: the 4th W reaches the top.
+        assert!(ink(cell4, cell4 + adv, 30, 30 + um.baseline / 2) > 0);
+    }
 }

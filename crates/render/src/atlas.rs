@@ -20,7 +20,15 @@ pub struct GlyphEntry {
     pub top: i16,
 }
 
-const ASCII_SLOTS: usize = 128 * 4;
+/// Font ids with an ASCII fast path: Hack 0–3 and the UI text 4–7
+/// (sprites, id 8, are never ASCII).
+const ASCII_FONTS: usize = 8;
+const ASCII_SLOTS: usize = 128 * ASCII_FONTS;
+
+#[inline]
+fn ascii_slot(ch: u32, font: u8) -> Option<usize> {
+    (ch < 128 && (font as usize) < ASCII_FONTS).then(|| font as usize * 128 + ch as usize)
+}
 
 pub struct GlyphCache {
     /// Fast path for ASCII: index = font * 128 + ch.
@@ -54,18 +62,18 @@ impl GlyphCache {
 
     #[inline]
     pub fn get(&self, ch: u32, font: u8) -> Option<GlyphEntry> {
-        if ch < 128 {
-            self.ascii[font as usize * 128 + ch as usize]
-        } else {
-            self.other.get(&(ch, font)).copied()
+        match ascii_slot(ch, font) {
+            Some(i) => self.ascii[i],
+            None => self.other.get(&(ch, font)).copied(),
         }
     }
 
     pub fn insert(&mut self, ch: u32, font: u8, entry: GlyphEntry) {
-        if ch < 128 {
-            self.ascii[font as usize * 128 + ch as usize] = Some(entry);
-        } else {
-            self.other.insert((ch, font), entry);
+        match ascii_slot(ch, font) {
+            Some(i) => self.ascii[i] = Some(entry),
+            None => {
+                self.other.insert((ch, font), entry);
+            }
         }
     }
 
@@ -111,8 +119,13 @@ mod tests {
         let e = GlyphEntry { x: 1, y: 2, w: 3, h: 4, left: 0, top: 5 };
         c.insert('a' as u32, 1, e);
         c.insert('─' as u32, 0, e);
+        c.insert('a' as u32, 5, e);
+        c.insert('a' as u32, 8, e);
         assert_eq!(c.get('a' as u32, 1), Some(e));
+        assert_eq!(c.get('a' as u32, 5), Some(e));
+        assert_eq!(c.get('a' as u32, 8), Some(e));
         assert_eq!(c.get('a' as u32, 0), None);
+        assert_eq!(c.get('a' as u32, 4), None);
         assert_eq!(c.get('─' as u32, 0), Some(e));
         c.clear();
         assert_eq!(c.get('a' as u32, 1), None);

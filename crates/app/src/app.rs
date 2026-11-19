@@ -9,7 +9,9 @@ use crate::snapshot;
 use crate::system_theme;
 use crate::win32key::{self, LastKeyMsg};
 use brizna_config::{Config, GpuPreference as CfgGpu, ThemeChoice};
-use brizna_render::{CellMetrics, D3D11Renderer, Frame, GpuPreference, Presented, RenderError, Renderer};
+use brizna_render::{
+    CellMetrics, D3D11Gpu, D3D11Surface, Frame, GpuPreference, Presented, Rect, RenderError, Renderer, Scene,
+};
 use brizna_term::{MouseMode, SelectionKind, Side, Term};
 use brizna_theme::{DARK, LIGHT, Theme};
 use std::sync::atomic::Ordering;
@@ -40,7 +42,10 @@ pub enum UserEvent {
 struct Running {
     window: Window,
     hwnd: HWND,
-    renderer: D3D11Renderer,
+    gpu: D3D11Gpu,
+    surface: D3D11Surface,
+    /// The window's UI primitives, refilled every frame.
+    scene: Scene,
     session: Session,
     /// `mem-bench` only: sessions opened by `bench:tab-new` / `bench:split`
     /// titles and never drawn, so the tabs scenario can measure the non-UI
@@ -140,14 +145,23 @@ impl Outbox {
     }
 }
 
-/// Applies the configured padding (and the font, if `font`) at the
+/// Size of the UI text (tab titles), logical px.
+const UI_FONT_PX: f32 = 13.0;
+
+/// Applies the configured padding (and the fonts, if `font`) at the
 /// window's current scale.
 fn apply_layout(run: &mut Running, cfg: &Config, font: bool) {
     let pad = (cfg.window.padding as f64 * run.scale).round() as f32;
     run.frame.padding = [pad, pad];
-    if font && let Err(e) = run.renderer.set_font(cfg.font.size * run.scale as f32, cfg.font.line_height) {
+    let scale = run.scale as f32;
+    if font && let Err(e) = run.gpu.set_font(cfg.font.size * scale, cfg.font.line_height, UI_FONT_PX * scale) {
         eprintln!("set_font: {e}");
     }
+}
+
+/// The pane's area: until splits, the whole client area.
+fn full_rect(size: PhysicalSize<u32>) -> Rect {
+    Rect::new(0.0, 0.0, size.width as f32, size.height as f32)
 }
 
 #[derive(Default)]
@@ -218,8 +232,9 @@ pub struct App {
 /// View cell under `pos`: the row may be outside the view (negative or
 /// past the last row) while dragging; the column is clamped.
 fn cell_at(run: &Running, pos: PhysicalPosition<f64>) -> (isize, usize, Side) {
-    let m = run.renderer.cell_metrics();
-    let [px, py] = run.frame.padding;
+    let m = run.gpu.cell_metrics();
+    let px = run.frame.rect.x + run.frame.padding[0];
+    let py = run.frame.rect.y + run.frame.padding[1];
     let x = (pos.x - px as f64) / m.width as f64;
     let row = ((pos.y - py as f64) / m.height as f64).floor() as isize;
     let (col, side) = if x < 0.0 {
@@ -338,22 +353,26 @@ impl App {
         let cfg = &self.cfg;
         let proxy = self.proxy.clone();
         let gpu = gpu_pref(cfg.gpu);
+        let ui_px = UI_FONT_PX * scale as f32;
         let (renderer, session) = std::thread::scope(|s| {
             let shell = s.spawn(move || Session::spawn(cfg, cols, rows, proxy));
-            let renderer = D3D11Renderer::new(hwnd, size.width, size.height, px, line_height, gpu);
+            let renderer = D3D11Gpu::new(gpu, px, line_height, ui_px)
+                .and_then(|gpu| gpu.create_surface(hwnd, size.width, size.height).map(|surface| (gpu, surface)));
             mark("renderer ready");
             let session = shell.join().expect("shell spawn thread panicked");
             mark("shell spawned");
             (renderer, session)
         });
-        let renderer = renderer.map_err(|e| format!("Direct3D 11: {e}"))?;
+        let (gpu, surface) = renderer.map_err(|e| format!("Direct3D 11: {e}"))?;
         let session = session.map_err(|e| format!("start shell: {e}"))?;
         let pad = self.padding_px(scale);
-        let frame = Frame { padding: [pad, pad], ..Default::default() };
+        let frame = Frame { padding: [pad, pad], rect: full_rect(size), ..Default::default() };
         self.run = Some(Running {
             window,
             hwnd,
-            renderer,
+            gpu,
+            surface,
+            scene: Scene::default(),
             session,
             extra: Vec::new(),
             frame,
@@ -391,7 +410,8 @@ impl App {
         };
         outbox.apply(run, &self.cfg, &self.proxy);
         self.frames += 1;
-        match run.renderer.render(&run.frame) {
+        run.scene.reset(run.frame.default_bg, self.theme.text_contrast);
+        match run.gpu.render(&mut run.surface, &run.scene, std::iter::once(&run.frame)) {
             Ok(Presented::Shown) => {
                 if let Some((at, h)) = run.restored.take() {
                     eprintln!(
@@ -418,18 +438,19 @@ impl App {
             }
             Ok(Presented::Occluded) => {}
             Err(RenderError::DeviceLost) => {
-                // Recreate the device; the next frame repaints everything.
-                let size = run.window.inner_size();
-                match D3D11Renderer::new(
-                    run.hwnd,
-                    size.width,
-                    size.height,
-                    self.cfg.font.size * run.scale as f32,
-                    self.cfg.font.line_height,
+                // Recreate the device and the window's swapchain on it; the
+                // next frame repaints everything.
+                let scale = run.scale as f32;
+                let recreated = D3D11Gpu::new(
                     gpu_pref(self.cfg.gpu),
-                ) {
-                    Ok(r) => {
-                        run.renderer = r;
+                    self.cfg.font.size * scale,
+                    self.cfg.font.line_height,
+                    UI_FONT_PX * scale,
+                )
+                .and_then(|gpu| gpu.recreate_surface(&mut run.surface).map(|()| gpu));
+                match recreated {
+                    Ok(gpu) => {
+                        run.gpu = gpu;
                         run.session.term.lock().mark_all_dirty();
                         run.window.request_redraw();
                     }
@@ -483,7 +504,7 @@ impl App {
         }
         let run = self.run.as_mut()?;
         if run.probe_at.is_some_and(|t| now >= t) {
-            match run.renderer.probe() {
+            match run.gpu.probe(&mut run.surface) {
                 Ok(Presented::Occluded) => run.probe_at = Some(now + PROBE_EVERY),
                 Ok(Presented::Shown) => self.reveal(),
                 // The redraw handles a lost device.
@@ -517,7 +538,10 @@ impl App {
         run.frame.cells = Vec::new();
         (run.frame.cols, run.frame.rows) = (0, 0);
         run.session.term.lock().release_caches();
-        run.renderer.trim();
+        // The only window: nothing is visible, so the shared GPU state goes
+        // too.
+        run.gpu.trim_surface(&mut run.surface);
+        run.gpu.trim();
         if self.bench {
             run.hidden = Some(HiddenStats { since: Instant::now(), frames: self.frames, cpu: thread_cpu(), ticks: 0 });
             eprintln!("bench op=minimized");
@@ -554,11 +578,12 @@ impl App {
                 run.restored = Some((Instant::now(), h));
             }
         }
-        if let Err(e) = run.renderer.resize(size.width, size.height) {
+        if let Err(e) = run.gpu.resize(&mut run.surface, size.width, size.height) {
             eprintln!("resize: {e}");
         }
+        run.frame.rect = full_rect(size);
         let pad = (self.cfg.window.padding as f64 * run.scale).round() as f32;
-        let (cols, rows) = grid_size(size, run.renderer.cell_metrics(), pad);
+        let (cols, rows) = grid_size(size, run.gpu.cell_metrics(), pad);
         if (cols, rows) != (run.cols, run.rows) {
             run.cols = cols;
             run.rows = rows;
@@ -910,7 +935,7 @@ impl App {
         let Some(run) = self.run.as_ref() else { return };
         self.mouse.wheel += match delta {
             MouseScrollDelta::LineDelta(_, y) => y as f64 * LINES_PER_NOTCH,
-            MouseScrollDelta::PixelDelta(p) => p.y / run.renderer.cell_metrics().height as f64,
+            MouseScrollDelta::PixelDelta(p) => p.y / run.gpu.cell_metrics().height as f64,
         };
         // With a mouse mode on (and no Shift) each notch is a wheel button
         // press for the application.
