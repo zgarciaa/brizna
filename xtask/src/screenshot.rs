@@ -1,0 +1,290 @@
+//! `theme-sample` and `screenshot`: a fixed screen for reviewing the
+//! themes, and captures of it in each theme.
+//!
+//! `screenshot` launches the terminal with `theme-sample` as its shell and
+//! captures the client area with `PrintWindow(PW_RENDERFULLCONTENT)` (a GDI
+//! screen capture shows stale content for flip-model windows). Each theme
+//! after the first is switched to by rewriting `config.toml`, so the run
+//! also checks the live reload, and with both themes a last step switches
+//! back to dark while minimized and captures after the restore. Every
+//! capture's padding is checked against the theme's background.
+
+use crate::{Launched, Opts, Scenario, client_size, open_console, show, terminal_exe, window_of, workspace_root};
+use brizna_theme::{DARK, LIGHT, Theme};
+use std::io::Write;
+use std::path::Path;
+use std::time::Duration;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject,
+    GdiFlush, SelectObject,
+};
+use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PW_CLIENTONLY, PrintWindow};
+use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetThreadDpiAwarenessContext};
+use windows::Win32::UI::WindowsAndMessaging::{IsIconic, PW_RENDERFULLCONTENT, SW_MINIMIZE, SW_RESTORE};
+
+/// Time for the frame after an event to reach the screen.
+const SETTLE: Duration = Duration::from_millis(400);
+
+/// The shell of `screenshot`: prints the sample, sets the title
+/// `bench:sample` and stays alive until killed.
+pub fn theme_sample() -> Result<(), String> {
+    let mut out = open_console().map_err(|e| format!("open CONOUT$: {e}"))?;
+    let mut s = String::with_capacity(16 * 1024);
+    sample(&mut s);
+    out.write_all(s.as_bytes()).and_then(|()| out.flush()).map_err(|e| format!("write: {e}"))?;
+    loop {
+        std::thread::sleep(Duration::from_secs(3600));
+    }
+}
+
+fn sample(s: &mut String) {
+    use std::fmt::Write;
+    s.push_str("\x1b[H\x1b[2J\x1b[1mbrizna theme sample\x1b[0m\r\n\r\n");
+    const NAMES: [&str; 8] = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"];
+    for (base, label) in [(30, "normal"), (90, "bright")] {
+        let _ = write!(s, "{label:<8}");
+        for (i, n) in NAMES.iter().enumerate() {
+            let _ = write!(s, "\x1b[{}m{n:<9}\x1b[0m", base + i);
+        }
+        s.push_str("\r\n");
+    }
+    for (base, label) in [(40, "bg"), (100, "bright bg")] {
+        let _ = write!(s, "{label:<10}");
+        for i in 0..8 {
+            let _ = write!(s, "\x1b[{}m  {:>2}  \x1b[0m ", base + i, i + if base == 40 { 0 } else { 8 });
+        }
+        s.push_str("\r\n");
+    }
+    s.push_str("\r\n");
+    s.push_str(
+        "normal \x1b[1mbold\x1b[0m \x1b[2mdim\x1b[0m \x1b[3mitalic\x1b[0m \x1b[1;3mbold italic\x1b[0m \
+         \x1b[4munderline\x1b[0m \x1b[21mdouble\x1b[0m \x1b[4:3mcurly\x1b[0m \x1b[4:4mdotted\x1b[0m \
+         \x1b[4:5mdashed\x1b[0m \x1b[4;58;5;1mred underline\x1b[0m \x1b[9mstrike\x1b[0m \x1b[7minverse\x1b[0m\r\n",
+    );
+    s.push_str("\x1b[1;31mbold red\x1b[0m \x1b[2;32mdim green\x1b[0m \x1b[3;34mitalic blue\x1b[0m \x1b[1;97mbold bright white\x1b[0m\r\n\r\n");
+
+    // 256 colors: the cube as 6 rows of 36, then the grays.
+    for row in 0..6 {
+        for i in 0..36 {
+            let _ = write!(s, "\x1b[48;5;{}m  ", 16 + row * 36 + i);
+        }
+        s.push_str("\x1b[0m\r\n");
+    }
+    for i in 232..=255 {
+        let _ = write!(s, "\x1b[48;5;{i}m   ");
+    }
+    s.push_str("\x1b[0m\r\n");
+    for i in 0..72 {
+        let t = i as f32 / 71.0;
+        let (r, g, b) = ((255.0 * t) as u8, (128.0 + 127.0 * (1.0 - t)) as u8, (255.0 * (1.0 - t)) as u8);
+        let _ = write!(s, "\x1b[48;2;{r};{g};{b}m ");
+    }
+    s.push_str("\x1b[0m\r\n\r\n");
+
+    s.push_str("\x1b[1mdiff --git a/src/main.rs b/src/main.rs\x1b[0m\r\n");
+    s.push_str("\x1b[36m@@ -1,3 +1,3 @@\x1b[0m\r\n");
+    s.push_str(" fn main() {\r\n");
+    s.push_str("\x1b[31m-    println!(\"hello\");\x1b[0m\r\n");
+    s.push_str("\x1b[32m+    println!(\"hello, brizna\");\x1b[0m\r\n");
+    s.push_str(" }\r\n\r\n");
+
+    s.push_str(
+        "\x1b[1;34mcrates\x1b[0m  \x1b[1;34mdocs\x1b[0m  \x1b[1;32mbuild.ps1\x1b[0m  \x1b[36mlatest -> v0.1\x1b[0m  \
+         Cargo.toml  README.md  \x1b[31marchive.zip\x1b[0m\r\n\r\n",
+    );
+
+    // PSReadLine's default token colors, then its inline prediction.
+    s.push_str(
+        "PS C:\\Users\\dev> \x1b[93mGet-ChildItem\x1b[0m \x1b[90m-Path\x1b[0m \x1b[36m'C:\\src'\x1b[0m \
+         \x1b[90m-Recurse\x1b[0m \x1b[32m# comment\x1b[0m\r\n",
+    );
+    s.push_str("\x1b]0;bench:sample\x07");
+    s.push_str("PS C:\\Users\\dev> git st\x1b[97;2;3matus --short\x1b[0m\x1b[12D");
+}
+
+fn theme_named(name: &str) -> Option<&'static Theme> {
+    match name {
+        "dark" => Some(&DARK),
+        "light" => Some(&LIGHT),
+        _ => None,
+    }
+}
+
+/// Writes `config.toml` under a temporary name and renames it, as editors
+/// do, so the terminal never reads half a file.
+fn write_config(dir: &Path, theme: &str) -> Result<(), String> {
+    let me = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
+    // `theme` is a top-level key, so it goes before any table.
+    let config = format!(
+        "theme = '{theme}'\n\n[window]\nwidth = 1400\nheight = 800\n\n[shell]\nprogram = '{}'\nargs = ['theme-sample']\n",
+        me.display()
+    );
+    let tmp = dir.join("brizna").join("config.toml.tmp");
+    std::fs::write(&tmp, config).map_err(|e| format!("write config: {e}"))?;
+    std::fs::rename(&tmp, dir.join("brizna").join("config.toml")).map_err(|e| format!("rename config: {e}"))
+}
+
+pub fn screenshot(args: &[String]) -> Result<bool, String> {
+    let mut themes = vec!["dark", "light"];
+    let mut opts =
+        Opts { build: true, settle: 0, exe: None, budget: None, scenario: Scenario::Idle, lines: 0 };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--theme" => {
+                let t = it.next().map(String::as_str).filter(|t| theme_named(t).is_some());
+                themes = vec![t.ok_or("--theme needs dark or light")?];
+            }
+            "--no-build" => opts.build = false,
+            "--exe" => opts.exe = Some(it.next().ok_or("--exe needs a path")?.into()),
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    let exe = terminal_exe(&opts)?;
+    let dir = workspace_root().join("target").join("screenshots");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("brizna")).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    write_config(&dir, themes[0])?;
+
+    let mut t = Launched::spawn(&exe, &[("APPDATA", &dir)])?;
+    // The title can come before the first frame's log line.
+    if t.wait_line("bench title=bench:sample", Duration::from_secs(10))?.is_none() {
+        return Err("the sample did not set its title".into());
+    }
+    // The window shows with its first frame, which may come after the title.
+    let t0 = std::time::Instant::now();
+    let hwnd = loop {
+        match window_of(t.pid) {
+            Some(h) if client_size(h).0 > 0 => break h,
+            _ if t0.elapsed() > Duration::from_secs(10) => return Err("no visible window found for the terminal".into()),
+            _ => std::thread::sleep(Duration::from_millis(50)),
+        }
+    };
+    let scale = unsafe { GetDpiForWindow(hwnd) } * 100 / 96;
+    std::thread::sleep(SETTLE);
+
+    println!("screenshot: {} at {scale} %", dir.display());
+    let mut ok = true;
+    for (i, &name) in themes.iter().enumerate() {
+        if i > 0 {
+            write_config(&dir, name)?;
+            if t.wait_line(&format!("bench op=theme name={name}"), Duration::from_secs(10))?.is_none() {
+                println!("  {name}: the config reload did not switch the theme  FAIL");
+                ok = false;
+                continue;
+            }
+            std::thread::sleep(SETTLE);
+        }
+        ok &= capture_checked(hwnd, &dir.join(format!("{name}-{scale}.bmp")), name)?;
+    }
+
+    if themes.len() > 1 {
+        // A theme change while minimized shows on restore.
+        show(hwnd, SW_MINIMIZE);
+        if t.wait_line("bench op=minimized", Duration::from_secs(10))?.is_none() {
+            return Err("the terminal did not see the minimize".into());
+        }
+        write_config(&dir, "dark")?;
+        let switched = t.wait_line("bench op=theme name=dark", Duration::from_secs(10))?.is_some();
+        if !unsafe { IsIconic(hwnd) }.as_bool() {
+            return Err("the window was restored before the scenario restored it".into());
+        }
+        show(hwnd, SW_RESTORE);
+        let restored = t.wait_line("bench op=restored ", Duration::from_secs(10))?.is_some();
+        std::thread::sleep(SETTLE);
+        if switched && restored {
+            ok &= capture_checked(hwnd, &dir.join(format!("dark-restored-{scale}.bmp")), "dark")?;
+        } else {
+            println!("  minimized switch: theme switched {switched}, restored {restored}  FAIL");
+            ok = false;
+        }
+    }
+    let (_, log) = t.finish();
+    crate::print_log(&log);
+    Ok(ok)
+}
+
+/// Captures `hwnd` into `path` and checks that a padding pixel has the
+/// background of `theme`.
+fn capture_checked(hwnd: HWND, path: &Path, theme: &str) -> Result<bool, String> {
+    let (w, h, px) = capture(hwnd)?;
+    write_bmp(path, w, h, &px)?;
+    let bg = theme_named(theme).unwrap().background;
+    // Bottom-left corner, inside the padding.
+    let i = ((h - 3) * w + 3) as usize * 4;
+    let got = (px[i + 2], px[i + 1], px[i]);
+    let want = (bg.r(), bg.g(), bg.b());
+    let pass = got == want;
+    println!(
+        "  {}: background #{:02x}{:02x}{:02x}, expected #{:02x}{:02x}{:02x}  {}",
+        path.file_name().unwrap().to_string_lossy(),
+        got.0,
+        got.1,
+        got.2,
+        want.0,
+        want.1,
+        want.2,
+        if pass { "OK" } else { "FAIL" }
+    );
+    Ok(pass)
+}
+
+/// The client area as top-down BGRA rows, in physical px.
+fn capture(hwnd: HWND) -> Result<(u32, u32, Vec<u8>), String> {
+    let (w, h) = client_size(hwnd);
+    if w == 0 || h == 0 {
+        return Err("the window has no client area".into());
+    }
+    unsafe {
+        let old = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let dc = CreateCompatibleDC(None);
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32), // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let result = match CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
+            Ok(bmp) => {
+                let prev = SelectObject(dc, bmp.into());
+                let printed =
+                    PrintWindow(hwnd, dc, PRINT_WINDOW_FLAGS(PW_CLIENTONLY.0 | PW_RENDERFULLCONTENT)).as_bool();
+                let _ = GdiFlush();
+                let px = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize).to_vec();
+                SelectObject(dc, prev);
+                let _ = DeleteObject(bmp.into());
+                if printed { Ok((w, h, px)) } else { Err("PrintWindow failed".to_string()) }
+            }
+            Err(e) => Err(format!("CreateDIBSection: {e}")),
+        };
+        let _ = DeleteDC(dc);
+        SetThreadDpiAwarenessContext(old);
+        result
+    }
+}
+
+/// A 32-bit top-down BMP: no encoder needed.
+fn write_bmp(path: &Path, w: u32, h: u32, bgra: &[u8]) -> Result<(), String> {
+    let mut f = Vec::with_capacity(54 + bgra.len());
+    let size = 54 + bgra.len() as u32;
+    f.extend_from_slice(b"BM");
+    f.extend_from_slice(&size.to_le_bytes());
+    f.extend_from_slice(&0u32.to_le_bytes());
+    f.extend_from_slice(&54u32.to_le_bytes());
+    f.extend_from_slice(&40u32.to_le_bytes());
+    f.extend_from_slice(&(w as i32).to_le_bytes());
+    f.extend_from_slice(&(-(h as i32)).to_le_bytes());
+    f.extend_from_slice(&1u16.to_le_bytes());
+    f.extend_from_slice(&32u16.to_le_bytes());
+    f.extend_from_slice(&[0; 24]); // BI_RGB, image size, resolution, palette
+    f.extend_from_slice(bgra);
+    std::fs::write(path, f).map_err(|e| format!("write {}: {e}", path.display()))
+}

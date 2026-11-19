@@ -18,6 +18,8 @@
 //!   minimized, the title still reaches the window, the GPU memory drops by
 //!   at least the back buffers and the restore draws within 50 ms.
 
+mod screenshot;
+
 use brizna_term::corpus::Corpus;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -79,6 +81,12 @@ tasks:
       minimized: memory and GPU memory while minimized, after output while
       minimized and after restoring; no frames while minimized, restore
       < 50 ms.
+  screenshot [--theme dark|light] [--no-build] [--exe <path>]
+      Capture the theme sample in each theme (default: both, switched live
+      through config.toml, plus a switch while minimized) into
+      target\\screenshots\\<theme>-<scale>.bmp.
+  theme-sample
+      Internal: the shell used by screenshot.
   emit-corpus <dir> <lines>
       Internal: the shell used by the scrollback scenario.
   bench-shell <dir>
@@ -979,6 +987,8 @@ fn main() -> ExitCode {
         }),
         Some("emit-corpus") => emit_corpus(&args[1..]).map(|()| true),
         Some("bench-shell") => bench_shell(&args[1..]).map(|()| true),
+        Some("screenshot") => screenshot::screenshot(&args[1..]),
+        Some("theme-sample") => screenshot::theme_sample().map(|()| true),
         _ => {
             eprint!("{USAGE}");
             return ExitCode::from(2);

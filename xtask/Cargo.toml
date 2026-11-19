@@ -7,11 +7,14 @@ publish.workspace = true
 
 [dependencies]
 brizna-term.workspace = true
+brizna-theme.workspace = true
 
 [dependencies.windows]
 workspace = true
 features = [
   "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_Storage_Xps",
   "Win32_System_Console",
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_Performance",
