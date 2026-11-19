@@ -464,8 +464,34 @@ The other scenarios are unchanged: idle 9.1 MB, `tabs` 0.24 MB per tab,
 B/line), 0.4 MB above idle after `clear`. First frame 159–266 ms, still over
 150 ms at startup as in Phase 1 (`renderer ready` alone takes 148–185 ms).
 
-Still to check by hand: the taskbar thumbnail and the Alt+Tab preview of
-a minimized window, restoring without a flash or wrong size, and which
-cases report `DXGI_STATUS_OCCLUDED` (`BRIZNA_BENCH=1` logs
-`bench op=occluded` / `bench op=visible`): another virtual desktop, a
-locked session, the display off.
+Checklist, with `cargo run` (debug build) and a shell that prints a line
+every 200 ms, driven from a script:
+
+- Taskbar thumbnail and Alt+Tab preview: both use DWM thumbnails, so a
+  `DwmRegisterThumbnail` of the minimized window, shown in a window of our
+  own and captured from the screen, stands in for them. It shows the last
+  frame before the minimize, with the 1×1 swapchain behind it, and stays
+  frozen until the restore (nothing is drawn meanwhile). **Passes**; the
+  1×1 swapchain stays.
+- Restore: `PrintWindow(PW_RENDERFULLCONTENT)` every ~30 ms from 12 ms
+  after `SW_RESTORE`. The first capture already shows the current content
+  (tick 46, minimized at tick 20 five seconds earlier) at the right size,
+  and later captures follow the shell. A screen capture of the restore
+  animation shows DWM scaling up the last image; there is no blank frame.
+  **Passes.** A GDI screen capture (`CopyFromScreen`) is not a valid check
+  here: it kept showing stale content after the restore even with the
+  swapchain shrink disabled, while the log showed a frame presented every
+  200 ms. Checklists of flip-model windows use `PrintWindow` or DWM
+  thumbnails.
+- Occlusion: none of 1145 presents returned `DXGI_STATUS_OCCLUDED`. On
+  another virtual desktop (Win+Ctrl+D) the window reports
+  `DWMWA_CLOAKED = 2` (`DWM_CLOAKED_SHELL`), `Present` returns `S_OK` and
+  brizna keeps drawing every 200 ms. Behind another window: also `S_OK`.
+  So, as Microsoft documents for flip-model swapchains, the `Occluded`
+  state is not entered on this machine; it stays because it costs nothing.
+  A window on another desktop keeps drawing until it checks
+  `DWMWA_CLOAKED`, which milestone 7 can add with `Win32_Graphics_Dwm`.
+  A locked session and the display off were not tried: both need the
+  user at the machine.
+- In the debug build the restore logged 0 frames, 304 background ticks
+  over 76 s (4 a second) and 140 ms of UI thread CPU (0.18 %).
