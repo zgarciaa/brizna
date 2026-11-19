@@ -10,7 +10,7 @@ use crate::win32key::{self, LastKeyMsg};
 use brizna_config::{Config, GpuPreference as CfgGpu};
 use brizna_render::{CellMetrics, D3D11Renderer, Frame, GpuPreference, Presented, RenderError, Renderer};
 use brizna_term::{MouseMode, SelectionKind, Side, Term};
-use brizna_theme::{PHENOMENON, Theme};
+use brizna_theme::{DARK, Theme};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{FILETIME, HWND};
@@ -1031,7 +1031,7 @@ pub fn run(start: Instant) -> Result<(), String> {
     config_watch::spawn(event_loop.create_proxy());
     let mut app = App {
         cfg,
-        theme: &PHENOMENON,
+        theme: &DARK,
         proxy: event_loop.create_proxy(),
         run: None,
         modifiers: ModifiersState::empty(),

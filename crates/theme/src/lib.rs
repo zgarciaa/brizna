@@ -41,24 +41,57 @@ impl Rgba {
     pub fn to_f32(self) -> [f32; 4] {
         [self.r(), self.g(), self.b(), self.a()].map(|c| c as f32 / 255.0)
     }
+    /// WCAG relative luminance of the color (alpha ignored).
+    pub fn luminance(self) -> f64 {
+        let lin = |c: u8| {
+            let c = c as f64 / 255.0;
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * lin(self.r()) + 0.7152 * lin(self.g()) + 0.0722 * lin(self.b())
+    }
+}
+
+/// WCAG contrast ratio between two opaque colors, from 1 to 21.
+pub fn contrast(a: Rgba, b: Rgba) -> f64 {
+    let (la, lb) = (a.luminance(), b.luminance());
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
 
 #[derive(Clone, Debug)]
 pub struct Theme {
     pub name: &'static str,
+    /// Dark background: winit and DWM draw dark native frames for it.
+    pub dark: bool,
     /// Terminal background.
     pub background: Rgba,
     pub foreground: Rgba,
-    /// Raised surface (block cards, palette, active tab).
-    pub surface: Rgba,
-    pub border: Rgba,
-    pub accent: Rgba,
     pub cursor: Rgba,
+    /// Glyph color under a block cursor.
+    pub cursor_text: Rgba,
+    /// Translucent, blended over the cell background.
     pub selection: Rgba,
-    /// Border of a block whose exit code is != 0.
-    pub error: Rgba,
     /// 16 ANSI colors: 0-7 normal, 8-15 bright.
     pub ansi: [Rgba; 16],
+    /// Shader contrast boost for glyph coverage (0 = linear).
+    pub text_contrast: f32,
+
+    // Window chrome.
+    pub accent: Rgba,
+    pub titlebar: Rgba,
+    pub tab_active: Rgba,
+    pub tab_hover: Rgba,
+    pub tab_text: Rgba,
+    pub tab_text_inactive: Rgba,
+    /// Split dividers and the window border.
+    pub divider: Rgba,
+    /// Translucent, over the title bar.
+    pub button_hover: Rgba,
+    /// The close button under the pointer.
+    pub close_hover: Rgba,
+    /// Translucent scrollbar thumb, over the terminal background.
+    pub scrollbar: Rgba,
+    /// Translucent overlay on unfocused panes.
+    pub pane_dim: Rgba,
 }
 
 impl Theme {
@@ -79,39 +112,97 @@ impl Theme {
     }
 }
 
-/// Warp's "phenomenon" theme.
-///
-/// PROVISIONAL: Warp ships this theme compiled into its binary, so there is
-/// no file to read the values from. These are neutral dark approximations;
-/// Phase 2 replaces them with values sampled from Warp screenshots.
-pub const PHENOMENON: Theme = Theme {
-    name: "phenomenon",
-    background: Rgba::hex(0x121214),
-    foreground: Rgba::hex(0xe6e6e6),
-    surface: Rgba::hex(0x1c1c20),
-    border: Rgba::hex(0x2c2c32),
-    accent: Rgba::hex(0x7aa2f7),
-    cursor: Rgba::hex(0xe6e6e6),
-    selection: Rgba::new(0x7a, 0xa2, 0xf7, 0x55),
-    error: Rgba::hex(0xf7768e),
+const DARK_BG: Rgba = Rgba::hex(0x141518);
+const DARK_FG: Rgba = Rgba::hex(0xd8dce4);
+const DARK_ACCENT: Rgba = Rgba::hex(0x6e9cf7);
+
+/// brizna's dark theme (the default): a near-neutral, slightly cool gray
+/// with a blue accent.
+pub const DARK: Theme = Theme {
+    name: "dark",
+    dark: true,
+    background: DARK_BG,
+    foreground: DARK_FG,
+    cursor: Rgba::hex(0x8fb0f7),
+    cursor_text: DARK_BG,
+    selection: DARK_ACCENT.with_alpha(0x50),
     ansi: [
-        Rgba::hex(0x1c1c20), // black
-        Rgba::hex(0xf7768e), // red
-        Rgba::hex(0x9ece6a), // green
-        Rgba::hex(0xe0af68), // yellow
-        Rgba::hex(0x7aa2f7), // blue
-        Rgba::hex(0xbb9af7), // magenta
-        Rgba::hex(0x7dcfff), // cyan
-        Rgba::hex(0xc0c0c8), // white
-        Rgba::hex(0x5a5a66), // bright black
-        Rgba::hex(0xff8fa3), // bright red
-        Rgba::hex(0xb5e88a), // bright green
-        Rgba::hex(0xf2c98a), // bright yellow
-        Rgba::hex(0x9ab8ff), // bright blue
-        Rgba::hex(0xcfb3ff), // bright magenta
-        Rgba::hex(0xa4e0ff), // bright cyan
-        Rgba::hex(0xf5f5f5), // bright white
+        Rgba::hex(0x1e2026), // black
+        Rgba::hex(0xef6b73), // red
+        Rgba::hex(0x8ccf7e), // green
+        Rgba::hex(0xe5c76b), // yellow
+        Rgba::hex(0x6e9cf7), // blue
+        Rgba::hex(0xc792ea), // magenta
+        Rgba::hex(0x67cbe7), // cyan
+        Rgba::hex(0xb9bec9), // white
+        Rgba::hex(0x636a78), // bright black
+        Rgba::hex(0xff8a92), // bright red
+        Rgba::hex(0xa6e394), // bright green
+        Rgba::hex(0xf2d88a), // bright yellow
+        Rgba::hex(0x93b6fa), // bright blue
+        Rgba::hex(0xdab0f5), // bright magenta
+        Rgba::hex(0x8adcf0), // bright cyan
+        Rgba::hex(0xeef0f4), // bright white
     ],
+    text_contrast: 0.6,
+    accent: DARK_ACCENT,
+    titlebar: Rgba::hex(0x0f1013),
+    tab_active: Rgba::hex(0x22252b),
+    tab_hover: Rgba::hex(0x1b1d22),
+    tab_text: DARK_FG,
+    tab_text_inactive: Rgba::hex(0x8a909c),
+    divider: Rgba::hex(0x363a43),
+    button_hover: Rgba::new(0xff, 0xff, 0xff, 0x18),
+    close_hover: Rgba::hex(0xc42b1c),
+    scrollbar: DARK_FG.with_alpha(0x50),
+    pane_dim: DARK_BG.with_alpha(0x66),
+};
+
+const LIGHT_BG: Rgba = Rgba::hex(0xf7f8fa);
+const LIGHT_FG: Rgba = Rgba::hex(0x24272e);
+const LIGHT_ACCENT: Rgba = Rgba::hex(0x2f63c8);
+
+/// brizna's light theme: the same cool gray and blue accent. The bright
+/// colors are more saturated rather than lighter, so they stay readable as
+/// text; white and bright white are light grays, used as backgrounds.
+pub const LIGHT: Theme = Theme {
+    name: "light",
+    dark: false,
+    background: LIGHT_BG,
+    foreground: LIGHT_FG,
+    cursor: LIGHT_ACCENT,
+    cursor_text: LIGHT_BG,
+    selection: LIGHT_ACCENT.with_alpha(0x50),
+    ansi: [
+        Rgba::hex(0x24272e), // black
+        Rgba::hex(0xc4313b), // red
+        Rgba::hex(0x2b7a2f), // green
+        Rgba::hex(0x8a6200), // yellow
+        Rgba::hex(0x2f63c8), // blue
+        Rgba::hex(0x8e44ad), // magenta
+        Rgba::hex(0x11798a), // cyan
+        Rgba::hex(0xd3d6dc), // white
+        Rgba::hex(0x5f6672), // bright black
+        Rgba::hex(0xb8303a), // bright red
+        Rgba::hex(0x23802a), // bright green
+        Rgba::hex(0x7d5c00), // bright yellow
+        Rgba::hex(0x2a5bd8), // bright blue
+        Rgba::hex(0x9a3cc0), // bright magenta
+        Rgba::hex(0x0b7d8f), // bright cyan
+        Rgba::hex(0xeceef2), // bright white
+    ],
+    text_contrast: 0.2,
+    accent: LIGHT_ACCENT,
+    titlebar: Rgba::hex(0xe8eaee),
+    tab_active: LIGHT_BG,
+    tab_hover: Rgba::hex(0xf0f1f4),
+    tab_text: LIGHT_FG,
+    tab_text_inactive: Rgba::hex(0x60666f),
+    divider: Rgba::hex(0xc8ccd4),
+    button_hover: Rgba::new(0, 0, 0, 0x12),
+    close_hover: Rgba::hex(0xc42b1c),
+    scrollbar: LIGHT_FG.with_alpha(0x50),
+    pane_dim: LIGHT_BG.with_alpha(0x80),
 };
 
 #[cfg(test)]
@@ -134,11 +225,63 @@ mod tests {
 
     #[test]
     fn palette_256() {
-        let t = &PHENOMENON;
-        assert_eq!(t.indexed(16), Rgba::rgb(0, 0, 0));
-        assert_eq!(t.indexed(231), Rgba::rgb(255, 255, 255));
-        assert_eq!(t.indexed(196), Rgba::rgb(255, 0, 0));
-        assert_eq!(t.indexed(232), Rgba::rgb(8, 8, 8));
-        assert_eq!(t.indexed(255), Rgba::rgb(238, 238, 238));
+        for t in [&DARK, &LIGHT] {
+            assert_eq!(t.indexed(16), Rgba::rgb(0, 0, 0));
+            assert_eq!(t.indexed(231), Rgba::rgb(255, 255, 255));
+            assert_eq!(t.indexed(196), Rgba::rgb(255, 0, 0));
+            assert_eq!(t.indexed(232), Rgba::rgb(8, 8, 8));
+            assert_eq!(t.indexed(255), Rgba::rgb(238, 238, 238));
+        }
+    }
+
+    #[test]
+    fn contrast_ratio() {
+        assert!((contrast(Rgba::hex(0x000000), Rgba::hex(0xffffff)) - 21.0).abs() < 1e-9);
+        assert!((contrast(Rgba::hex(0x777777), Rgba::hex(0x777777)) - 1.0).abs() < 1e-9);
+        // Order does not matter.
+        assert_eq!(contrast(Rgba::hex(0x336699), Rgba::hex(0xeeeeee)), contrast(Rgba::hex(0xeeeeee), Rgba::hex(0x336699)));
+    }
+
+    #[track_caller]
+    fn at_least(t: &Theme, what: &str, a: Rgba, b: Rgba, min: f64) {
+        let c = contrast(a, b);
+        assert!(c >= min, "{}: {what} is {c:.2}:1, needs {min}:1", t.name);
+    }
+
+    #[test]
+    fn terminal_contrast() {
+        for t in [&DARK, &LIGHT] {
+            let bg = t.background;
+            at_least(t, "foreground", t.foreground, bg, 7.0);
+            // The pair on the background's side is exempt: black and bright
+            // black on a dark background, white and bright white on a light
+            // one. Dark bright black still carries comments and parameters.
+            let exempt = if t.dark { [0, 8] } else { [7, 15] };
+            for (i, &c) in t.ansi.iter().enumerate() {
+                if t.dark && i == 8 {
+                    at_least(t, "ansi 8", c, bg, 3.0);
+                } else if !exempt.contains(&i) {
+                    at_least(t, &format!("ansi {i}"), c, bg, 4.5);
+                }
+            }
+            at_least(t, "foreground on selection", t.foreground, t.selection.over(bg), 4.5);
+            at_least(t, "cursor", t.cursor, bg, 3.0);
+            at_least(t, "cursor_text", t.cursor_text, t.cursor, 4.5);
+        }
+    }
+
+    #[test]
+    fn chrome_contrast() {
+        for t in [&DARK, &LIGHT] {
+            at_least(t, "tab_text on tab_active", t.tab_text, t.tab_active, 4.5);
+            at_least(t, "tab_text on titlebar", t.tab_text, t.titlebar, 4.5);
+            at_least(t, "tab_text on tab_hover", t.tab_text, t.tab_hover, 4.5);
+            at_least(t, "tab_text on button_hover", t.tab_text, t.button_hover.over(t.titlebar), 4.5);
+            at_least(t, "tab_text_inactive", t.tab_text_inactive, t.titlebar, 3.0);
+            at_least(t, "divider", t.divider, t.background, 1.5);
+            at_least(t, "scrollbar", t.scrollbar.over(t.background), t.background, 1.5);
+            // The close icon turns white on the red hover, in both themes.
+            at_least(t, "close icon", Rgba::hex(0xffffff), t.close_hover, 4.5);
+        }
     }
 }

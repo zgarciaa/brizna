@@ -101,7 +101,7 @@ pub fn update(frame: &mut Frame, term: &mut Term, theme: &Theme, cursor_cfg: Cfg
         // On a reversed screen the cursor takes the background color, so it
         // stays visible over the light screen.
         let (color, text_color) =
-            if reverse { (theme.background, theme.foreground) } else { (theme.cursor, theme.background) };
+            if reverse { (theme.background, theme.foreground) } else { (theme.cursor, theme.cursor_text) };
         FrameCursor { row, col, shape, color: color.0, text_color: text_color.0 }
     });
 }
