@@ -8,13 +8,20 @@
 //!   deterministic corpus (`brizna_term::corpus`) into the scrollback, then
 //!   clears it. Reports the memory added by the scrollback and whether it is
 //!   returned after the clear.
+//! - `tabs`: the shell is `xtask bench-shell`, driven through command files.
+//!   Opens 4 tabs and 4 split panes with `bench:tab-new` / `bench:split`
+//!   titles, then closes them with `bench:close`. Reports the cost of each
+//!   and whether closing returns it.
+//! - `minimized`: minimizes the window, prints output while minimized and
+//!   restores it, sampling at each step.
 
+use brizna_term::corpus::Corpus;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM};
 use windows::Win32::System::Console::{
     CONSOLE_MODE, CONSOLE_SCREEN_BUFFER_INFO, ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
     GetConsoleMode, GetConsoleScreenBufferInfo, SetConsoleMode, SetConsoleOutputCP,
@@ -26,10 +33,20 @@ use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, PROCESS_VM_READ, TerminateProcess,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SHOW_WINDOW_CMD, SW_MINIMIZE, SW_RESTORE,
+    ShowWindow,
+};
+use windows::core::BOOL;
 
 /// Budgets from docs/ROADMAP.md.
 const IDLE_BUDGET_MB: f64 = 35.0;
 const SCROLLBACK_BUDGET_MB: f64 = 15.0;
+const TAB_BUDGET_MB: f64 = 3.0;
+const PANE_BUDGET_MB: f64 = 3.0;
+/// Tabs and split panes the tabs scenario opens.
+const TABS: usize = 4;
+const PANES: usize = 4;
 const FIRST_FRAME_BUDGET_MS: u64 = 150;
 const SCROLLBACK_LINES: usize = 100_000;
 /// Memory still held after a clear below this counts as "returned".
@@ -39,20 +56,28 @@ const USAGE: &str = "\
 usage: cargo xtask <task>
 
 tasks:
-  mem-bench [--scenario idle|scrollback] [--lines <n>] [--no-build]
-            [--settle <secs>] [--exe <path>] [--budget <MB>]
+  mem-bench [--scenario idle|scrollback|tabs|minimized] [--lines <n>]
+            [--no-build] [--settle <secs>] [--exe <path>] [--budget <MB>]
       Launch the terminal and check its RAM against the budget.
       idle (default): 1 window, 1 tab, shell idle (< 35 MB).
       scrollback: memory added by <n> lines of scrollback (default 100000,
       < 15 MB), and whether a clear gives it back.
+      tabs: 4 extra tabs and 4 split panes (< 3 MB each), and whether
+      closing them gives the memory back.
+      minimized: memory while minimized, after output while minimized and
+      after restoring.
   emit-corpus <dir> <lines>
       Internal: the shell used by the scrollback scenario.
+  bench-shell <dir>
+      Internal: the shell used by the tabs and minimized scenarios.
 ";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scenario {
     Idle,
     Scrollback,
+    Tabs,
+    Minimized,
 }
 
 struct Opts {
@@ -79,7 +104,9 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                 o.scenario = match it.next().map(String::as_str) {
                     Some("idle") => Scenario::Idle,
                     Some("scrollback") => Scenario::Scrollback,
-                    _ => return Err("--scenario needs idle or scrollback".into()),
+                    Some("tabs") => Scenario::Tabs,
+                    Some("minimized") => Scenario::Minimized,
+                    _ => return Err("--scenario needs idle, scrollback, tabs or minimized".into()),
                 }
             }
             other => return Err(format!("unknown argument: {other}")),
@@ -258,25 +285,40 @@ impl Launched {
     fn finish(mut self) -> (Vec<(String, Mem)>, Vec<String>) {
         let kids = descendants(self.pid);
         let kid_mem = kids.iter().map(|(p, n)| (n.clone(), memory_of(*p).unwrap_or_default())).collect();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        for (p, _) in &kids {
-            kill(*p);
-        }
+        self.kill_all(&kids);
         while let Ok(line) = self.rx.try_recv() {
             self.log.push(line);
         }
-        (kid_mem, self.log)
+        (kid_mem, std::mem::take(&mut self.log))
+    }
+
+    fn kill_all(&mut self, kids: &[(u32, String)]) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        for (p, _) in kids {
+            kill(*p);
+        }
+    }
+}
+
+/// A scenario that fails midway still kills the terminal: left running it
+/// would hold the inherited output pipe of `cargo xtask` open.
+impl Drop for Launched {
+    fn drop(&mut self) {
+        if let Ok(None) = self.child.try_wait() {
+            let kids = descendants(self.pid);
+            self.kill_all(&kids);
+        }
     }
 }
 
 fn print_header() {
-    println!("  {:<26} {:>12} {:>12} {:>12}", "process", "private MB", "WS MB", "peak WS MB");
+    println!("  {:<30} {:>12} {:>12} {:>12}", "process", "private MB", "WS MB", "peak WS MB");
 }
 
 fn print_mem(label: &str, m: Mem, suffix: &str) {
     println!(
-        "  {:<26} {:>12.1} {:>12.1} {:>12.1}{suffix}",
+        "  {:<30} {:>12.1} {:>12.1} {:>12.1}{suffix}",
         label,
         mb(m.private),
         mb(m.working_set),
@@ -303,7 +345,8 @@ fn print_first_frame(ms: Option<u64>) {
 }
 
 fn print_log(log: &[String]) {
-    for l in log.iter().filter(|l| !l.trim().is_empty()) {
+    // `bench ` lines are sync points, already acted on.
+    for l in log.iter().filter(|l| !l.trim().is_empty() && !l.starts_with("bench ")) {
         println!("  log: {l}");
     }
 }
@@ -355,23 +398,30 @@ fn parse_stats(s: &str) -> TermStats {
     st
 }
 
-/// Writes a config that makes `xtask emit-corpus` the shell. Returns the
-/// directory to use as `APPDATA`.
-fn scrollback_setup(o: &Opts) -> Result<PathBuf, String> {
-    let dir = workspace_root().join("target").join("mem-bench").join("scrollback");
+/// Creates an empty `target\mem-bench\<name>` and writes a config there
+/// that makes `xtask <task> <dir> <args...>` the shell, plus `extra` TOML.
+/// Returns the directory to use as `APPDATA`.
+fn bench_setup(name: &str, task: &str, args: &[String], extra: &str) -> Result<PathBuf, String> {
+    let dir = workspace_root().join("target").join("mem-bench").join(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("brizna")).map_err(|e| format!("create {}: {e}", dir.display()))?;
     let me = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
     // TOML literal strings: no escaping needed for Windows paths.
+    let mut shell_args = format!("'{task}', '{}'", dir.display());
+    for a in args {
+        shell_args.push_str(&format!(", '{a}'"));
+    }
     let config = format!(
-        "[window]\nwidth = 1400\nheight = 800\n\n[scrollback]\nlines = {lines}\n\n\
-         [shell]\nprogram = '{me}'\nargs = ['emit-corpus', '{dir}', '{lines}']\n",
-        lines = o.lines,
+        "[window]\nwidth = 1400\nheight = 800\n\n{extra}[shell]\nprogram = '{me}'\nargs = [{shell_args}]\n",
         me = me.display(),
-        dir = dir.display(),
     );
     std::fs::write(dir.join("brizna").join("config.toml"), config).map_err(|e| format!("write config: {e}"))?;
     Ok(dir)
+}
+
+fn scrollback_setup(o: &Opts) -> Result<PathBuf, String> {
+    let lines = o.lines;
+    bench_setup("scrollback", "emit-corpus", &[lines.to_string()], &format!("[scrollback]\nlines = {lines}\n\n"))
 }
 
 fn bench_scrollback(o: &Opts) -> Result<bool, String> {
@@ -458,6 +508,241 @@ fn wait_for_file(path: &Path) {
     }
 }
 
+/// Visible rows of the pseudo console behind `out`.
+fn console_rows(out: &std::fs::File) -> usize {
+    use std::os::windows::io::AsRawHandle;
+    let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
+    let _ = unsafe { GetConsoleScreenBufferInfo(HANDLE(out.as_raw_handle()), &mut info) };
+    (info.srWindow.Bottom - info.srWindow.Top + 1).max(1) as usize
+}
+
+/// Prints one screen of corpus text (no scrollback).
+fn fill_screen(out: &mut std::fs::File, corpus: &mut Corpus, buf: &mut String) -> std::io::Result<()> {
+    buf.clear();
+    for _ in 0..console_rows(out) - 1 {
+        corpus.line(buf);
+    }
+    out.write_all(buf.as_bytes())?;
+    out.flush()?;
+    buf.clear();
+    Ok(())
+}
+
+/// Warms the renderer before the idle sample: draws one screen of corpus
+/// text and erases it. The instance buffer and the driver's upload memory
+/// then exist both at idle and after the measured step, so the steps
+/// compare like with like.
+fn warm_up(out: &mut std::fs::File, corpus: &mut Corpus, buf: &mut String) -> std::io::Result<()> {
+    fill_screen(out, corpus, buf)?;
+    std::thread::sleep(Duration::from_millis(500));
+    out.write_all(b"\x1b[H\x1b[2J")?;
+    out.flush()
+}
+
+/// Sends commands to the `bench-shell` driver: `<dir>/cmd.<i>`, written
+/// under a temporary name and renamed so the driver never reads half a file.
+struct Commands {
+    dir: PathBuf,
+    next: usize,
+}
+
+impl Commands {
+    fn send(&mut self, cmd: &str) -> Result<(), String> {
+        let tmp = self.dir.join("cmd.tmp");
+        std::fs::write(&tmp, cmd).map_err(|e| format!("write command: {e}"))?;
+        std::fs::rename(&tmp, self.dir.join(format!("cmd.{}", self.next)))
+            .map_err(|e| format!("send command: {e}"))?;
+        self.next += 1;
+        Ok(())
+    }
+}
+
+/// The shell of the tabs and minimized scenarios. Every tab and pane runs
+/// it, so the first instance to create `<dir>/driver` is the driver; the
+/// others print one line and stay idle. The driver warms the renderer,
+/// then runs `<dir>/cmd.0`, `cmd.1`, ... in order: `title <name>` sets the
+/// title `bench:<name>`, `fill` prints one screen of corpus text.
+fn bench_shell(args: &[String]) -> Result<(), String> {
+    let [dir] = args else { return Err("bench-shell needs <dir>".into()) };
+    let dir = PathBuf::from(dir);
+    let mut out = open_console().map_err(|e| format!("open CONOUT$: {e}"))?;
+    let io = |e: std::io::Error| format!("write: {e}");
+    let driver = std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join("driver")).is_ok();
+    if !driver {
+        out.write_all(b"bench pane\r\n").map_err(io)?;
+        out.flush().map_err(io)?;
+        loop {
+            std::thread::sleep(Duration::from_secs(3600));
+        }
+    }
+    let mut corpus = Corpus::new(1);
+    let mut buf = String::with_capacity(16 * 1024);
+    warm_up(&mut out, &mut corpus, &mut buf).map_err(io)?;
+    for i in 0.. {
+        let path = dir.join(format!("cmd.{i}"));
+        wait_for_file(&path);
+        let cmd = std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        match cmd.split_once(' ') {
+            Some(("title", name)) => {
+                out.write_all(format!("\x1b]0;bench:{name}\x07").as_bytes()).map_err(io)?;
+                out.flush().map_err(io)?;
+            }
+            _ if cmd == "fill" => fill_screen(&mut out, &mut corpus, &mut buf).map_err(io)?,
+            _ => return Err(format!("bench-shell: unknown command {cmd:?}")),
+        }
+    }
+    Ok(())
+}
+
+/// Sends `title <op>#<n>` and waits for the app's `bench op=<op>` ack.
+/// ConPTY only forwards a title that changed, hence the unique suffix.
+fn bench_step(t: &mut Launched, cmds: &mut Commands, op: &str) -> Result<(), String> {
+    cmds.send(&format!("title {op}#{}", cmds.next))?;
+    match t.wait_line(&format!("bench op={op} "), Duration::from_secs(30))? {
+        Some(_) => Ok(()),
+        None => Err(format!("no ack for bench:{op} (no `bench op={op}` line)")),
+    }
+}
+
+fn bench_tabs(o: &Opts) -> Result<bool, String> {
+    let exe = terminal_exe(o)?;
+    let dir = bench_setup("tabs", "bench-shell", &[], "")?;
+    let mut cmds = Commands { dir: dir.clone(), next: 0 };
+    let mut t = Launched::spawn(&exe, &[("APPDATA", &dir)])?;
+    let first_frame = t.first_frame_ms()?;
+    std::thread::sleep(Duration::from_secs(o.settle));
+    let idle = sample(t.pid);
+
+    let mut steps = Vec::new();
+    for (op, n) in [("tab-new", TABS), ("split", PANES)] {
+        for i in 1..=n {
+            bench_step(&mut t, &mut cmds, op)?;
+            steps.push((format!("{op} {i}"), sample_stable(t.pid, Duration::from_secs(30))));
+        }
+    }
+    let peak_kids: Vec<Mem> = descendants(t.pid).iter().map(|(p, _)| memory_of(*p).unwrap_or_default()).collect();
+    for _ in 0..TABS + PANES {
+        bench_step(&mut t, &mut cmds, "close")?;
+    }
+    let closed = sample_stable(t.pid, Duration::from_secs(30));
+    let (kids, log) = t.finish();
+
+    let name = exe_name(&exe);
+    println!("mem-bench: tabs, {TABS} tabs + {PANES} panes, then closed (settle {} s)", o.settle);
+    print_header();
+    print_mem(&format!("{name} idle"), idle, "");
+    let mut prev = idle;
+    for (label, m) in &steps {
+        let delta = mb(m.private) - mb(prev.private);
+        print_mem(&format!("{name} {label}"), *m, &format!("   {delta:+.2} MB"));
+        prev = *m;
+    }
+    print_mem(&format!("{name} all closed"), closed, "");
+    println!(
+        "  children at the peak: {} processes, {:.1} MB private",
+        peak_kids.len(),
+        mb(peak_kids.iter().map(|m| m.private).sum())
+    );
+    println!("  children after closing:");
+    print_children(&kids);
+    print_first_frame(first_frame);
+    print_log(&log);
+
+    let after_tabs = steps[TABS - 1].1;
+    let after_panes = steps[TABS + PANES - 1].1;
+    let per_tab = mb(after_tabs.private.saturating_sub(idle.private)) / TABS as f64;
+    let per_pane = mb(after_panes.private.saturating_sub(after_tabs.private)) / PANES as f64;
+    let left = mb(closed.private.saturating_sub(idle.private));
+    let tab_ok = per_tab < TAB_BUDGET_MB;
+    let pane_ok = per_pane < PANE_BUDGET_MB;
+    let returned = left < RETURNED_SLACK_MB;
+    let verdict = |ok: bool| if ok { "PASS" } else { "FAIL" };
+    println!("  per tab {per_tab:.2} MB, budget {TAB_BUDGET_MB:.0} MB: {}", verdict(tab_ok));
+    println!("  per pane {per_pane:.2} MB, budget {PANE_BUDGET_MB:.0} MB: {}", verdict(pane_ok));
+    println!("  after closing: {left:.1} MB above idle, memory returned: {}", if returned { "yes" } else { "NO" });
+    Ok(tab_ok && pane_ok && returned)
+}
+
+/// The visible top-level window of process `pid`.
+fn window_of(pid: u32) -> Option<HWND> {
+    struct Find {
+        pid: u32,
+        hwnd: Option<HWND>,
+    }
+    unsafe extern "system" fn each(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let find = unsafe { &mut *(lp.0 as *mut Find) };
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid == find.pid && unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            find.hwnd = Some(hwnd);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut find = Find { pid, hwnd: None };
+    // Stopping early reports an error; the result is in `find`.
+    let _ = unsafe { EnumWindows(Some(each), LPARAM(std::ptr::from_mut(&mut find) as isize)) };
+    find.hwnd
+}
+
+fn show(hwnd: HWND, cmd: SHOW_WINDOW_CMD) {
+    let _ = unsafe { ShowWindow(hwnd, cmd) };
+}
+
+fn bench_minimized(o: &Opts) -> Result<bool, String> {
+    let exe = terminal_exe(o)?;
+    let dir = bench_setup("minimized", "bench-shell", &[], "")?;
+    let mut cmds = Commands { dir: dir.clone(), next: 0 };
+    let mut t = Launched::spawn(&exe, &[("APPDATA", &dir)])?;
+    let first_frame = t.first_frame_ms()?;
+    std::thread::sleep(Duration::from_secs(o.settle));
+    let visible = sample(t.pid);
+    let Some(hwnd) = window_of(t.pid) else {
+        let (_, log) = t.finish();
+        print_log(&log);
+        return Err("no visible window found for the terminal".into());
+    };
+
+    show(hwnd, SW_MINIMIZE);
+    if !unsafe { IsIconic(hwnd) }.as_bool() {
+        return Err("the window did not minimize".into());
+    }
+    if t.wait_line("bench op=minimized", Duration::from_secs(10))?.is_none() {
+        return Err("the terminal did not see the minimize (no `bench op=minimized` line)".into());
+    }
+    let minimized = sample_stable(t.pid, Duration::from_secs(30));
+    // No title sync point here: a minimized window may draw nothing, so
+    // a title would not be seen until the window is restored.
+    cmds.send("fill")?;
+    std::thread::sleep(Duration::from_secs(1));
+    let after_output = sample_stable(t.pid, Duration::from_secs(30));
+    show(hwnd, SW_RESTORE);
+    std::thread::sleep(Duration::from_secs(1));
+    let restored = sample_stable(t.pid, Duration::from_secs(30));
+    let (kids, log) = t.finish();
+
+    let name = exe_name(&exe);
+    println!("mem-bench: minimized (settle {} s)", o.settle);
+    print_header();
+    print_mem(&format!("{name} visible"), visible, "");
+    print_mem(&format!("{name} minimized"), minimized, "");
+    print_mem(&format!("{name} minimized + output"), after_output, "");
+    print_mem(&format!("{name} restored"), restored, "");
+    print_children(&kids);
+    print_first_frame(first_frame);
+    print_log(&log);
+    let drop = |m: Mem| mb(visible.private) - mb(m.private);
+    let drop_ws = |m: Mem| mb(visible.working_set) - mb(m.working_set);
+    println!(
+        "  drop when minimized: {:.2} MB private, {:.1} MB WS; after output: {:.2} MB private, {:.1} MB WS",
+        drop(minimized),
+        drop_ws(minimized),
+        drop(after_output),
+        drop_ws(after_output)
+    );
+    Ok(true)
+}
+
 /// The shell of the scrollback scenario: draws and erases one screen of
 /// corpus text (warming the renderer for the idle sample), waits for
 /// `<dir>/start`, prints
@@ -471,28 +756,9 @@ fn emit_corpus(args: &[String]) -> Result<(), String> {
     let mut out = open_console().map_err(|e| format!("open CONOUT$: {e}"))?;
     let io = |e: std::io::Error| format!("write: {e}");
 
-    let mut corpus = brizna_term::corpus::Corpus::new(1);
+    let mut corpus = Corpus::new(1);
     let mut buf = String::with_capacity(128 * 1024);
-
-    // Warm the renderer before the idle sample: draw one screen of corpus
-    // text (no scrollback) and erase it. The instance buffer and the
-    // driver's upload memory then exist both at idle and after the clear, so
-    // the clear compares like with like.
-    let rows = {
-        use std::os::windows::io::AsRawHandle;
-        let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
-        let _ = unsafe { GetConsoleScreenBufferInfo(HANDLE(out.as_raw_handle()), &mut info) };
-        (info.srWindow.Bottom - info.srWindow.Top + 1).max(1) as usize
-    };
-    for _ in 0..rows - 1 {
-        corpus.line(&mut buf);
-    }
-    out.write_all(buf.as_bytes()).map_err(io)?;
-    out.flush().map_err(io)?;
-    std::thread::sleep(Duration::from_millis(500));
-    out.write_all(b"\x1b[H\x1b[2J").map_err(io)?;
-    out.flush().map_err(io)?;
-    buf.clear();
+    warm_up(&mut out, &mut corpus, &mut buf).map_err(io)?;
 
     wait_for_file(&dir.join("start"));
     for i in 0..lines {
@@ -520,8 +786,11 @@ fn main() -> ExitCode {
         Some("mem-bench") => parse(&args[1..]).and_then(|o| match o.scenario {
             Scenario::Idle => bench_idle(&o),
             Scenario::Scrollback => bench_scrollback(&o),
+            Scenario::Tabs => bench_tabs(&o),
+            Scenario::Minimized => bench_minimized(&o),
         }),
         Some("emit-corpus") => emit_corpus(&args[1..]).map(|()| true),
+        Some("bench-shell") => bench_shell(&args[1..]).map(|()| true),
         _ => {
             eprint!("{USAGE}");
             return ExitCode::from(2);
