@@ -24,6 +24,9 @@ pub mod cell_flags {
     pub const WIDE: u16 = 1 << 5;
     /// Second half of a double-width char (draw nothing).
     pub const SPACER: u16 = 1 << 6;
+    pub const CURLY: u16 = 1 << 7;
+    pub const DOTTED: u16 = 1 << 8;
+    pub const DASHED: u16 = 1 << 9;
 }
 
 /// A cell with fully resolved colors (packed RGBA, see `brizna_theme::Rgba`).
@@ -33,6 +36,8 @@ pub struct FrameCell {
     pub ch: u32,
     pub fg: u32,
     pub bg: u32,
+    /// Underline color (all underline styles; strikethrough uses `fg`).
+    pub ul: u32,
     pub flags: u16,
 }
 

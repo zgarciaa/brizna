@@ -53,7 +53,7 @@ fn frame_cell(cell: Cell, tables: Tables<'_>, theme: &Theme, reverse_screen: boo
     }
     // Grapheme clusters draw their base char until complex shaping lands.
     let ch = if a.has(Attrs::HIDDEN) { 0 } else { tables.base(cell) };
-    FrameCell { ch, fg: fg.0, bg: bg.0, flags }
+    FrameCell { ch, fg: fg.0, bg: bg.0, ul: fg.0, flags }
 }
 
 pub fn update(frame: &mut Frame, term: &mut Term, theme: &Theme, cursor_cfg: CfgCursor, focused: bool) {

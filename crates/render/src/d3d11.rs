@@ -396,24 +396,50 @@ impl D3D11Renderer {
                         });
                     }
                 }
+                // Under a block cursor every decoration takes its text color.
+                let ul = if under_cursor { fg } else { cell.ul };
                 let t = m.underline_thickness as f32;
-                let deco = |yy: f32| Instance {
+                let deco = |yy: f32, color: u32| Instance {
                     pos: [x, y + yy],
                     size: [cw * span, t],
-                    color: fg,
+                    color,
                     kind: KIND_RECT,
                     ..Default::default()
                 };
                 if cell.flags & cell_flags::UNDERLINE != 0 {
-                    self.instances.push(deco(m.underline_pos as f32));
+                    self.instances.push(deco(m.underline_pos as f32, ul));
                 }
                 if cell.flags & cell_flags::DOUBLE_UNDERLINE != 0 {
                     let y0 = (m.underline_pos as f32 - t).max(0.0);
-                    self.instances.push(deco(y0));
-                    self.instances.push(deco((y0 + 2.0 * t).min(chh - t)));
+                    self.instances.push(deco(y0, ul));
+                    self.instances.push(deco((y0 + 2.0 * t).min(chh - t), ul));
+                }
+                let styled = match cell.flags & (cell_flags::CURLY | cell_flags::DOTTED | cell_flags::DASHED) {
+                    0 => None,
+                    f if f & cell_flags::CURLY != 0 => Some(sprite::CURLY),
+                    f if f & cell_flags::DOTTED != 0 => Some(sprite::DOTTED),
+                    _ => Some(sprite::DASHED),
+                };
+                if let Some(code) = styled {
+                    let g = match self.glyph(code, text::SPRITE)? {
+                        Ok(g) => g,
+                        Err(reset) => return Ok(Err(reset)),
+                    };
+                    // One sprite per cell, so a wide char gets two.
+                    for i in 0..span as usize {
+                        if g.w > 0 {
+                            self.instances.push(Instance {
+                                pos: [x + i as f32 * cw, y + m.baseline as f32 - g.top as f32],
+                                size: [g.w as f32, g.h as f32],
+                                uv: [g.x as f32, g.y as f32],
+                                color: ul,
+                                kind: KIND_SPRITE,
+                            });
+                        }
+                    }
                 }
                 if cell.flags & cell_flags::STRIKE != 0 {
-                    self.instances.push(deco(m.strike_pos as f32));
+                    self.instances.push(deco(m.strike_pos as f32, fg));
                 }
             }
         }

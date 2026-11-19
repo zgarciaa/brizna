@@ -1,6 +1,7 @@
 //! Procedural glyphs: alpha masks drawn on the CPU at the exact cell size,
 //! so box drawing, block elements and Powerline join their neighbors without
-//! gaps or seams at any font size and line height.
+//! gaps or seams at any font size and line height. Also the one-cell
+//! sprites of the curly, dotted and dashed underlines.
 //!
 //! Sprites go into the glyph atlas like any glyph, under the font slot
 //! `text::SPRITE`. Axis-aligned parts are whole-pixel rects; arcs,
@@ -8,6 +9,12 @@
 //! distance to their edge.
 
 use crate::text::CellMetrics;
+
+/// Pseudo-codepoints of the underline sprites: above Unicode, so they can
+/// never collide with a char in the cache.
+pub const CURLY: u32 = 0x11_0000;
+pub const DOTTED: u32 = 0x11_0001;
+pub const DASHED: u32 = 0x11_0002;
 
 /// Where a drawn sprite goes: a `w`×`h` mask whose top row is `y` px below
 /// the cell's top (the left edge is the cell's).
@@ -24,19 +31,24 @@ pub fn covers(ch: u32) -> bool {
     matches!(ch, 0x2500..=0x259f | 0xe0b0..=0xe0b7 | 0x23ba..=0x23bd)
 }
 
-/// Draws `ch` into `buf` (resized to `w * h`, row-major). `None` if it is
-/// not covered.
+/// Draws `ch` (a covered char or an underline pseudo-codepoint) into `buf`
+/// (resized to `w * h`, row-major). `None` if it is neither.
 pub fn draw(ch: u32, m: &CellMetrics, buf: &mut Vec<u8>) -> Option<Sprite> {
     let (w, h) = (m.width.max(1) as i32, m.height.max(1) as i32);
     let t = m.underline_thickness.max(1) as i32;
-    if !covers(ch) {
-        return None;
-    }
-    let (y, bh) = (0, h);
+    let (y, bh) = match ch {
+        CURLY => curly_band(m),
+        DOTTED | DASHED => (m.underline_pos as i32, t),
+        _ if covers(ch) => (0, h),
+        _ => return None,
+    };
     buf.clear();
     buf.resize((w * bh) as usize, 0);
     let mut c = Canvas { w, h: bh, px: buf };
     match ch {
+        CURLY => curly(&mut c, t, m.underline_pos as i32 - y),
+        DOTTED => dotted(&mut c, t),
+        DASHED => dashed(&mut c),
         0x2500..=0x257f => box_drawing(&mut c, ch, t),
         0x2580..=0x259f => block(&mut c, ch),
         0xe0b0..=0xe0b7 => powerline(&mut c, ch, t),
@@ -383,6 +395,58 @@ fn scan_line(c: &mut Canvas, ch: u32, t: i32) {
     c.rect(0, y, c.w, y + t);
 }
 
+// ---- underlines ------------------------------------------------------------
+
+/// Peak-to-peak height of the curly underline's centerline.
+fn curly_amplitude(t: i32) -> i32 {
+    (3 * t).max(3)
+}
+
+/// Rows of the curly sprite: the wave around the underline, with a pixel
+/// of anti-aliasing on each side, moved up if it would leave the cell.
+fn curly_band(m: &CellMetrics) -> (i32, i32) {
+    let t = m.underline_thickness.max(1) as i32;
+    let h = m.height.max(1) as i32;
+    let bh = (curly_amplitude(t) + t + 2).min(h);
+    let mid = m.underline_pos as i32 + t / 2;
+    let y = (mid - bh / 2).clamp(0, h - bh);
+    (y, bh)
+}
+
+/// One sine period per cell, starting and ending on its midline.
+fn curly(c: &mut Canvas, t: i32, underline_y: i32) {
+    let a = curly_amplitude(t) as f32 / 2.0;
+    let k = std::f32::consts::TAU / c.w as f32;
+    // The midline is the underline's center, kept far enough from the
+    // band's edges for the wave.
+    let lo = a + t as f32 / 2.0;
+    let mid = (underline_y as f32 + t as f32 / 2.0).clamp(lo.min(c.h as f32 / 2.0), (c.h as f32 - lo).max(c.h as f32 / 2.0));
+    c.cover(|x, y| {
+        let cy = mid - a * (k * x).sin();
+        let slope = a * k * (k * x).cos();
+        stroke((y - cy).abs() / (1.0 + slope * slope).sqrt(), t)
+    });
+}
+
+/// Square dots in evenly spaced slots.
+fn dotted(c: &mut Canvas, t: i32) {
+    // Rounding down keeps every gap, the one across the join included, at
+    // least a dot wide.
+    let n = (c.w / (2 * t)).max(1);
+    let slot = c.w as f32 / n as f32;
+    for i in 0..n {
+        let x = (i as f32 * slot + (slot - t as f32) / 2.0).round() as i32;
+        c.rect(x, 0, x + t, c.h);
+    }
+}
+
+/// One centered dash of half the cell.
+fn dashed(c: &mut Canvas) {
+    let len = (c.w as f32 / 2.0).round() as i32;
+    let x = (c.w - len) / 2;
+    c.rect(x, 0, x + len, c.h);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -450,7 +514,7 @@ mod tests {
         for ch in [0x2500, 0x257f, 0x2580, 0x259f, 0xe0b0, 0xe0b7, 0x23ba, 0x23bd] {
             assert!(covers(ch), "U+{ch:04X}");
         }
-        for ch in ['A' as u32, 0x24ff, 0x25a0, 0xe0a0, 0xe0b8, 0x23b9, 0x23be, 0x11_0000] {
+        for ch in ['A' as u32, 0x24ff, 0x25a0, 0xe0a0, 0xe0b8, 0x23b9, 0x23be, CURLY] {
             assert!(!covers(ch), "U+{ch:04X}");
         }
     }
@@ -600,6 +664,66 @@ mod tests {
             for ch in [0xe0b1u32, 0xe0b3, 0xe0b5, 0xe0b7] {
                 let s = mask(ch, &m);
                 assert!(s.px.iter().any(|&p| p >= 200) && s.px.contains(&0), "U+{ch:04X}");
+            }
+        }
+    }
+
+    #[test]
+    fn dotted_and_dashed_tile() {
+        for (w, h, t) in SIZES {
+            let m = metrics(w, h, t);
+            for ch in [DOTTED, DASHED] {
+                let s = mask(ch, &m);
+                assert_eq!(s.h, t as usize);
+                // Two cells in a row: every gap, the one across the join
+                // included, is within 1 px of the others.
+                let mut row = s.row(0);
+                row.extend(s.row(0));
+                let mut gaps = Vec::new();
+                let mut dashes = Vec::new();
+                let (mut gap, mut dash) = (0, 0);
+                for &p in &row {
+                    if p == 0 {
+                        if dash > 0 {
+                            dashes.push(dash);
+                            dash = 0;
+                        }
+                        gap += 1;
+                    } else {
+                        if gap > 0 {
+                            gaps.push(gap);
+                            gap = 0;
+                        }
+                        dash += 1;
+                    }
+                }
+                // The first and last gaps are cut by the ends of the row.
+                let inner = &gaps[1..];
+                let (lo, hi) = (inner.iter().min().unwrap(), inner.iter().max().unwrap());
+                assert!(hi - lo <= 1, "{ch:x} at {w}x{h}: {row:?}");
+                assert!(dashes.iter().all(|&d| d >= t as usize));
+            }
+        }
+    }
+
+    #[test]
+    fn curly_has_no_break() {
+        for (w, h, t) in SIZES {
+            let m = metrics(w, h, t);
+            let mut buf = Vec::new();
+            let sprite = draw(CURLY, &m, &mut buf).unwrap();
+            assert!(sprite.y + sprite.h <= h);
+            let s = mask(CURLY, &m);
+            let centroid = |x: usize| {
+                let col = s.col(x);
+                let ink: f32 = col.iter().map(|&p| p as f32).sum();
+                assert!(ink > 0.0, "curly column {x} empty at {w}x{h}");
+                col.iter().enumerate().map(|(y, &p)| y as f32 * p as f32).sum::<f32>() / ink
+            };
+            // Across the join and inside: no jump wider than the stroke.
+            let cols: Vec<f32> = (0..s.w).chain(0..1).map(centroid).collect();
+            for pair in cols.windows(2) {
+                assert!((pair[0] - pair[1]).abs() <= t as f32 + 1.0, "{w}x{h}: {cols:?}");
             }
         }
     }
