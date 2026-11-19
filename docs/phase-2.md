@@ -336,13 +336,16 @@ The roadmap budget stays. Proposed additions:
    Checklist: the taskbar thumbnail and Alt+Tab preview of a minimized
    window still show its content, and restoring shows no flash or wrong
    size (if the 1×1 swapchain breaks either, it is dropped and the rest
-   stays).
+   stays). **Done 2026-11-18** (see *Results*).
 4. Dark and light themes, chrome tokens, contrast tests, `theme` config
    with hot-reload; the provisional theme removed.
 5. Procedural glyphs, underline styles and underline color.
 6. Renderer split into `Gpu` / `Surface`, scene with per-pane ranges, SDF
    kinds, UI text.
-7. Custom title bar, caption buttons, DWM attributes.
+7. Custom title bar, caption buttons, DWM attributes. With
+   `Win32_Graphics_Dwm` in, a cloaked window (`DWMWA_CLOAKED`, e.g. on
+   another virtual desktop) stops drawing like an occluded one: milestone 3
+   found that `Present` never reports occlusion there.
 8. Tabs: model, tab bar, keys, hidden-tab release → per-tab budget.
 9. Tab drag-reorder and overflow.
 10. Splits → per-pane budget.
@@ -417,7 +420,7 @@ Idle (9.1 MB) and `--scenario scrollback` (+9.5 MB, 88.8 B/line, 0.4 MB
 above idle after `clear`) are unchanged by the shared warm-up. First frame
 136–239 ms across the runs, the machine state already seen in Phase 1.
 
-### Milestone 3 — minimized and occluded windows (2026-11-18)
+### Milestone 3 — minimized and occluded windows (done 2026-11-18)
 
 Same machine and window as the baseline: Intel UHD, 1400×800 logical at
 125 % (1750×1000 physical, 13.4 MB of back buffers). Release build.
@@ -495,3 +498,10 @@ every 200 ms, driven from a script:
   user at the machine.
 - In the debug build the restore logged 0 frames, 304 background ticks
   over 76 s (4 a second) and 140 ms of UI thread CPU (0.18 %).
+
+Verdict: every *done when* criterion and both checklist items pass, so the
+milestone is closed with the 1×1 swapchain kept. Left open, none of them
+blocking: drawing while cloaked on another virtual desktop (moved to
+milestone 7), the locked session and the display off (not tried), and the
+cause of the GPU memory that does not come back after the restore (9 MB
+less than visible, so not a cost).
