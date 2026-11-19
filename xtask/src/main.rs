@@ -81,12 +81,13 @@ tasks:
       minimized: memory and GPU memory while minimized, after output while
       minimized and after restoring; no frames while minimized, restore
       < 50 ms.
-  screenshot [--theme dark|light] [--no-build] [--exe <path>]
-      Capture the theme sample in each theme (default: both, switched live
-      through config.toml, plus a switch while minimized) into
-      target\\screenshots\\<theme>-<scale>.bmp.
-  theme-sample
-      Internal: the shell used by screenshot.
+  screenshot [--theme dark|light] [--sample themes|glyphs]
+             [--line-height <x>] [--no-build] [--exe <path>]
+      Capture a sample in each theme (default: both, switched live through
+      config.toml, plus a switch while minimized) into
+      target\\screenshots\\[glyphs-]<theme>[-lh<x>]-<scale>.bmp.
+  theme-sample, glyph-sample
+      Internal: the shells used by screenshot.
   emit-corpus <dir> <lines>
       Internal: the shell used by the scrollback scenario.
   bench-shell <dir>
@@ -989,6 +990,7 @@ fn main() -> ExitCode {
         Some("bench-shell") => bench_shell(&args[1..]).map(|()| true),
         Some("screenshot") => screenshot::screenshot(&args[1..]),
         Some("theme-sample") => screenshot::theme_sample().map(|()| true),
+        Some("glyph-sample") => screenshot::glyph_sample().map(|()| true),
         _ => {
             eprint!("{USAGE}");
             return ExitCode::from(2);

@@ -1,7 +1,8 @@
-//! `theme-sample` and `screenshot`: a fixed screen for reviewing the
-//! themes, and captures of it in each theme.
+//! `theme-sample`, `glyph-sample` and `screenshot`: fixed screens for
+//! reviewing the themes and the procedural glyphs, and captures of them in
+//! each theme.
 //!
-//! `screenshot` launches the terminal with `theme-sample` as its shell and
+//! `screenshot` launches the terminal with one of the samples as its shell and
 //! captures the client area with `PrintWindow(PW_RENDERFULLCONTENT)` (a GDI
 //! screen capture shows stale content for flip-model windows). Each theme
 //! after the first is switched to by rewriting `config.toml`, so the run
@@ -26,12 +27,21 @@ use windows::Win32::UI::WindowsAndMessaging::{IsIconic, PW_RENDERFULLCONTENT, SW
 /// Time for the frame after an event to reach the screen.
 const SETTLE: Duration = Duration::from_millis(400);
 
-/// The shell of `screenshot`: prints the sample, sets the title
+/// The shell of `screenshot`: prints the theme sample, sets the title
 /// `bench:sample` and stays alive until killed.
 pub fn theme_sample() -> Result<(), String> {
+    print_sample(sample)
+}
+
+/// Like `theme_sample`, with the glyph sample.
+pub fn glyph_sample() -> Result<(), String> {
+    print_sample(glyphs)
+}
+
+fn print_sample(f: fn(&mut String)) -> Result<(), String> {
     let mut out = open_console().map_err(|e| format!("open CONOUT$: {e}"))?;
     let mut s = String::with_capacity(16 * 1024);
-    sample(&mut s);
+    f(&mut s);
     out.write_all(s.as_bytes()).and_then(|()| out.flush()).map_err(|e| format!("write: {e}"))?;
     loop {
         std::thread::sleep(Duration::from_secs(3600));
@@ -60,7 +70,7 @@ fn sample(s: &mut String) {
     s.push_str(
         "normal \x1b[1mbold\x1b[0m \x1b[2mdim\x1b[0m \x1b[3mitalic\x1b[0m \x1b[1;3mbold italic\x1b[0m \
          \x1b[4munderline\x1b[0m \x1b[21mdouble\x1b[0m \x1b[4:3mcurly\x1b[0m \x1b[4:4mdotted\x1b[0m \
-         \x1b[4:5mdashed\x1b[0m \x1b[4;58;5;1mred underline\x1b[0m \x1b[9mstrike\x1b[0m \x1b[7minverse\x1b[0m\r\n",
+         \x1b[4:5mdashed\x1b[0m \x1b[4;58:5:1mred underline\x1b[0m \x1b[9mstrike\x1b[0m \x1b[7minverse\x1b[0m\r\n",
     );
     s.push_str("\x1b[1;31mbold red\x1b[0m \x1b[2;32mdim green\x1b[0m \x1b[3;34mitalic blue\x1b[0m \x1b[1;97mbold bright white\x1b[0m\r\n\r\n");
 
@@ -103,6 +113,80 @@ fn sample(s: &mut String) {
     s.push_str("PS C:\\Users\\dev> git st\x1b[97;2;3matus --short\x1b[0m\x1b[12D");
 }
 
+/// Box drawing, block elements, Powerline, DEC special graphics and the
+/// underline styles, laid out to show how neighboring cells join. Fits 29
+/// rows of 128 columns (the screenshot window at line height 1.5).
+fn glyphs(s: &mut String) {
+    use std::fmt::Write;
+    s.push_str("\x1b[H\x1b[2J\x1b[1mbrizna glyph sample\x1b[0m\r\n");
+    // Every box char three times, so the horizontal joins show; a blank
+    // row between rows keeps their vertical lines apart.
+    for row in 0..4 {
+        for i in 0..32 {
+            let c = char::from_u32(0x2500 + row * 32 + i).unwrap();
+            let _ = write!(s, "{c}{c}{c} ");
+        }
+        s.push_str("\r\n\r\n");
+    }
+    // Tables: light, heavy, double, rounded, double in single, single in
+    // double, heavy in light, dashes and diagonals.
+    const TABLES: [[&str; 9]; 5] = [
+        ["┌──┬──┐", "┏━━┳━━┓", "╔══╦══╗", "╭──┬──╮", "╒══╤══╕", "╓──╥──╖", "┍━━┯━━┑", "┌┄┄┈┈┐", "╱╲╱╲"],
+        ["│  │  │", "┃  ┃  ┃", "║  ║  ║", "│  │  │", "│  │  │", "║  ║  ║", "│  │  │", "┆    ┊", "╲╱╲╱"],
+        ["├──┼──┤", "┣━━╋━━┫", "╠══╬══╣", "├──┼──┤", "╞══╪══╡", "╟──╫──╢", "┝━━┿━━┥", "┇    ┋", "╳╳╳╳"],
+        ["│  │  │", "┃  ┃  ┃", "║  ║  ║", "│  │  │", "│  │  │", "║  ║  ║", "│  │  │", "╎    ╏", "╱╲╱╲"],
+        ["└──┴──┘", "┗━━┻━━┛", "╚══╩══╝", "╰──┴──╯", "╘══╧══╛", "╙──╨──╜", "┕━━┷━━┙", "└╌╌╍╍┘", "╲╱╲╱"],
+    ];
+    for row in TABLES {
+        s.push_str("  ");
+        for t in row {
+            let _ = write!(s, "{t}   ");
+        }
+        s.push_str("\r\n");
+    }
+    // Every block element three times, then blocks stacked on two rows so
+    // the vertical joins show, and the shades over colors.
+    for i in 0..32 {
+        let c = char::from_u32(0x2580 + i).unwrap();
+        let _ = write!(s, "{c}{c}{c} ");
+    }
+    s.push_str("\r\n");
+    for top in [true, false] {
+        let (quad, eighths) = if top { ("▛▜", "▁▂▃▄▅▆▇█") } else { ("▙▟", "█▇▆▅▄▃▂▁") };
+        let _ = write!(
+            s,
+            "  ██████  ▐▌▐▌  {quad}{quad}  {eighths}  \x1b[34m░▒▓█\x1b[0m  \x1b[33;44m░▒▓\x1b[0m  \x1b[97;41m▀▄▀▄\x1b[0m\r\n"
+        );
+    }
+    // Powerline: a prompt from the left, a status from the right.
+    s.push_str(
+        "  \x1b[30;44m user \x1b[34;42m\u{e0b0}\x1b[30;42m ~/src \x1b[32;43m\u{e0b0}\x1b[30;43m main \u{e0b1} +2 \x1b[0;33m\u{e0b0}\x1b[0m   \
+         \x1b[35m\u{e0b2}\x1b[30;45m 12:00 \u{e0b3} ok \x1b[36;45m\u{e0b2}\x1b[30;46m pwsh \x1b[0m   \
+         \x1b[32m\u{e0b6}\x1b[30;42m round \x1b[0;32m\u{e0b4}\x1b[0m  \u{e0b7} thin \u{e0b5}\r\n",
+    );
+    // DEC special graphics, with the scan lines o p q r s.
+    s.push_str("  \x1b(0lqqqqqqk   oooo pppp qqqq rrrr ssss   opqrsrqpo\x1b(B\r\n");
+    s.push_str("  \x1b(0x\x1b(B scan \x1b(0x\x1b(B   ⎺⎺⎺⎺ ⎻⎻⎻⎻ ──── ⎼⎼⎼⎼ ⎽⎽⎽⎽\r\n");
+    s.push_str("  \x1b(0mqqqqqqj\x1b(B\r\n");
+    // Underline styles: default color, indexed, RGB, inverted, dimmed, on
+    // a wide char. SGR 58 goes in the colon form: conhost forwards
+    // `58:5:n` and `58:2::r:g:b`, but splits `58;5;n` into other SGRs.
+    let styles = "\x1b[4msingle\x1b[24m \x1b[21mdouble\x1b[24m \x1b[4:3mcurly\x1b[24m \x1b[4:4mdotted\x1b[24m \x1b[4:5mdashed\x1b[24m";
+    for (label, sgr) in [
+        ("default", "0"),
+        ("58:5:1", "0;58:5:1"),
+        ("58:2 rgb", "0;58:2::80:200:255"),
+        ("inverse", "0;7"),
+        ("inv + 58", "0;7;58:5:3"),
+        ("dim", "0;2"),
+    ] {
+        let _ = write!(s, "  {label:<9}\x1b[{sgr}m{styles}\x1b[0m  \x1b[{sgr};4:3m漢字\x1b[0m\r\n");
+    }
+    s.push_str("\x1b]0;bench:sample\x07");
+    // A block cursor on a curly underline.
+    s.push_str("  PS> git \x1b[4:3;58:5:1mstauts\x1b[0m\x1b[4D\x1b[2 q");
+}
+
 fn theme_named(name: &str) -> Option<&'static Theme> {
     match name {
         "dark" => Some(&DARK),
@@ -111,14 +195,33 @@ fn theme_named(name: &str) -> Option<&'static Theme> {
     }
 }
 
+/// What `screenshot` captures.
+struct Shot {
+    /// The xtask subcommand used as the shell.
+    shell: &'static str,
+    /// Prefix of the capture names.
+    prefix: &'static str,
+    /// `font.line_height`, when not the default.
+    line_height: Option<f32>,
+}
+
+impl Shot {
+    fn file(&self, name: &str, scale: u32) -> String {
+        let lh = self.line_height.map(|l| format!("-lh{l}")).unwrap_or_default();
+        format!("{}{name}{lh}-{scale}.bmp", self.prefix)
+    }
+}
+
 /// Writes `config.toml` under a temporary name and renames it, as editors
 /// do, so the terminal never reads half a file.
-fn write_config(dir: &Path, theme: &str) -> Result<(), String> {
+fn write_config(dir: &Path, theme: &str, shot: &Shot) -> Result<(), String> {
     let me = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
+    let font = shot.line_height.map(|l| format!("[font]\nline_height = {l}\n\n")).unwrap_or_default();
     // `theme` is a top-level key, so it goes before any table.
     let config = format!(
-        "theme = '{theme}'\n\n[window]\nwidth = 1400\nheight = 800\n\n[shell]\nprogram = '{}'\nargs = ['theme-sample']\n",
-        me.display()
+        "theme = '{theme}'\n\n{font}[window]\nwidth = 1400\nheight = 800\n\n[shell]\nprogram = '{}'\nargs = ['{}']\n",
+        me.display(),
+        shot.shell
     );
     let tmp = dir.join("brizna").join("config.toml.tmp");
     std::fs::write(&tmp, config).map_err(|e| format!("write config: {e}"))?;
@@ -127,6 +230,7 @@ fn write_config(dir: &Path, theme: &str) -> Result<(), String> {
 
 pub fn screenshot(args: &[String]) -> Result<bool, String> {
     let mut themes = vec!["dark", "light"];
+    let mut shot = Shot { shell: "theme-sample", prefix: "", line_height: None };
     let mut opts =
         Opts { build: true, settle: 0, exe: None, budget: None, scenario: Scenario::Idle, lines: 0 };
     let mut it = args.iter();
@@ -135,6 +239,15 @@ pub fn screenshot(args: &[String]) -> Result<bool, String> {
             "--theme" => {
                 let t = it.next().map(String::as_str).filter(|t| theme_named(t).is_some());
                 themes = vec![t.ok_or("--theme needs dark or light")?];
+            }
+            "--sample" => match it.next().map(String::as_str) {
+                Some("themes") => (shot.shell, shot.prefix) = ("theme-sample", ""),
+                Some("glyphs") => (shot.shell, shot.prefix) = ("glyph-sample", "glyphs-"),
+                _ => return Err("--sample needs themes or glyphs".into()),
+            },
+            "--line-height" => {
+                let l = it.next().and_then(|l| l.parse::<f32>().ok()).filter(|l| (1.0..=2.5).contains(l));
+                shot.line_height = Some(l.ok_or("--line-height needs a number from 1 to 2.5")?);
             }
             "--no-build" => opts.build = false,
             "--exe" => opts.exe = Some(it.next().ok_or("--exe needs a path")?.into()),
@@ -145,7 +258,7 @@ pub fn screenshot(args: &[String]) -> Result<bool, String> {
     let dir = workspace_root().join("target").join("screenshots");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("brizna")).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    write_config(&dir, themes[0])?;
+    write_config(&dir, themes[0], &shot)?;
 
     let mut t = Launched::spawn(&exe, &[("APPDATA", &dir)])?;
     // The title can come before the first frame's log line.
@@ -168,7 +281,7 @@ pub fn screenshot(args: &[String]) -> Result<bool, String> {
     let mut ok = true;
     for (i, &name) in themes.iter().enumerate() {
         if i > 0 {
-            write_config(&dir, name)?;
+            write_config(&dir, name, &shot)?;
             if t.wait_line(&format!("bench op=theme name={name}"), Duration::from_secs(10))?.is_none() {
                 println!("  {name}: the config reload did not switch the theme  FAIL");
                 ok = false;
@@ -176,7 +289,7 @@ pub fn screenshot(args: &[String]) -> Result<bool, String> {
             }
             std::thread::sleep(SETTLE);
         }
-        ok &= capture_checked(hwnd, &dir.join(format!("{name}-{scale}.bmp")), name)?;
+        ok &= capture_checked(hwnd, &dir.join(shot.file(name, scale)), name)?;
     }
 
     if themes.len() > 1 {
@@ -185,7 +298,7 @@ pub fn screenshot(args: &[String]) -> Result<bool, String> {
         if t.wait_line("bench op=minimized", Duration::from_secs(10))?.is_none() {
             return Err("the terminal did not see the minimize".into());
         }
-        write_config(&dir, "dark")?;
+        write_config(&dir, "dark", &shot)?;
         let switched = t.wait_line("bench op=theme name=dark", Duration::from_secs(10))?.is_some();
         if !unsafe { IsIconic(hwnd) }.as_bool() {
             return Err("the window was restored before the scenario restored it".into());
@@ -194,7 +307,7 @@ pub fn screenshot(args: &[String]) -> Result<bool, String> {
         let restored = t.wait_line("bench op=restored ", Duration::from_secs(10))?.is_some();
         std::thread::sleep(SETTLE);
         if switched && restored {
-            ok &= capture_checked(hwnd, &dir.join(format!("dark-restored-{scale}.bmp")), "dark")?;
+            ok &= capture_checked(hwnd, &dir.join(shot.file("dark-restored", scale)), "dark")?;
         } else {
             println!("  minimized switch: theme switched {switched}, restored {restored}  FAIL");
             ok = false;
