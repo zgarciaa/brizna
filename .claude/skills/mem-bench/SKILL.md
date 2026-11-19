@@ -17,7 +17,19 @@ cargo xtask mem-bench --settle 8      # wait longer for the shell to go idle
 cargo xtask mem-bench --exe <path>    # measure another terminal for comparison
 cargo xtask mem-bench --scenario scrollback            # 100k-line scrollback budget
 cargo xtask mem-bench --scenario scrollback --lines 20000
+cargo xtask mem-bench --scenario tabs                  # per tab / per pane, returned on close
+cargo xtask mem-bench --scenario minimized             # visible vs minimized vs restored
 ```
+
+The `tabs` and `minimized` scenarios use `xtask bench-shell` as the shell
+(config under `target\mem-bench\<scenario>`) and drive it through command
+files. `tabs` opens 4 tabs and 4 panes with `bench:tab-new#n` /
+`bench:split#n` titles (unique: ConPTY drops a repeated title), waits for the
+app's `bench op=<op>` ack after each, then closes all 8 with `bench:close#n`.
+Until real tabs land (Phase 2 milestones 8 and 10) these open headless
+sessions. `minimized` minimizes the window with `ShowWindow`, prints a
+screen while minimized and restores it. Design: `docs/phase-2.md`
+(*Measurement*).
 
 The `scrollback` scenario points `APPDATA` at `target\mem-bench\scrollback`,
 whose `config.toml` makes `xtask emit-corpus` the shell. It measures idle
@@ -41,6 +53,8 @@ budget was exceeded.
 |---|---|
 | 1 window, 1 tab, idle | < 35 MB |
 | Each extra tab | < 3 MB |
+| Each extra split pane | < 3 MB |
+| After closing tabs and panes | within 1 MB of idle |
 | 100k scrollback lines × 120 cols | < 15 MB |
 
 - Only the terminal process counts against the budget; children are reported
@@ -54,7 +68,10 @@ budget was exceeded.
 
 For `scrollback`, also give the delta over idle, B/line, the line count the
 terminal reports (expect `lines - (rows - 1)`) and whether a clear returned
-the memory.
+the memory. For `tabs`, give the per-step deltas, per tab, per pane and the
+residue after closing. For `minimized`, give all four samples and the drop.
+A child named like an unrelated tool (e.g. `vctip.exe`) is a reused parent
+PID, not the terminal's.
 
 Always give: Private Bytes, Working Set, first-frame time, children's totals,
 pass/fail per budget line, and the delta against the previous measurement if

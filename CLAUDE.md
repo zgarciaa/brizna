@@ -46,6 +46,8 @@ cargo build --release           # LTO fat, panic=abort, target-cpu=native
 cargo test --workspace          # unit tests (term, pty, theme, config, ...)
 cargo xtask mem-bench           # release build + RAM measurement vs budget
 cargo xtask mem-bench --scenario scrollback   # 100k-line scrollback budget
+cargo xtask mem-bench --scenario tabs         # per-tab / per-pane cost, returned on close
+cargo xtask mem-bench --scenario minimized    # memory while minimized
 cargo clippy --workspace --all-targets
 cargo build --release --features alloc-count   # logs frames that allocate on the UI thread
 ```
