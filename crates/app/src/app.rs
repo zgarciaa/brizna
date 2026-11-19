@@ -6,11 +6,12 @@ use crate::input::{Mods, encode_key, encode_paste, encode_win32, is_modifier};
 use crate::mouse::{self, Action, Button};
 use crate::session::Session;
 use crate::snapshot;
+use crate::system_theme;
 use crate::win32key::{self, LastKeyMsg};
-use brizna_config::{Config, GpuPreference as CfgGpu};
+use brizna_config::{Config, GpuPreference as CfgGpu, ThemeChoice};
 use brizna_render::{CellMetrics, D3D11Renderer, Frame, GpuPreference, Presented, RenderError, Renderer};
 use brizna_term::{MouseMode, SelectionKind, Side, Term};
-use brizna_theme::{DARK, Theme};
+use brizna_theme::{DARK, LIGHT, Theme};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{FILETIME, HWND};
@@ -32,6 +33,8 @@ pub enum UserEvent {
     ChildExited(u32),
     /// `config.toml` changed: the reparsed config, or why it is invalid.
     ConfigChanged(Result<Config, String>),
+    /// The Windows app mode may have changed (`theme = "system"`).
+    SystemTheme,
 }
 
 struct Running {
@@ -234,6 +237,20 @@ fn clamp_row(run: &Running, row: isize) -> usize {
     row.clamp(0, run.rows as isize - 1) as usize
 }
 
+fn resolve_theme(choice: ThemeChoice) -> &'static Theme {
+    let light = match choice {
+        ThemeChoice::Dark => false,
+        ThemeChoice::Light => true,
+        ThemeChoice::System => system_theme::apps_use_light(),
+    };
+    if light { &LIGHT } else { &DARK }
+}
+
+/// The native frame's theme. Always a forced one: see `system_theme`.
+fn winit_theme(t: &Theme) -> winit::window::Theme {
+    if t.dark { winit::window::Theme::Dark } else { winit::window::Theme::Light }
+}
+
 fn gpu_pref(g: CfgGpu) -> GpuPreference {
     match g {
         CfgGpu::LowPower => GpuPreference::LowPower,
@@ -296,7 +313,7 @@ impl App {
             .with_title("brizna")
             .with_inner_size(LogicalSize::new(self.cfg.window.width, self.cfg.window.height))
             .with_visible(false)
-            .with_theme(Some(winit::window::Theme::Dark));
+            .with_theme(Some(winit_theme(self.theme)));
         let bench = self.bench;
         let t0 = self.start;
         let mark = |what: &str| {
@@ -308,6 +325,7 @@ impl App {
         let window = el.create_window(attrs).map_err(|e| format!("create window: {e}"))?;
         mark("window created");
         let hwnd = hwnd_of(&window).ok_or("no Win32 window handle")?;
+        system_theme::watch(hwnd, self.proxy.clone());
         let scale = window.scale_factor();
         let size = window.inner_size();
         let px = self.font_px(scale);
@@ -596,7 +614,11 @@ impl App {
         let font = new.font != old.font;
         let padding = new.window.padding != old.window.padding;
         let scrollback = new.scrollback.lines != old.scrollback.lines;
+        let theme = new.theme != old.theme;
         self.cfg = new;
+        if theme {
+            self.apply_theme();
+        }
         let Some(run) = self.run.as_ref() else { return };
         if scrollback {
             run.session.term.lock().set_scrollback_lines(self.cfg.scrollback.lines);
@@ -608,6 +630,26 @@ impl App {
             run.session.term.lock().mark_all_dirty();
             run.window.request_redraw();
         }
+    }
+
+    /// Switches to the theme the config asks for now (for `system`, the
+    /// current Windows app mode). The snapshot resolves colors per dirty
+    /// row, so marking everything dirty recolors the screen; a minimized
+    /// window only stores it, since the restore marks everything dirty.
+    fn apply_theme(&mut self) {
+        let theme = resolve_theme(self.cfg.theme);
+        // Compared by name: each use of a `const` may be a different address.
+        if theme.name == self.theme.name {
+            return;
+        }
+        self.theme = theme;
+        if self.bench {
+            eprintln!("bench op=theme name={}", theme.name);
+        }
+        let Some(run) = self.run.as_ref() else { return };
+        run.window.set_theme(Some(winit_theme(theme)));
+        run.session.term.lock().mark_all_dirty();
+        run.window.request_redraw();
     }
 
     /// Logs a config message unless it is the one logged last (empty: no
@@ -1008,6 +1050,14 @@ impl ApplicationHandler<UserEvent> for App {
                 el.exit();
             }
             UserEvent::ConfigChanged(Ok(cfg)) => self.apply_config(cfg),
+            UserEvent::SystemTheme => {
+                if self.bench {
+                    eprintln!("bench op=system-theme light={}", system_theme::apps_use_light());
+                }
+                if self.cfg.theme == ThemeChoice::System {
+                    self.apply_theme();
+                }
+            }
             // Keep the running config until the file is valid again.
             UserEvent::ConfigChanged(Err(e)) => {
                 self.report_config(format!("config error (keeping the previous config): {e}"));
@@ -1030,8 +1080,8 @@ pub fn run(start: Instant) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     config_watch::spawn(event_loop.create_proxy());
     let mut app = App {
+        theme: resolve_theme(cfg.theme),
         cfg,
-        theme: &DARK,
         proxy: event_loop.create_proxy(),
         run: None,
         modifiers: ModifiersState::empty(),
