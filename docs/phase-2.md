@@ -177,21 +177,122 @@ window asks winit for a dark native title bar.
   monospaced, so layout is a multiply; titles are cut with an ellipsis on the
   CPU.
 
-### Procedural glyphs
+### Procedural glyphs and underline styles
+Milestone 5. Today box drawing, block elements and Powerline come from
+Hack's glyphs, which are drawn for its own ascent + descent (1.164 em):
+with the default `line_height` of 1.2, and more so up to 2.5, vertical
+lines and blocks stop short of the next row. The scan lines U+23BA–23BD
+that DEC special graphics maps `o p r s` to (vttest menu 3) are missing
+from Hack. Curly, dotted and dashed underlines are drawn as a single one
+(`snapshot.rs` folds them into `UNDERLINE`), and SGR 58 is parsed into
+`Style::underline_color` but never drawn: every decoration takes the
+foreground. `brizna-term` needs no change.
+
 - `crates/render/src/sprite.rs` draws alpha masks on the CPU at the exact
-  cell size and caches them in the atlas like glyphs: box drawing
-  U+2500–257F (light, heavy, double, dashes, anti-aliased arcs, diagonals),
-  block elements U+2580–259F, Powerline U+E0B0–E0B7 and the scan lines
-  U+23BA–23BD (missing from Hack, one of the vttest menu 3 failures). They
-  take precedence over Hack's own glyphs. Light lines are
-  `underline_thickness` thick, heavy ones twice that, centered on the pixel
-  grid so neighbors join without seams at any size.
-- Underline styles: curly, dotted and dashed are sprites one cell wide, and
-  SGR 58 colors them. `FrameCell` gains `ul: u32` (16 → 20 B, active pane
-  only) and the flags `CURLY`, `DOTTED`, `DASHED`; the snapshot resolves
-  `underline_color` (default: the foreground).
-- Tests: every line sprite's edge pixels match its neighbors' at the joins,
-  shades cover 25/50/75 %, at several cell sizes.
+  cell size, into a scratch `Vec<u8>` owned by the renderer (it grows to
+  one cell on the first miss and is reused). `sprite::covers(ch)` is a
+  range check. A covered char takes precedence over Hack's glyph and goes
+  into the same R8 atlas through `glyph()`, under a reserved font slot
+  `SPRITE` (8; Hack is 0–3, milestone 6's UI text 4–7). Bold and italic
+  are ignored, so a sprite is never slanted and joins its neighbors in any
+  style. `set_font` already clears the cache, so a DPI or font change
+  redraws the sprites at the new cell size, and `trim()`'s atlas reset
+  drops them like any glyph.
+- A sprite's `GlyphEntry` places it like a glyph: `left = 0`, `top` =
+  baseline minus its top row. A cell-sized sprite is one atlas entry of
+  `w × h` (~11×20 px at 100 %). All of them (~175) fit in about 45 KB of
+  the 512² atlas.
+- Coverage:
+  - Box drawing U+2500–257F. Each char comes from a `const` table of four
+    arms (up, right, down, left), each `None | Light | Heavy | Double`,
+    plus the special cases: dashes (U+2504–250B, 254C–254F), arcs
+    (U+256D–2570) and diagonals (U+2571–2573).
+  - Block elements U+2580–259F.
+  - Powerline U+E0B0–E0B7: solid and thin triangles and half circles.
+    The icons U+E0A0–E0A3 stay Hack's.
+  - Scan lines U+23BA–23BD.
+- Geometry, chosen so that cells join without seams at any size:
+  - A light line is `underline_thickness` px thick and a heavy one twice
+    that. A line of thickness `t` starts at `floor((w − t) / 2)` (or the
+    same with `h`), so every cell puts it on the same pixels and light
+    and heavy arms share a center within half a pixel.
+  - A double line is two light lines with one light thickness between
+    them. At a junction the inner lines stop at the crossing arm's inner
+    line and the outer ones at its outer line.
+  - Dashes split the gaps evenly, with half a gap at each edge, so a run
+    of dashed cells keeps one rhythm.
+  - Arcs have a radius of half the shorter side and meet the edge
+    midpoints.
+  - Axis-aligned parts are whole-pixel rects with no anti-aliasing.
+    Arcs, diagonals, triangles and half circles get coverage from the
+    distance to the edge (1 px of anti-aliasing, no supersampling).
+  - Eighth blocks use `round(h · n / 8)` (or the same with `w`), so
+    complementary blocks (▀ ▄, ▌ ▐) cover the cell exactly once.
+    Quadrants split at `round(w / 2)` and `round(h / 2)`. Shades
+    U+2591–2593 are a uniform alpha of 25, 50 and 75 %, not a dither.
+  - Scan line `k` (1, 3, 7, 9, as in xterm's 9-scan-line cell) sits at
+    `round((h − t) · (k − 1) / 8)`, so ─ falls on scan 5 and ⎺ / ⎽ touch
+    the top and bottom edges.
+- New instance kind `SPRITE` (2). The pixel shader reads the atlas as for
+  `GLYPH` but skips the `text_contrast` boost, so the shades and the
+  anti-aliased edges keep their exact coverage. A block cursor over a
+  sprite recolors it like a glyph. The instance stays 32 B in this
+  milestone (milestone 6 takes it to 40 B).
+- Underline styles:
+  - `cell_flags` gains `CURLY`, `DOTTED` and `DASHED` (bits 7–9).
+    `FrameCell` gains `ul: u32`, the underline color, and grows from 16 to
+    20 B (per cell of each drawn pane: +19.5 KB at 132×37).
+  - The snapshot sets the flag for each style and resolves `ul`.
+    `Color::Default` (SGR 59) gives the cell's final foreground, after
+    SGR 7, DECSCNM and dim. An explicit SGR 58 color is resolved through
+    the theme like `fg`; SGR 7 and DECSCNM do not swap it, and dim lowers
+    its alpha as it does the text's. Strikethrough keeps the foreground.
+  - Single and double underlines stay rects, now in `ul`. Curly, dotted
+    and dashed are one-cell sprites keyed by pseudo-codepoints above
+    Unicode (`0x11_0000 + style`, so they cannot collide with a char)
+    under `SPRITE`, drawn at `underline_pos` in `ul`. A wide cell draws
+    two of them.
+    - Dotted: square `t × t` dots in `max(1, round(w / 2t))` evenly
+      spaced slots.
+    - Dashed: one centered dash of `round(w / 2)`.
+    - Curly: one sine period per cell that starts and ends on its
+      midline, with a peak-to-peak height of `max(3, 3t)`, stroked at `t`
+      with distance-based coverage. It moves up if it would leave the
+      cell.
+  - Under a block cursor every decoration takes the cursor's text color,
+    as today.
+- Tests (`sprite.rs`, at cell sizes 8×16, 9×19, 10×20, 11×26, 13×31 and
+  17×41, so odd and even widths and heights are covered):
+  - For every pair of box chars whose arms meet, the touching edge columns
+    or rows match pixel for pixel. Every arm reaches its edge with the
+    thickness of its weight, and an edge without an arm is empty.
+  - Shades average 25/50/75 % within 1/255. Complementary eighths and
+    halves cover every pixel exactly once. The scan lines sit at their
+    rows and ─ on scan 5. Powerline solids cover their full flat edge,
+    so they meet a segment's background.
+  - Dotted and dashed are periodic across a join. The two ends of the
+    curly sprite meet within 1 px.
+  - `snapshot.rs` gets a test through a `Term` fed the bytes for each SGR
+    case: 4:3/4:4/4:5 set their flags, 58 with an indexed and an RGB
+    color, 59, SGR 7 leaving an explicit color alone, dim.
+- Review sample: `cargo xtask glyph-sample` prints a fixed screen:
+  - The 128 box chars in a grid, each repeated three times so the joins
+    show.
+  - Tables drawn in light, heavy, double, mixed and rounded lines, and
+    the dashes.
+  - The block elements tiled, and the shades over a colored background.
+  - A Powerline prompt with three colored segments.
+  - `ESC ( 0` with `lqqk` / `x  x` / `mqqj` and `opqrs` (the scan lines).
+  - Every underline style in the default color, an indexed color and an
+    RGB one, also inverted, dimmed and under the cursor.
+
+  `cargo xtask screenshot --sample glyphs` uses it instead of
+  `theme-sample` and writes `target\screenshots\glyphs-<theme>-<scale>.bmp`.
+  The theme captures keep their names.
+- Memory and allocations: the sprite tables are `const`. The scratch
+  buffer holds one cell, and sprites are drawn only on a cache miss, so a
+  steady-state frame allocates nothing. Idle Private Bytes must stay at
+  9.1 MB (the larger `FrameCell` adds ~20 KB at 1400×800).
 
 ### Font fallback
 - When no Hack face has a codepoint and no sprite covers it, the families in
@@ -435,7 +536,17 @@ The roadmap budget stays. Proposed additions:
    are reviewed and recorded in *Results*, idle Private Bytes unchanged.
    **Done 2026-11-19** (see *Results*; a real change of the Windows app
    mode is still to be tried by hand).
-5. Procedural glyphs, underline styles and underline color.
+5. Procedural glyphs (box drawing, block elements, Powerline, scan
+   lines), curly, dotted and dashed underlines, SGR 58 color, `xtask
+   glyph-sample` and `screenshot --sample glyphs`. Done when: the sprite
+   and snapshot tests pass; the glyph sample's captures in both themes
+   at the current scale show no gaps or seams between box and block
+   cells at the default line height and at 1.5, Powerline segments meet
+   their backgrounds, the four underline styles are distinct and take
+   the SGR 58 color, and a before/after pair (Hack vs sprites) is
+   recorded in *Results*; vttest menu 3 shows the scan lines (♦ and the
+   control pictures wait for milestone 13); 0 allocations per frame with
+   `alloc-count` on the glyph sample; idle Private Bytes unchanged.
 6. Renderer split into `Gpu` / `Surface`, scene with per-pane ranges, SDF
    kinds, UI text.
 7. Custom title bar, caption buttons, DWM attributes. With
