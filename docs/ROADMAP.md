@@ -1,8 +1,8 @@
 # brizna roadmap
 
-A native Windows terminal written in Rust with Warp's look (dark "phenomenon"
-theme, Hack font at 17 px, bar cursor, input editor at the bottom) and a hard
-focus on **performance and low RAM**.
+A native Windows terminal written in Rust with its own look (dark theme by
+default, Hack font at 17 px, bar cursor, input editor at the bottom) and a
+hard focus on **performance and low RAM**.
 
 ## RAM budget (a requirement, not a goal)
 
@@ -11,8 +11,10 @@ and each tab's shell are reported separately (every Windows terminal needs them)
 
 | Scenario | Target | Reference |
 |---|---|---|
-| 1 window, 1 tab, idle | **< 35 MB** | Warp: hundreds of MB · Windows Terminal: ~60–90 MB |
+| 1 window, 1 tab, idle | **< 35 MB** | Windows Terminal: ~60–90 MB |
 | Each extra tab (empty scrollback) | **< 3 MB** | |
+| Each extra split pane (proposed, Phase 2) | **< 3 MB** | |
+| Each extra window (proposed, Phase 2) | **< 8 MB** | confirmed when measured |
 | 100k scrollback lines × 120 cols (typical text) | **< 15 MB** | `alacritty_terminal` would use ~290 MB (24 B/cell) |
 | After closing tabs or `clear` | memory **is returned** | |
 
@@ -77,9 +79,11 @@ and each tab's shell are reported separately (every Windows terminal needs them)
   (OSC 52 write-only), mouse, win32-input-mode, config hot-reload.
   *Gate: reasonable vttest; 100k lines < 15 MB.* Design and results:
   [phase-1.md](phase-1.md).
-- **Phase 2 — Warp look:** custom title bar and tabs, sampled phenomenon theme,
-  SDF primitives, Warp metrics/padding, splits, freeing hidden-tab and
-  minimized resources, procedural box drawing.
+- **Phase 2 — Window, tabs and themes:** own dark (default) and light
+  themes, custom title bar, tabs with drag-reorder, splits, multiple windows,
+  SDF primitives, procedural box drawing, font fallback, scrollbar overlay,
+  freeing hidden-tab and minimized resources. Proposal:
+  [phase-2.md](phase-2.md).
 - **Phase 3 — Blocks + input editor:** injected shell integration (pwsh and
   bash/zsh for WSL) emitting OSC 133/OSC 7, `BlockList`, block cards, input
   editor (`ropey`), command palette, scrollback search.
@@ -99,7 +103,7 @@ and each tab's shell are reported separately (every Windows terminal needs them)
   Working Set (`GetProcessMemoryInfo`), fails above budget.
 - `cargo test`: cell packing, style dedup, VT behavior, reflow, OSC 133 → blocks.
 - `vttest` via WSL, `vtebench`, `dhat` (0 allocations per frame in steady state).
-- Side-by-side visual comparison with Warp.
+- Screenshot review of a fixed test script in each theme and scale.
 
 ## Status
 

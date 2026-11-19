@@ -1,6 +1,7 @@
 # brizna
 
-Native Windows terminal in Rust with Warp's look and a hard RAM budget.
+Native Windows terminal in Rust with its own look (dark theme by default) and
+a hard RAM budget.
 Roadmap, budget and design rationale: [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Hard rules
@@ -28,7 +29,7 @@ Roadmap, budget and design rationale: [docs/ROADMAP.md](docs/ROADMAP.md).
 | `crates/pty` | `brizna-pty` | ConPTY spawn/read/write/resize/exit notification |
 | `crates/term` | `brizna-term` | `Cell` (u64), `StyleTable`, grid, scrollback, VT (`vte::Perform`) |
 | `crates/render` | `brizna-render` | `Renderer` trait, D3D11 backend, glyph atlas, HLSL (`fxc` in `build.rs`) |
-| `crates/theme` | `brizna-theme` | color tokens, phenomenon theme, 256-color palette |
+| `crates/theme` | `brizna-theme` | color tokens, dark and light themes, 256-color palette |
 | `crates/config` | `brizna-config` | TOML config at `%APPDATA%\brizna\config.toml` |
 | `xtask` | `xtask` | `mem-bench` and other dev tasks |
 | `assets/fonts` | | embedded Hack TTFs (MIT/Bitstream, see `LICENSE-Hack.md`) |
@@ -60,7 +61,7 @@ under `C:\Program Files (x86)\Windows Kits\10\bin\<ver>\x64` or via `FXC`.
 - `Term` is shared as `Arc<parking_lot::FairMutex<Term>>`; the UI thread only
   holds the lock to copy damaged rows. Parsing never happens on the UI thread.
 - Colors cross crate boundaries as packed RGBA `u32` (`brizna_theme::Rgba`).
-- Theme values in `crates/theme` are provisional until sampled from Warp
-  (Phase 2).
+- Theme values in `crates/theme` are provisional until the own dark and
+  light themes land (Phase 2, milestone 4).
 - Git: this is a personal repo (`zgarciaa/brizna`, private). Commits use the
   repo-local identity; push over SSH. Create or manage the GitHub repo with `gh`.

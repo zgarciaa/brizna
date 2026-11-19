@@ -1,11 +1,12 @@
 # brizna
 
-A light, fast terminal for Windows, written in Rust, with Warp's look.
+A light, fast terminal for Windows, written in Rust, with a dark theme by
+default.
 
 - **Low RAM by design:** < 35 MB idle, < 3 MB per extra tab, 100k scrollback
   lines in < 15 MB ([budget](docs/ROADMAP.md#ram-budget-a-requirement-not-a-goal)).
 - Direct D3D11 renderer, own compact grid (8-byte cells), ConPTY.
-- Warp-style blocks and input editor (planned, Phase 3).
+- Blocks and input editor (planned, Phase 3).
 
 Status: **Phase 1 done** (own grid and VT): 9 MB private idle, 100k scrollback
 lines in +9.5 MB, vttest menus 1, 2, 3, 6 and 8 pass. See
