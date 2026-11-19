@@ -1100,6 +1100,13 @@ impl Scrollback {
         self.seg_rows = Vec::new();
     }
 
+    /// Frees the decoded copies of cold pages (a hidden or minimized
+    /// view). The next scroll into cold pages decodes them again.
+    pub fn release_cache(&mut self) {
+        self.cache = Vec::new();
+        self.cache_mru = 0;
+    }
+
     /// Bytes of live cells, as if every page were hot (for tests and
     /// `mem-bench`).
     pub fn cell_bytes(&self) -> usize {
@@ -1860,5 +1867,25 @@ mod tests {
         sb.clear();
         assert!(sb.cache.is_empty());
         assert!(sb.heap_bytes() < (POOL_MAX + 1) * PAGE_BYTES);
+    }
+
+    #[test]
+    fn release_cache_frees_decoded_pages_and_keeps_rows() {
+        let src = Src::new();
+        let mut sb = Scrollback::new(100_000, 100);
+        sb.hot_rows = 100;
+        for i in 0..3000 {
+            sb.push(&row(&format!("{i:0>100}"), 100), false, src.t());
+        }
+        assert_eq!(text(&mut sb, 5), format!("{:0>100}", 5));
+        assert_eq!(text(&mut sb, 1500), format!("{:0>100}", 1500));
+        let before = sb.heap_bytes();
+        sb.release_cache();
+        assert!(sb.cache.is_empty());
+        assert!(before - sb.heap_bytes() >= PAGE_BYTES);
+        assert_eq!(sb.len(), 3000);
+        // Decoded again on demand.
+        assert_eq!(text(&mut sb, 5), format!("{:0>100}", 5));
+        assert_eq!(text(&mut sb, 1500), format!("{:0>100}", 1500));
     }
 }

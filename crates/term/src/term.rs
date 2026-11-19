@@ -310,6 +310,13 @@ impl Term {
         self.s.full_damage = true;
     }
 
+    /// Frees memory that only speeds up drawing (the scrollback's decoded
+    /// pages) while nothing shows this terminal: a minimized window or a
+    /// hidden tab. Output keeps being parsed; nothing visible changes.
+    pub fn release_caches(&mut self) {
+        self.s.scrollback.release_cache();
+    }
+
     /// Changes the scrollback cap (config reload). The view stays on the
     /// same row unless it was evicted; a selection reaching evicted rows
     /// is dropped.
