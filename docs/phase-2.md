@@ -171,13 +171,74 @@ The terminal font stays the embedded Hack; no font is added.
 - Hidden tabs drop their panes' `Frame` and the scrollback decode cache
   (`Term::release_caches()`: two hot-page slots of 64 KiB); the grid stays.
   Showing a tab reallocates and marks everything dirty.
-- Minimized: nothing is drawn while minimized. Today a wakeup after `trim()`
-  draws again and recreates the instance buffer; the window now consumes no
-  frames until restored. When no window is visible the atlas goes back to
-  512² (glyphs come back on demand) and `IDXGIDevice3::Trim` runs.
-  `WindowEvent::Occluded` and `DXGI_STATUS_OCCLUDED` skip presenting.
+- Minimized and occluded windows draw nothing until they are visible again;
+  see the next section.
 - Closing a pane, tab or window returns all of it: threads joined, the
   pseudoconsole closed, `Term` and its page pool dropped.
+
+### Minimized and occluded windows
+Milestone 3. Today a minimized window calls `trim()` and then draws again on
+the next wakeup, which recreates the instance buffer and presents to a
+swapchain nobody sees (see the milestone 2 baseline).
+
+- A window is `Visible`, `Minimized` or `Occluded` (`Visibility` on
+  `Running`, on `WindowState` from milestone 12). Only `Visible` draws:
+  `RedrawRequested` in the other two states draws nothing, whatever asked
+  for it (a focus change, a config reload, the OS's `WM_PAINT`).
+- Minimizing arrives as `Resized(0×0)` (`WM_SIZE` with `SIZE_MINIMIZED`).
+  On entering `Minimized`:
+  - The pane's `Frame` cells are freed: `cells = Vec::new()` and
+    `cols = rows = 0` (`Frame::resize(0, 0)` would keep the capacity), so
+    the next snapshot refills every row. `Term::release_caches()` drops the
+    scrollback decode cache (`CACHE_PAGES` hot copies of 64 KiB). This is
+    the hidden-tab release of milestone 8, landing here first.
+  - `Renderer::trim()` keeps what it does today (the instance buffer and its
+    `Vec`, `ClearState`, `Flush`, `IDXGIDevice3::Trim`) and adds two steps.
+    The swapchain shrinks to 1×1 with `ResizeBuffers`: two 1400×800 BGRA
+    back buffers are ~9 MB of GPU memory at 100 %, ~20 MB at 150 %. An atlas
+    larger than 512² goes back to 512²: a new texture and SRV from
+    `create_atlas(&device, INITIAL_SIZE)` and an empty cache
+    (`GlyphCache::reset`, which also drops the map's capacity). A 512² atlas
+    keeps its glyphs, since freeing it gains nothing and restoring would
+    re-rasterize the screen.
+  - `bench op=minimized` is acked after all of this.
+- Restoring: the first non-zero `Resized` sets `Visible`, resizes the
+  swapchain back (the stored size is now 1×1, so the same-size check does
+  not skip it), marks everything dirty and requests one redraw. With
+  `BRIZNA_BENCH` the app logs `bench op=restored frame_ms=<n>`, the time
+  from that `Resized` to the end of the first `Present`: the cost of the
+  cold atlas and the reallocations.
+- Layout changes while hidden (DPI, or font and padding from a config
+  reload) only store the new values; `relayout` runs on restore. Today a
+  reload while minimized calls `on_resize` with the 0×0 size and trims
+  again.
+- Wakeups while hidden: the UI clears `wakeup_pending` only when it draws,
+  so a window that draws nothing would also miss titles (the taskbar button
+  and Alt+Tab show them), OSC 52 writes and `bench:` ops. A hidden wakeup
+  runs a *background tick* instead: a short lock to take the title, the
+  clipboard write and the bench stats, with no snapshot. The flag stays set
+  after a tick, so the reader sends nothing more; 250 ms later
+  (`ControlFlow::WaitUntil`, the earliest of this and the autoscroll
+  deadline) the UI clears the flag and then runs one more tick, so output
+  that arrives after the tick sends a new wakeup. Under constant output that
+  is at most 4 locks per second, and none when idle. Milestone 8 runs the
+  same tick for hidden tabs.
+- Occluded: winit 0.30 does not emit `WindowEvent::Occluded` on Windows (its
+  docs list Windows as unsupported), so the only signal is `Present`
+  returning `DXGI_STATUS_OCCLUDED`. That is a success code, which the
+  current `.ok()?` ignores. Microsoft documents that flip-model swapchains
+  do not get it, so this state may never be entered. The milestone still
+  handles the code because it is cheap: `Renderer::render` returns
+  `Presented::{Shown, Occluded}`. `Occluded` stops drawing but releases
+  nothing, because the window can come back at any moment. Every 500 ms
+  `Renderer::probe()` calls `Present(0, DXGI_PRESENT_TEST)`, which draws
+  nothing. `S_OK`, `Focused(true)`, a non-zero `Resized` or any input sets
+  `Visible`, marks everything dirty and redraws. *Results* records which
+  cases report occlusion on this machine (minimized, another virtual
+  desktop, a locked session, the display off). If none does, nothing is
+  gained. A window on another virtual desktop would then need
+  `DWMWA_CLOAKED` (milestone 7 adds `Win32_Graphics_Dwm`); that is left
+  open.
 
 ### Measurement
 - `cargo xtask mem-bench --scenario tabs | minimized`. Both write a
@@ -211,6 +272,13 @@ The terminal font stays the embedded Hack; no font is added.
   minimized, `SW_RESTORE`; a stable sample at each step. No title sync point
   after the minimize: from milestone 3 a minimized window draws nothing.
   No budget yet; it reports the drop against visible.
+- From milestone 3, `minimized` also reports the GPU memory of the process.
+  The baseline shows that the swapchain and the atlas are not part of its
+  Private Bytes. The xtask reads the PDH counters
+  `\GPU Process Memory(pid_<pid>_*)\Dedicated Usage` and `Shared Usage`,
+  summed over adapters (`Win32_System_Performance`, xtask only; the counter
+  names are checked when it lands). It also waits for
+  `bench op=restored frame_ms=<n>` after `SW_RESTORE` and prints that time.
 - A scenario that fails midway still kills the terminal and its children.
 
 ### Keybindings
@@ -244,7 +312,16 @@ The roadmap budget stays. Proposed additions:
    `BRIZNA_BENCH`, like the existing `bench:` sync points);
    `--scenario minimized` minimizes the window (EnumWindows + ShowWindow)
    and samples. Record the minimized baseline.
-3. Minimized and occluded windows: no drawing, trim, atlas reset.
+3. Minimized and occluded windows: no drawing, background tick for
+   titles, frame and decode cache released, swapchain shrunk, atlas reset,
+   GPU memory in `--scenario minimized`. Done when: 0 frames and 0 % CPU
+   while minimized under constant output, the taskbar title follows the
+   shell while minimized, GPU memory drops by at least the back buffers,
+   restore to first frame < 50 ms, Private Bytes not above the baseline.
+   Checklist: the taskbar thumbnail and Alt+Tab preview of a minimized
+   window still show its content, and restoring shows no flash or wrong
+   size (if the 1×1 swapchain breaks either, it is dropped and the rest
+   stays).
 4. Dark and light themes, chrome tokens, contrast tests, `theme` config
    with hot-reload; the provisional theme removed.
 5. Procedural glyphs, underline styles and underline color.
