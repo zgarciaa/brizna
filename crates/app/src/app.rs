@@ -38,6 +38,10 @@ struct Running {
     hwnd: HWND,
     renderer: D3D11Renderer,
     session: Session,
+    /// `mem-bench` only: sessions opened by `bench:tab-new` / `bench:split`
+    /// titles and never drawn, so the tabs scenario can measure the non-UI
+    /// cost of a tab before tabs exist. Real tabs and panes replace them.
+    extra: Vec<Session>,
     frame: Frame,
     scale: f64,
     cols: usize,
@@ -154,6 +158,32 @@ fn hwnd_of(window: &Window) -> Option<HWND> {
     }
 }
 
+/// `mem-bench` tabs scenario: `bench:tab-new` and `bench:split` open a
+/// headless session at the window's grid size, `bench:close` drops the
+/// newest one (never the driver's). Acked with `bench op=<op> panes=<n>`.
+/// A `#<n>` suffix is ignored: ConPTY only forwards a title that changed,
+/// so repeated operations need distinct titles. Dropping a `Session`
+/// closes its pseudoconsole after unregistering the exit wait, so it never
+/// sends `ChildExited`.
+fn bench_op(run: &mut Running, cfg: &Config, proxy: &EventLoopProxy<UserEvent>, title: &str) {
+    let op = title.strip_prefix("bench:").map(|t| t.split_once('#').map_or(t, |(op, _)| op));
+    let op = match op {
+        Some(op @ ("tab-new" | "split")) => {
+            match Session::spawn(cfg, run.cols, run.rows, proxy.clone()) {
+                Ok(s) => run.extra.push(s),
+                Err(e) => eprintln!("bench {op}: start shell: {e}"),
+            }
+            op
+        }
+        Some(op @ "close") => {
+            run.extra.pop();
+            op
+        }
+        _ => return,
+    };
+    eprintln!("bench op={op} panes={}", 1 + run.extra.len());
+}
+
 impl App {
     fn font_px(&self, scale: f64) -> f32 {
         self.cfg.font.size * scale as f32
@@ -204,7 +234,7 @@ impl App {
         let session = session.map_err(|e| format!("start shell: {e}"))?;
         let pad = self.padding_px(scale);
         let frame = Frame { padding: [pad, pad], ..Default::default() };
-        self.run = Some(Running { window, hwnd, renderer, session, frame, scale, cols, rows });
+        self.run = Some(Running { window, hwnd, renderer, session, extra: Vec::new(), frame, scale, cols, rows });
         self.draw(el);
         Ok(())
     }
@@ -241,6 +271,7 @@ impl App {
         if let Some(t) = title {
             if let Some((cols, lines, bytes)) = stats {
                 eprintln!("bench title={t} cols={cols} scrollback_lines={lines} scrollback_heap_bytes={bytes}");
+                bench_op(run, &self.cfg, &self.proxy, &t);
             }
             run.window.set_title(&t);
         }
@@ -285,6 +316,9 @@ impl App {
         if size.width == 0 || size.height == 0 {
             // Minimized: give transient GPU memory back.
             run.renderer.trim();
+            if self.bench {
+                eprintln!("bench op=minimized");
+            }
             return;
         }
         if let Err(e) = run.renderer.resize(size.width, size.height) {
