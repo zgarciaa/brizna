@@ -1,6 +1,6 @@
 # Phase 2, milestone 8 — Tabs
 
-[Phase 2](README.md) · Proposed
+[Phase 2](README.md) · Done 2026-11-19
 
 ## Goal
 
@@ -25,7 +25,9 @@ of the table for this milestone (no key-up of a matched key reaches the
 shell in win32-input-mode), middle click, the taskbar title follows the
 active tab, focus reports (`CSI I` / `CSI O`) on a tab switch, a shell in
 a hidden tab is resized with the window (its prompt is at the new width
-when shown), closing the last tab exits.
+when shown), closing the last tab exits. **Done 2026-11-19** (see
+*Results*; the first frame is over 150 ms on this machine today, as is
+milestone 7's build).
 
 ## Design
 
@@ -77,7 +79,9 @@ Everything here stays inside the one window; milestone 12 moves it into
     wherever they come from (the driver's tab is hidden after the first
     `tab-new`). A changed title of a hidden tab, in a visible window,
     requests a redraw for the bar; the active panes have no damage, so the
-    snapshot copies no rows.
+    snapshot copies no rows. A `bench:` title does not (the implementation
+    found that `--scenario tabs` would count those frames as the hidden
+    tab's output).
   - `Outbox::apply` takes the pane it came from: the title goes to that
     pane's `title`. Ops change `tabs` and `active`, so `apply` only queues
     them in `Running::bench_ops` (a reused `Vec` of a `Copy` op enum); they
@@ -131,10 +135,13 @@ Everything here stays inside the one window; milestone 12 moves it into
   - `ChromeLayout` gains `tab_x0`, `tab_w`, `tab_pitch`, `tabs`, `new_tab`
     and `drag_x0`; `title_x` goes, since no title is drawn in the bar.
     `bench op=layout` adds `tab_x0= tab_w= tab_pitch= tabs= new_tab=
-    drag_x0=`, so `chrome-check` duplicates no constant.
+    new_w= drag_x0= pill= close_dx= close_w=` (the ✕ slot's left edge
+    from its tab's, and its side), so `chrome-check` duplicates no
+    constant.
 - Hit test: `chrome::hit` returns `Hit::Client` (`HTCLIENT`) on the tabs and
-  the new-tab button, so their pointer messages reach winit as client
-  input, and `Hit::Caption` on the rest of the bar (gaps, the drag area).
+  the new-tab button (their columns, over the bar's whole height below the
+  top band), so their pointer messages reach winit as client input, and
+  `Hit::Caption` on the rest of the bar (gaps, the drag area).
   The top resize band (`Hit::Top`, `TopLeft`, `TopRight`) still wins over a
   tab. In the client area, `chrome::tab_hit(&layout, x, y) ->
   Option<TabHit>` with `Tab(i)`, `Close(i)` and `NewTab`.
@@ -247,7 +254,12 @@ Everything here stays inside the one window; milestone 12 moves it into
   the new-tab button (a fourth tab), a click on a ✕ and a middle click (two
   tabs closed), each acked, and a right click on the drag area that opens
   the system menu (closed with Esc). The close button still ends the run,
-  with the two tabs left.
+  with the two tabs left. Found while running it: the window is first
+  activated by a real click in the pane (raised is not active, and with
+  another app in the foreground the inactive step changes nothing), and
+  each click on the strip waits for the hover ack, since winit gives
+  button events no position and `SetCursorPos` followed at once by
+  `SendInput` can deliver the press before the move.
 - `--scenario tabs` adds, after the 4 tabs (5 with the driver's): a round
   of 5 `tab-next`, back to the newest tab, after which Private Bytes are
   within 0.2 MB of before it (each tab's frame is released as it is left);
@@ -267,3 +279,72 @@ Everything here stays inside the one window; milestone 12 moves it into
 - Left open: tab titles from OSC 0 are taken as they come (no shortening of
   paths); the per-tab cwd for new tabs needs OSC 7 (Phase 3); asking before
   closing a window with several tabs.
+
+## Results
+
+Release build, Intel UHD, Windows 11 (build 26300), one 1920×1080 monitor
+at 125 %; 1400×800 logical windows (1750×1000 physical: a 45 px bar,
+300 px tabs with up to 4 open, the new-tab button at 925 px with 3 tabs,
+the drag area from 960 px to the buttons at 1576 px).
+
+| Done when | Result |
+|---|---|
+| `chrome.rs`, `keymap.rs`, `tabs.rs` and contrast tests pass | **Pass**: the strip at 1, 4, 9, 10 and 30 tabs and 100–175 %, the widths at 125 % (300, 300, 159, 150 and 150 px; 9 tabs fit), every hit region of the strip, overflow out of reach; the keymap table, Dvorak letters, Spanish and AZERTY digits, the keys that must not match; `next_active`; `tab_text_inactive` on `tab_active` and `tab_hover` in both themes |
+| `chrome-check` in both themes with 3 tabs | **Pass**, dark and light in one run: 27 hit tests each, the hovers acked and their fills checked, the hover cleared on the drag area, the inactive state, every tab action with the real mouse, the system menu from the drag area, and milestone 7's maximize, restore, double click, minimize and close |
+| Captures reviewed | Below |
+| `--scenario tabs` | **Pass**: 0.25 MB per tab, 0.25 MB per pane, 0.3 MB above idle after closing; the round of 5 `tab-next` 0.00 MB; the hidden driver tab under output: 0 frames over 3.5 s, 14 ticks, 0 ms of UI thread CPU, its title seen and the window's still the active tab's; `pty-*` threads 2 → 18 → 2 |
+| Close and spawn times | Every close 0 ms on the UI thread (`ClosePseudoConsole` returns at once), so the drop stays there; a `tab-new` spawn 14–19 ms |
+| 0 allocations per frame | **Pass** (below) |
+| Idle, first frame | Idle **9.2–9.3 MB**. First frame 142–210 ms in 6 runs, against 139–220 ms for milestone 7's build on the same machine in alternating runs: no change. Both are above the 150 ms budget today (milestone 7 measured 130–175 ms); the gate round looks at it |
+| Checklist | **Pass** (below) |
+
+The other scenarios: `scrollback` +9.3 MB, 0.6 MB after `clear`;
+`minimized` passes (0 frames minimized and cloaked, the title followed,
+the GPU memory freed). Its UI thread CPU while minimized read 187 ms over
+6 s once, the first run after `scrollback`; six reruns gave 0–31 ms, and
+milestone 7's build gives 0–15 ms (`GetThreadTimes` counts ~15.6 ms ticks).
+
+Capture review (`target\screenshots\chrome-<theme>-125-<state>.bmp`):
+
+- The strip reads as part of the bar in both themes: tabs are equal pills,
+  the active one `tab_active` with its title in `tab_text` and its ✕, the
+  others plain `titlebar` with `tab_text_inactive` titles. Titles longer
+  than the tab end in `…` before the ✕ slot (the new tabs' first title is
+  the shell's full path, which ConPTY sets).
+- A hovered tab is a `tab_hover` pill with its ✕; the hovered ✕ sits on a
+  `button_hover` circle; the hovered new-tab button is a `button_hover`
+  rounded square. The ✕ and the + are crisp 1 px strokes.
+- Inactive, every title and the + turn `tab_text_inactive` and the active
+  pill stays.
+
+Allocations, with `--features alloc-count`, 3 tabs, the driver's tab active
+and streaming for 15 s, and the real cursor moving over the active tab,
+another tab, its ✕, the new-tab button, the drag area and the pane for 12
+rounds (60 hover changes): of about 1,530 frames only two allocated. Frame 14
+(4 allocations) was the first one of the stream, a one-off on first use
+(new glyphs, or the selection the activating click started). Frame 1547 (3)
+was the frame that took the `bench:stats` title (the title `String` and
+winit's `set_title`), not a steady-state frame. Opening each tab allocated
+in its own frame and the next, as expected.
+
+Checklist, driven by a script with the real keyboard. Each tab's shell
+logged every console input record it got:
+
+- Ctrl+Shift+T twice opens tabs 1 and 2; Ctrl+Tab from the last wraps to
+  the first, Ctrl+Shift+Tab from the first to the last; Ctrl+1, Ctrl+9 (the
+  last) and Ctrl+2 go to their tab; Ctrl+8 with 3 tabs does nothing. After
+  each, the window title (taskbar, Alt+Tab) is the active tab's: **pass**.
+- No key of the keymap, press or release, reached any shell in
+  win32-input-mode; a plain key reached the active tab with its press and
+  release: **pass**.
+- Focus reports: ConPTY asks for them (DECSET 1004), and each shell got
+  `FOCUS` records off and on as its tab was left and shown: **pass**.
+- A resize while tab 0 was hidden reached its shell at once (a buffer size
+  record of 96×26): **pass**.
+- Ctrl+Shift+W on the middle tab closes it and the one to its right becomes
+  active; closing the last tab exits with code 0: **pass**.
+- Middle click, the ✕ and the new-tab button: in `chrome-check`.
+
+Left open, none of them blocking: the first frame over budget on this
+machine (milestone 7's build too), the close confirmation for several
+tabs, and everything already left open in *Design*.

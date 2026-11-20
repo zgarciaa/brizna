@@ -32,7 +32,7 @@ once done, its results.
 | 5 | [Procedural glyphs and underline styles](m05-glyphs.md) | Done 2026-11-19 |
 | 6 | [Renderer: scene, SDF and UI text](m06-renderer.md) | Done 2026-11-19 |
 | 7 | [Window and title bar](m07-title-bar.md) | Done 2026-11-19 |
-| 8 | [Tabs](m08-tabs.md) | Proposed |
+| 8 | [Tabs](m08-tabs.md) | Done 2026-11-19 |
 | 9 | [Tab drag and overflow](m09-tab-drag.md) | Proposed |
 | 10 | [Splits](m10-splits.md) | Proposed |
 | 11 | [Scrollbar overlay](m11-scrollbar.md) | Proposed |
