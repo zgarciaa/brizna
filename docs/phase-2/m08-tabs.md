@@ -8,22 +8,24 @@ Tabs: `Pane` / `Tab` and `PaneId` events, the tab strip in the title
 bar (pills, ✕, new-tab button, hover, middle click), `keymap.rs`, the
 background tick for hidden tabs, hidden-tab release, closing cascade,
 real tabs behind `bench:tab-new`, `tab-next` and `stats`. Done when: the
-`chrome.rs`, `keymap.rs` and `tabs.rs` tests pass; `cargo xtask
-chrome-check` passes in both themes with 3 tabs (hit codes of a tab, the
-new-tab button and the drag area; tab and ✕ hover colors; activating,
-opening and closing tabs with the real mouse; the system menu from the
-drag area) and its
-captures are reviewed in *Results*; `--scenario tabs`: each tab < 3 MB,
-within 1 MB of idle after closing, the `pty-*` threads back to 2, the
-`tab-next` round within 0.2 MB, and 0 frames, at most 4 ticks a second
-and under 1 % UI thread CPU while the hidden driver tab streams output;
-the close times are recorded; 0 allocations per frame with `alloc-count`
-with 3 tabs while hovering the strip and under output; idle Private Bytes
-unchanged (9.1–9.2 MB), first frame not slower than milestone 7;
-checklist: every key of the table for this milestone, middle click, the
-taskbar title follows the active tab, a shell in a hidden tab is resized
-with the window (its prompt is at the new width when shown), closing the
-last tab exits.
+`chrome.rs`, `keymap.rs` and `tabs.rs` tests and the theme's new contrast
+tests pass; `cargo xtask chrome-check` passes in both themes with 3 tabs
+(hit codes of a tab, the new-tab button, the drag area and the top band
+over a tab; tab and ✕ hover colors, and the hover cleared when the pointer
+moves on to the drag area; activating, opening and closing tabs with the
+real mouse; the system menu from the drag area) and its captures are
+reviewed in *Results*; `--scenario tabs`: each tab < 3 MB, within 1 MB of
+idle after closing, the `pty-*` threads back to 2, a round of 5 `tab-next`
+within 0.2 MB, and 0 frames, at most 4 ticks a second and under 1 % UI
+thread CPU while the hidden driver tab streams output; the close times are
+recorded; 0 allocations per frame with `alloc-count` with 3 tabs while
+hovering the strip and under output; idle Private Bytes unchanged
+(9.1–9.2 MB), first frame not slower than milestone 7; checklist: every key
+of the table for this milestone (no key-up of a matched key reaches the
+shell in win32-input-mode), middle click, the taskbar title follows the
+active tab, focus reports (`CSI I` / `CSI O`) on a tab switch, a shell in
+a hidden tab is resized with the window (its prompt is at the new width
+when shown), closing the last tab exits.
 
 ## Design
 
@@ -37,23 +39,29 @@ in a reused `String`, between the left edge and the caption buttons; its
 layout and the caption buttons' hover live in `Running::chrome`
 (`Rc<ChromeState>`, shared with the subclass). A right click on the bar
 (`HTCAPTION`) and Alt+Space open the system menu from the subclass.
+`Outbox::apply` runs `bench_op` and `window.set_title` for every title,
+from inside `draw_frame` or `background_tick`.
 Everything here stays inside the one window; milestone 12 moves it into
 `WindowState`.
 
 - Model (`crates/app/src/tabs.rs`):
   - `PaneId(u32)`, from a process-wide counter in `App`, never reused.
   - `Pane { id, session, frame, cols, rows, title: String, program: String }`.
-    `title` is the last OSC 0/2 title, reused across updates (`clear` +
-    `push_str`) as `Running::title` is today, which it replaces; `program`
-    is the file stem of the shell that started (`pwsh`), returned by
-    `Session::spawn`.
+    `cols` and `rows` are the grid size the PTY has (also while the frame
+    is released). `title` is the last OSC 0/2 title, reused across updates
+    (`clear` + `push_str`) as `Running::title` is today, which it replaces;
+    `program` is the file stem of the shell that started (`pwsh`), returned
+    by `Session::spawn`.
   - `Tab { panes: Vec<Pane>, focus: PaneId }`. A tab holds exactly one pane
     until milestone 10 adds the tree over `panes`.
   - `Running` replaces `session`, `frame`, `cols` and `rows` with `tabs:
     Vec<Tab>` and `active: usize`. Panes are found by a linear search over
     the tabs (tens of panes at most, no map).
   - `UserEvent::Wakeup(PaneId)` and `ChildExited(PaneId, u32)`; the reader
-    thread and the exit callback capture their pane's id.
+    thread and the exit callback capture their pane's id. An event whose
+    pane is gone (posted before its `Session` dropped) finds no pane and is
+    ignored. `Pty::drop` already unregisters the exit wait, so no
+    `ChildExited` is posted after the drop.
 - Drawing and wakeups:
   - Only the active tab draws, and only drawn panes clear their
     `wakeup_pending`. A wakeup from a drawn pane requests a redraw.
@@ -70,18 +78,36 @@ Everything here stays inside the one window; milestone 12 moves it into
     `tab-new`). A changed title of a hidden tab, in a visible window,
     requests a redraw for the bar; the active panes have no damage, so the
     snapshot copies no rows.
+  - `Outbox::apply` takes the pane it came from: the title goes to that
+    pane's `title`. Ops change `tabs` and `active`, so `apply` only queues
+    them in `Running::bench_ops` (a reused `Vec` of a `Copy` op enum); they
+    run after the frame's `render`
+    or after the tick, never while a pane is borrowed.
 - Hidden-tab release, the same as a minimize does for the window: leaving a
-  tab sets each of its panes' `frame.cells = Vec::new()` and `cols = rows =
-  0`, and calls `Term::release_caches()`. Showing it marks its panes dirty
-  and redraws. A resize, DPI or font change lays out every tab, hidden ones
-  included, and resizes their PTYs, so a shell in a hidden tab reflows to
-  the real width instead of on the switch.
+  tab sets each of its panes' `frame.cells = Vec::new()` and `frame.cols =
+  frame.rows = 0` (the pane's `cols` and `rows` stay), and calls
+  `Term::release_caches()`. Showing it marks its panes dirty and redraws. A
+  resize, DPI or font change lays out every tab, hidden ones included, and
+  resizes their PTYs, so a shell in a hidden tab reflows to the real width
+  instead of on the switch.
 - Titles: the tab's title is its focused pane's `title`, or `program` while
   that is empty. `window.set_title` follows the active tab (on a switch and
-  on a title change of its focused pane), for the taskbar and Alt+Tab.
-- Layout: milestone 7's `chrome::layout(width, scale, frame)` gains `tabs`
-  and stays a pure function returning a `Copy` value, in physical px on
-  whole pixels:
+  on a title change of its focused pane; a title from any other pane does
+  not call it), for the taskbar and Alt+Tab. A `bench:*` title is still its
+  tab's title (`--scenario minimized` reads the window title).
+- Focus: the window's focus belongs to the active tab's focused pane. On a
+  switch, the pane left gets `CSI O` and the one shown `CSI I` if they
+  turned focus reports on (DECSET 1004) and the window is focused; the
+  `Focused` event reports to and marks dirty that pane only. The cursor of
+  a pane follows the same focus (hollow when unfocused, as today).
+- Config and device: a reloaded `scrollback.lines` goes to every pane; a
+  theme, cursor shape or device-lost repaint marks the drawn panes dirty
+  (hidden ones are marked when shown). Copy, paste, the selection, the
+  scrollback keys and key input go to the active tab's focused pane.
+- Layout: milestone 7's `chrome::layout(width, scale, frame)` gains `tabs:
+  usize` and stays a pure function returning a `Copy` value, in physical
+  px on whole pixels. The app recomputes it and writes it into
+  `ChromeState::layout` when a tab opens or closes, not only on a resize.
   - The strip starts 8 logical px from the left edge. Tabs are all one
     width, so tab `i` is at `tab_x0 + i · tab_pitch` and the layout needs no
     list: `tab_w = clamp((avail + gap) / n − gap, 120, 240)` logical px,
@@ -104,6 +130,8 @@ Everything here stays inside the one window; milestone 12 moves it into
     the pointer resizes, as on any edge of the window.
   - `ChromeLayout` gains `tab_x0`, `tab_w`, `tab_pitch`, `tabs`, `new_tab`
     and `drag_x0`; `title_x` goes, since no title is drawn in the bar.
+    `bench op=layout` adds `tab_x0= tab_w= tab_pitch= tabs= new_tab=
+    drag_x0=`, so `chrome-check` duplicates no constant.
 - Hit test: `chrome::hit` returns `Hit::Client` (`HTCLIENT`) on the tabs and
   the new-tab button, so their pointer messages reach winit as client
   input, and `Hit::Caption` on the rest of the bar (gaps, the drag area).
@@ -113,9 +141,12 @@ Everything here stays inside the one window; milestone 12 moves it into
 - Pointer: a press, motion or wheel with `y` inside the bar goes to the bar,
   below it to the pane. A drag that started in the pane (a selection or a
   reported button) stays with the pane until its release, as today, and a
-  press in the bar never starts one. The app keeps `TabHover { tab:
-  Option<usize>, close: bool, new_tab: bool }`; a change redraws, and
-  `CursorLeft` clears it.
+  press in the bar never starts one. The wheel over the bar does nothing
+  in this milestone. The app keeps `TabHover { tab: Option<usize>, close:
+  bool, new_tab: bool }`; a change redraws, and `CursorLeft` clears it.
+  Moving from a tab (`HTCLIENT`) onto a gap or the drag area (`HTCAPTION`)
+  leaves the client area, so winit's `TrackMouseEvent` sends that
+  `CursorLeft`.
   - Left press on a tab activates it; on its ✕ (shown on the active and the
     hovered tab) it closes the tab on release over the same ✕. Middle click
     on a tab closes it. A press on the new-tab button opens a tab on
@@ -124,12 +155,18 @@ Everything here stays inside the one window; milestone 12 moves it into
     menu (they are `HTCAPTION`, handled by milestone 7's subclass). On a
     tab or the new-tab button it does nothing in this milestone (a tab
     context menu is left open), and a right press in the bar never pastes.
+  - A tab switch, by any means, ends a drag in progress: `selecting`,
+    `reported` and `next_autoscroll` are reset, so a drag never continues
+    in another pane (a held reported button gets no release, as on a focus
+    loss today).
 - Drawing, into the window's `Scene` as milestone 7's bar (fills in
   `under`, text and icons in `over`):
   - The active tab is a `tab_active` pill with its title in `tab_text`; a
-    hovered inactive tab is a `tab_hover` pill; other tabs have no fill and
+    hovered inactive tab is a `tab_hover` pill; inactive tabs have
     `tab_text_inactive` titles. While the window is unfocused every title
-    is `tab_text_inactive` and the active pill stays.
+    is `tab_text_inactive` and the active pill stays. The theme's contrast
+    tests gain `tab_text_inactive` on `tab_active` and on `tab_hover`
+    (≥ 3.0, as on `titlebar`).
   - The ✕ is two `SEGMENT`s, 8 logical px across, in the title's color;
     under the pointer it sits on a `button_hover` circle (a `ROUNDED` of
     radius 8). The new-tab button is a `+` of two segments, with a
@@ -145,6 +182,12 @@ Everything here stays inside the one window; milestone 12 moves it into
   layouts whose digits need Shift. Ctrl+9 goes to the last tab, Ctrl+1 … 8
   to that tab if it exists. The keymap runs before any encoding, in
   win32-input-mode too, and a matched key is not sent to the shell.
+  - In win32-input-mode releases are sent too, and the release of a matched
+    key would reach the pane that is active by then (the T of Ctrl+Shift+T
+    in the new tab). The app keeps the matched key's physical `KeyCode`
+    until its release and drops that release; repeats of a held matched key
+    run the action again (Ctrl+Tab held cycles). The modifiers' releases
+    still go to the shell, which ignores a release with no press.
 - Closing:
   - Ctrl+Shift+W, the ✕, a middle click, or the shell exiting
     (`ChildExited(id)`, logged when the code is not 0) closes the pane, and
@@ -152,6 +195,8 @@ Everything here stays inside the one window; milestone 12 moves it into
     right, else the one to the left (`tabs::next_active(active, closed,
     len)`, pure). Closing the last tab closes the window, which in this
     milestone ends the process.
+  - The window's close button and Alt+F4 (`CloseRequested`) close every tab
+    at once, without asking.
   - Dropping a `Session` closes the pseudoconsole (`Pty::drop`); the reader
     sees EOF and exits, and the writer exits once the reader's `tx` clone
     is gone. The UI thread does not join them. Instead `--scenario tabs`
@@ -185,25 +230,32 @@ Everything here stays inside the one window; milestone 12 moves it into
     for the digits, and keys that must not match (Ctrl+T without Shift,
     Ctrl+Alt+digits, which AltGr layouts type).
   - `tabs.rs`: `next_active` for the first, a middle and the last tab.
+  - `brizna-theme`: the two contrast pairs above, in both themes.
 - `cargo xtask chrome-check` switches its shell to `bench-shell` (the bar is
-  what it checks) and opens two more tabs with `bench:tab-new`. It adds the
-  hit codes of a tab, the new-tab button and the drag area, and, with the
-  real cursor as milestone 7's checks (`point_at`, `click`: the window
-  raised and every point `WindowFromPoint`-guarded), the hover of a tab and
-  of its ✕ (acked by `bench op=tab-hover tab=<i> close=<bool>`), with a
-  capture of each and pixel checks of the `tab_active`, `tab_hover` and
-  `button_hover` fills; then a click on another tab (it becomes active), a
-  click on the new-tab button (a fourth tab), a click on a ✕ and a middle
-  click (two tabs closed), each acked, and a right click on the drag area
-  that opens the system menu (closed with Esc).
-- `--scenario tabs` adds, after the 4 tabs: a round of 4 `tab-next`, after
-  which Private Bytes are within 0.2 MB of before it (each tab's frame is
-  released as it is left); then `stats`, `stream 3000` in the driver's tab
-  (hidden), `title hidden-tab#<n>` and `stats` again: 0 frames, at most 4
-  ticks a second, UI thread CPU under 1 % of the time, the
-  `hidden-tab#<n>` title seen by the background tick (`bench title=`), and
-  the window title still the active tab's (the driver's title only reaches
-  its own tab).
+  what it checks) and opens two more tabs with `bench:tab-new`, reading the
+  strip from `bench op=layout`. Its milestone 7 checks on the empty bar
+  (the hit tests and the double click that maximizes and restores) move to
+  the drag area, between `drag_x0` and the buttons. It adds the hit codes
+  of a tab, the new-tab button, the drag area and the top band over a tab,
+  and, with the real cursor as milestone 7's checks (`point_at`, `click`:
+  the window raised and every point `WindowFromPoint`-guarded), the hover
+  of a tab, of its ✕ and of the new-tab button (acked by `bench
+  op=tab-hover tab=<i|none> close=<bool> new=<bool>`), with a capture of
+  each and pixel checks of the `tab_active`, `tab_hover` and
+  `button_hover` fills, then the pointer moved onto the drag area (acked
+  `tab=none`); then a click on another tab (it becomes active), a click on
+  the new-tab button (a fourth tab), a click on a ✕ and a middle click (two
+  tabs closed), each acked, and a right click on the drag area that opens
+  the system menu (closed with Esc). The close button still ends the run,
+  with the two tabs left.
+- `--scenario tabs` adds, after the 4 tabs (5 with the driver's): a round
+  of 5 `tab-next`, back to the newest tab, after which Private Bytes are
+  within 0.2 MB of before it (each tab's frame is released as it is left);
+  then `stats`, `stream 3000` in the driver's tab (hidden), `title
+  hidden-tab#<n>` and `stats` again: 0 frames, at most 4 ticks a second, UI
+  thread CPU under 1 % of the time, the `hidden-tab#<n>` title seen by the
+  background tick (`bench title=`), and the window title still the active
+  tab's (the driver's title only reaches its own tab).
 - Memory and allocations: a hidden tab costs its `Session` and `Term`
   (0.25 MB measured with headless sessions) plus a few strings. The bar is
   ~5 primitives per tab in the reused `Scene`, and tab titles are reused
@@ -213,4 +265,5 @@ Everything here stays inside the one window; milestone 12 moves it into
   the one allocation milestone 7's `alloc-count` run saw; it is not a
   steady-state frame, and the run here logs titles to tell them apart.
 - Left open: tab titles from OSC 0 are taken as they come (no shortening of
-  paths); the per-tab cwd for new tabs needs OSC 7 (Phase 3).
+  paths); the per-tab cwd for new tabs needs OSC 7 (Phase 3); asking before
+  closing a window with several tabs.
