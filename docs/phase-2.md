@@ -176,9 +176,19 @@ Until tabs exist (milestone 8) the bar shows the terminal's title.
   or `HTTOPLEFT` / `HTTOPRIGHT` within the frame thickness of a side; a
   button → `HTMINBUTTON` / `HTMAXBUTTON` / `HTCLOSE` (`HTMAXBUTTON` is what
   brings up Snap Layouts on Windows 11); the rest of the bar → `HTCAPTION`
-  (drag, double click to maximize, right click and Alt+Space system menu,
-  Aero Snap by dragging); below the bar → `HTCLIENT`. `chrome::hit` is the
-  pure part; the subclass converts the screen point with `ScreenToClient`.
+  (drag, double click to maximize, Aero Snap by dragging); below the bar →
+  `HTCLIENT`. `chrome::hit` is the pure part; the subclass converts the
+  screen point with `ScreenToClient`.
+- The system menu (found in the milestone's checklist): `DefWindowProc`
+  does not open it on a right click for a window without a caption, and
+  winit answers `WM_SYSKEYDOWN` / `WM_SYSCHAR` itself, so Alt+Space never
+  reached it (not even with the native caption). The subclass opens it with
+  `GetSystemMenu` + `TrackPopupMenu(TPM_RETURNCMD)`, with the item states
+  `DefWindowProc` would set, and posts the chosen `WM_SYSCOMMAND`: on the
+  release of a right click on the bar (the press is taken, or
+  `DefWindowProc` tracks it and never opens the menu), and on the
+  `WM_SYSCHAR` of Alt+Space, below the bar at the left (the key goes to
+  neither winit nor the terminal; Ctrl+Alt+Space is left alone).
 - Caption buttons are non-client, so their pointer messages are
   `WM_NCMOUSEMOVE`, `WM_NCLBUTTONDOWN`, `WM_NCLBUTTONDBLCLK`,
   `WM_NCLBUTTONUP` and `WM_NCMOUSELEAVE`. For hits on the buttons the
@@ -247,8 +257,8 @@ Until tabs exist (milestone 8) the bar shows the terminal's title.
     frames_hidden=<n> ticks=<n>`.
   - Fallback, if the hook does not fire for a virtual desktop switch
     (`DWM_CLOAKED_SHELL`): read `DWMWA_CLOAKED` before each frame and probe
-    it every 500 ms while cloaked, like `Occluded`. *Results* records which
-    one ships.
+    it every 500 ms while cloaked, like `Occluded`. Not needed: the hook
+    fires for the shell's cloak too (see *Results*).
 - New `windows` features in `brizna-app`: `Win32_Graphics_Dwm`,
   `Win32_Graphics_Gdi` (`ScreenToClient`), `Win32_UI_HiDpi`,
   `Win32_UI_Accessibility` (`SetWinEventHook`). No crates.
@@ -1365,6 +1375,8 @@ The roadmap budget stays. Proposed additions:
    buttons; 0 allocations per frame with `alloc-count` while hovering the
    buttons and under output; idle Private Bytes unchanged (9.1–9.2 MB),
    first frame not slower than milestone 6, `--scenario tabs` unchanged.
+   **Done 2026-11-19** (see *Results*; the DPI change was not tried, and
+   the system menu needed its own handling).
 8. Tabs: `Pane` / `Tab` and `PaneId` events, the tab strip in the title
    bar (pills, ✕, new-tab button, hover, middle click), `keymap.rs`, the
    background tick for hidden tabs, hidden-tab release, closing cascade,
@@ -1733,3 +1745,87 @@ here can remove the device on demand.
 First frame 121–174 ms in the alternating runs (one outlier at 401 ms),
 against 129–186 ms for the milestone 5 build: unchanged, still around the
 150 ms budget at startup.
+
+### Milestone 7 — custom title bar and cloaked windows (done 2026-11-19)
+
+Release build, Intel UHD, Windows 11 (build 26300), one 1920×1080 monitor
+at 125 %; 1400×800 logical windows (1750×1000 physical: a 45 px bar,
+58 px buttons, a 9 px top band; the grid is 132×35).
+
+| Done when | Result |
+|---|---|
+| `chrome.rs` tests pass | **Pass**: layout at 100–175 %, every hit region, the top corners, maximized, a window narrower than the buttons, the hit codes, negative screen points |
+| `chrome-check` in both themes | **Pass**, dark and light in one run: 18 hit tests each (below), hover acks and fills, the inactive state, the maximized client rect equal to the work area, and every button and the caption clicked with the real mouse |
+| Captures reviewed | Below |
+| `--scenario minimized` with the cloaked step | **Pass**: 0 frames over 4.6–4.8 s cloaked under output, 14–15 background ticks, 0 ms of UI thread CPU, the title followed (`bench:cloaked#5`) |
+| Another virtual desktop under constant output | **0 frames**: a script switched to a new desktop (Win+Ctrl+D) for 4 s and closed it (Win+Ctrl+F4) while the shell printed every 200 ms; the log shows `bench op=cloaked`, then `bench op=uncloaked hidden_ms=4027 frames_hidden=0 ticks=17 ui_cpu_ms=0`. The hook fires for the shell's cloak, so the fallback does not ship |
+| Window checklist | **Pass** except the DPI change, not tried (below) |
+| 0 allocations per frame | **Pass** (below) |
+| Idle unchanged, first frame, `tabs` | Idle **9.2 MB**; first frame 130–175 ms across the scenarios (milestone 6: 121–174); `tabs` 0.24 MB per tab, 0.25 MB per pane, 0.0 MB after closing; `scrollback` +9.3 MB, 0.5 MB after `clear` |
+
+`chrome-check` sends `WM_NCHITTEST` at the top band (middle, last row,
+over close), both top corners, the empty bar (first row below the band,
+middle, last row), the columns on each side of the minimize button's left
+edge, each button's center, the pane's first row and center, and the left,
+right and bottom frames 1–2 px outside the client area: every code is the
+expected one. Then, with the real cursor and mouse: hover on maximize and
+close (acked, fills `button_hover` over `titlebar` and `close_hover`), the
+leave, `WM_NCACTIVATE` off and on, the maximize button (client rect
+(0, 0)–(1920, 1020) = the work area; `HTCAPTION` on row 0), the restore
+button, a double click on the caption that maximizes and one that
+restores, the minimize button (`IsIconic`), and the close button (exit
+code 0).
+
+Capture review (`target\screenshots\chrome-<theme>-125-<state>.bmp`, and
+the theme sample's captures, which now include the bar):
+
+- The bar reads as one piece with the terminal in both themes: `titlebar`
+  is a shade darker (dark) or grayer (light) than the background, the
+  title is UI text in `tab_text`, and the three icons sit on whole pixels
+  with 1 px strokes; the ✕ diagonals get the segment's anti-aliasing.
+- Hovered maximize is a flat `button_hover` square, hovered close a red one
+  with a white ✕, as in Windows 11's own captions. Maximized, the icon
+  turns into restore and the bar starts at the monitor's top edge.
+- Inactive, the title and the icons turn `tab_text_inactive`.
+- The UI sample now starts below the bar and keeps its review findings
+  (`ui-dark-125.bmp`).
+
+Window checklist, driven by a script with the real mouse and keyboard
+(every check `WindowFromPoint`-guarded, so no input lands in another
+window):
+
+- Resize from the right, left and bottom edges, the top band and all four
+  corners: **pass**, each moves only its own edges. (Dragging the bottom
+  edge onto the screen's bottom edge snaps the window to the full height,
+  Windows' own vertical maximize.)
+- Dragging the bar moves the window by exactly the drag; dragging it to the
+  top of the screen maximizes it: **pass**.
+- Win+Left snaps to the left half (the client area is 1 px inside the
+  half on the left, right and bottom: the DWM's visible border, as with
+  any window); Win+Up maximizes to the work area; Win+Down restores:
+  **pass**.
+- Snap Layouts: hovering the maximize button for 2 s brings up the same
+  flyout as a native WinForms window's (screen capture, which shows shell
+  windows). **Pass.**
+- Right click on the bar and Alt+Space: **failed at first**, no menu
+  opened. `DefWindowProc` does not open the system menu for a window
+  without a caption, and winit swallows Alt+Space (so it never worked,
+  native caption included). Fixed in the subclass (see *Window and title
+  bar*); both now open the menu with Restore greyed while restored. The
+  menu is drawn light in the dark theme: dark popup menus need uxtheme's
+  undocumented `SetPreferredAppMode`, left open.
+- Alt+F4 and the close button exit: **pass**.
+- DPI change: **not tried**. There is one monitor here, and changing the
+  scale changes the whole desktop. The bar's size comes from the same
+  `relayout` as the font, which `ScaleFactorChanged` already runs.
+
+Allocations, with `--features alloc-count`, a shell printing a line every
+100 ms and the cursor moving over minimize, maximize, close, the bar and
+the pane for 12 rounds (48 hover changes, each a redraw): only frames 1
+and 3 allocated (startup, the first UI glyphs and scene buffers) and frame
+27 once (most likely the shell's title, whose `String` allocates as before
+this milestone; not traced). A first run lost half the hover changes because another window
+covered brizna midway; the rerun with a cover check saw all of them.
+
+Left open, none of them blocking: the dark system menu, the DPI change,
+the auto-hide taskbar with a maximized window, and Windows 10.

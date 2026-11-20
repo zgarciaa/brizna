@@ -47,12 +47,13 @@ cargo test --workspace          # unit tests (term, pty, theme, config, ...)
 cargo xtask mem-bench           # release build + RAM measurement vs budget
 cargo xtask mem-bench --scenario scrollback   # 100k-line scrollback budget
 cargo xtask mem-bench --scenario tabs         # per-tab / per-pane cost, returned on close
-cargo xtask mem-bench --scenario minimized    # memory while minimized
+cargo xtask mem-bench --scenario minimized    # memory while minimized, no frames while minimized or cloaked
 cargo clippy --workspace --all-targets
 cargo build --release --features alloc-count   # logs frames that allocate on the UI thread
 cargo xtask screenshot          # captures of the theme sample in both themes (target\screenshots)
 cargo xtask screenshot --sample glyphs [--line-height 1.5]   # box drawing, blocks, Powerline, underlines
 cargo xtask screenshot --sample ui   # rounded rects, segments, UI text, the pane scissor
+cargo xtask chrome-check        # title bar: hit tests, hover, buttons, maximize (moves the mouse)
 ```
 
 `fxc.exe` (Windows SDK) is required to build `brizna-render`; `build.rs` finds it
