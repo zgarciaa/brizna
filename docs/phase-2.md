@@ -647,8 +647,9 @@ moves it into `WindowState`.
 - Titles: the tab's title is its focused pane's `title`, or `program` while
   that is empty. `window.set_title` follows the active tab (on a switch and
   on a title change of its focused pane), for the taskbar and Alt+Tab.
-- Layout: `chrome::layout(width, scale, tabs) -> ChromeLayout` stays a pure
-  function returning a `Copy` value, in physical px on whole pixels:
+- Layout: milestone 7's `chrome::layout(width, scale, frame)` gains `tabs`
+  and stays a pure function returning a `Copy` value, in physical px on
+  whole pixels:
   - The strip starts 8 logical px from the left edge. Tabs are all one
     width, so tab `i` is at `tab_x0 + i · tab_pitch` and the layout needs no
     list: `tab_w = clamp((avail + gap) / n − gap, 120, 240)` logical px,
@@ -665,13 +666,13 @@ moves it into `WindowState`.
     square, 6 from the tab's right end. The title starts 12 logical px in
     and always stops before the ✕ slot, so it does not move on hover.
   - `ChromeLayout` gains `tab_x0`, `tab_w`, `tab_pitch`, `tabs`, `new_tab`
-    and `drag_x0`.
-- Hit test: `chrome::hit` returns `HTCLIENT` on the tabs and the new-tab
-  button, so their pointer messages reach winit as client input, and
-  `HTCAPTION` on the rest of the bar (gaps, the drag area). The top resize
-  band still wins over a tab. In the client area,
-  `chrome::tab_hit(&layout, x, y) -> Option<TabHit>` with `Tab(i)`,
-  `Close(i)` and `NewTab`.
+    and `drag_x0`; `title_x` goes, since no title is drawn in the bar.
+- Hit test: `chrome::hit` returns `Hit::Client` (`HTCLIENT`) on the tabs and
+  the new-tab button, so their pointer messages reach winit as client
+  input, and `Hit::Caption` on the rest of the bar (gaps, the drag area).
+  The top resize band (`Hit::Top`, `TopLeft`, `TopRight`) still wins over a
+  tab. In the client area, `chrome::tab_hit(&layout, x, y) ->
+  Option<TabHit>` with `Tab(i)`, `Close(i)` and `NewTab`.
 - Pointer: a press, motion or wheel with `y` inside the bar goes to the bar,
   below it to the pane. A drag that started in the pane (a selection or a
   reported button) stays with the pane until its release, as today, and a
@@ -694,7 +695,8 @@ moves it into `WindowState`.
     `button_hover` rounded square under the pointer. Icon boxes on whole
     pixels and strokes of `round(scale).max(1)` px, as milestone 7's.
   - The terminal title that milestone 7 drew in the bar gives way to the
-    tabs.
+    tabs: `chrome::Bar` replaces `title` with the tab list and the hover,
+    and `chrome::build` draws the strip before the caption buttons.
 - Keys, in a fixed table in `crates/app/src/keymap.rs` (see
   *Keybindings*): `keymap::action(logical, physical, mods) -> Option<Action>`
   is pure. Letters match the logical key, as the clipboard keys do today;
