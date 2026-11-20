@@ -10,8 +10,10 @@
 //!   returned after the clear.
 //! - `tabs`: the shell is `xtask bench-shell`, driven through command files.
 //!   Opens 4 tabs and 4 split panes with `bench:tab-new` / `bench:split`
-//!   titles, then closes them with `bench:close`. Reports the cost of each
-//!   and whether closing returns it.
+//!   titles, goes once round the tabs with `bench:tab-next`, streams output
+//!   in the driver's (hidden) tab, then closes them with `bench:close`.
+//!   Reports the cost of each, whether closing returns it and the `pty-*`
+//!   threads, and checks that the hidden tab draws no frames.
 //! - `minimized`: minimizes the window, streams output and sets a title
 //!   while minimized, restores it; samples Private Bytes and the GPU memory
 //!   of the process at each step. Checks that nothing is drawn while
@@ -29,13 +31,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, HWND, LPARAM, LocalFree, RECT};
 use windows::Win32::System::Console::{
     CONSOLE_MODE, CONSOLE_SCREEN_BUFFER_INFO, ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
     GetConsoleMode, GetConsoleScreenBufferInfo, SetConsoleMode, SetConsoleOutputCP,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::Performance::{
@@ -43,7 +46,8 @@ use windows::Win32::System::Performance::{
     PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, PROCESS_VM_READ, TerminateProcess,
+    GetThreadDescription, OpenProcess, OpenThread, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    PROCESS_VM_READ, THREAD_QUERY_LIMITED_INFORMATION, TerminateProcess,
 };
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -68,6 +72,8 @@ const STREAM_MS: u64 = 3000;
 const SCROLLBACK_LINES: usize = 100_000;
 /// Memory still held after a clear below this counts as "returned".
 const RETURNED_SLACK_MB: f64 = 1.0;
+/// A round of `tab-next` through every tab moves Private Bytes at most this.
+const ROUND_SLACK_MB: f64 = 0.2;
 
 const USAGE: &str = "\
 usage: cargo xtask <task>
@@ -79,8 +85,9 @@ tasks:
       idle (default): 1 window, 1 tab, shell idle (< 35 MB).
       scrollback: memory added by <n> lines of scrollback (default 100000,
       < 15 MB), and whether a clear gives it back.
-      tabs: 4 extra tabs and 4 split panes (< 3 MB each), and whether
-      closing them gives the memory back.
+      tabs: 4 extra tabs and 4 split panes (< 3 MB each), a round of
+      tab switches, output in a hidden tab (no frames), and whether closing
+      them gives the memory and the threads back.
       minimized: memory and GPU memory while minimized, after output while
       minimized and after restoring; no frames while minimized, restore
       < 50 ms; then no frames while cloaked.
@@ -226,6 +233,49 @@ fn descendants(root: u32) -> Vec<(u32, String)> {
         }
     }
     out
+}
+
+/// Threads of process `pid` whose description (`std::thread::Builder::name`)
+/// starts with `prefix`.
+fn named_threads(pid: u32, prefix: &str) -> usize {
+    let mut n = 0;
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) else { return 0 };
+        let mut e = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
+        if Thread32First(snap, &mut e).is_ok() {
+            loop {
+                if e.th32OwnerProcessID == pid
+                    && let Ok(h) = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, e.th32ThreadID)
+                {
+                    if let Ok(name) = GetThreadDescription(h) {
+                        if name.to_string().is_ok_and(|s| s.starts_with(prefix)) {
+                            n += 1;
+                        }
+                        let _ = LocalFree(Some(HLOCAL(name.0.cast())));
+                    }
+                    let _ = CloseHandle(h);
+                }
+                if Thread32Next(snap, &mut e).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    n
+}
+
+/// Polls `named_threads` until it is `want` or `timeout` passes; returns the
+/// last count (threads exit on their own after a close).
+fn named_threads_settle(pid: u32, prefix: &str, want: usize, timeout: Duration) -> usize {
+    let t0 = Instant::now();
+    loop {
+        let n = named_threads(pid, prefix);
+        if n == want || t0.elapsed() > timeout {
+            return n;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 fn kill(pid: u32) {
@@ -640,14 +690,29 @@ fn bench_shell(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Sends `title <op>#<n>` and waits for the app's `bench op=<op>` ack.
-/// ConPTY only forwards a title that changed, hence the unique suffix.
-fn bench_step(t: &mut Launched, cmds: &mut Commands, op: &str) -> Result<(), String> {
+/// Sends `title <op>#<n>` and waits for the app's `bench op=<op>` ack;
+/// returns the rest of the ack line. ConPTY only forwards a title that
+/// changed, hence the unique suffix.
+fn bench_step(t: &mut Launched, cmds: &mut Commands, op: &str) -> Result<String, String> {
     cmds.send(&format!("title {op}#{}", cmds.next))?;
     match t.wait_line(&format!("bench op={op} "), Duration::from_secs(30))? {
-        Some(_) => Ok(()),
+        Some(rest) => Ok(rest),
         None => Err(format!("no ack for bench:{op} (no `bench op={op}` line)")),
     }
+}
+
+/// `ui_cpu_ms` and the other counters of a `bench:stats` ack.
+struct Stats {
+    at: Instant,
+    frames: u64,
+    ticks: u64,
+    cpu_ms: u64,
+}
+
+fn bench_stats(t: &mut Launched, cmds: &mut Commands) -> Result<Stats, String> {
+    let line = bench_step(t, cmds, "stats")?;
+    let get = |k| field(&line, k).ok_or_else(|| format!("bad stats ack: {line}"));
+    Ok(Stats { at: Instant::now(), frames: get("frames")?, ticks: get("ticks")?, cpu_ms: get("ui_cpu_ms")? })
 }
 
 fn bench_tabs(o: &Opts) -> Result<bool, String> {
@@ -658,19 +723,45 @@ fn bench_tabs(o: &Opts) -> Result<bool, String> {
     let first_frame = t.first_frame_ms()?;
     std::thread::sleep(Duration::from_secs(o.settle));
     let idle = sample(t.pid);
+    let threads_idle = named_threads(t.pid, "pty-");
 
     let mut steps = Vec::new();
+    let mut spawn_ms = Vec::new();
     for (op, n) in [("tab-new", TABS), ("split", PANES)] {
         for i in 1..=n {
-            bench_step(&mut t, &mut cmds, op)?;
+            let ack = bench_step(&mut t, &mut cmds, op)?;
+            spawn_ms.extend(field(&ack, "spawn_ms"));
             steps.push((format!("{op} {i}"), sample_stable(t.pid, Duration::from_secs(30))));
         }
     }
     let peak_kids: Vec<Mem> = descendants(t.pid).iter().map(|(p, _)| memory_of(*p).unwrap_or_default()).collect();
+    let threads_peak = named_threads(t.pid, "pty-");
+
+    // A round of Ctrl+Tab through every tab, back to the newest: each tab's
+    // frame is released as it is left.
+    let before_round = steps[TABS + PANES - 1].1;
+    for _ in 0..=TABS {
+        bench_step(&mut t, &mut cmds, "tab-next")?;
+    }
+    let after_round = sample_stable(t.pid, Duration::from_secs(30));
+
+    // Output in the driver's tab, which is hidden: no frames, a few ticks,
+    // and its title reaches its tab only.
+    let s0 = bench_stats(&mut t, &mut cmds)?;
+    cmds.send(&format!("stream {STREAM_MS}"))?;
+    let hidden_title = format!("hidden-tab#{}", cmds.next + 1);
+    cmds.send(&format!("title {hidden_title}"))?;
+    let seen = t.wait_line(&format!("bench title=bench:{hidden_title} "), Duration::from_secs(30))?.is_some();
+    let s1 = bench_stats(&mut t, &mut cmds)?;
+    let window = window_of(t.pid).map(window_title).unwrap_or_default();
+
+    let mut close_ms = Vec::new();
     for _ in 0..TABS + PANES {
-        bench_step(&mut t, &mut cmds, "close")?;
+        let ack = bench_step(&mut t, &mut cmds, "close")?;
+        close_ms.extend(field(&ack, "ms"));
     }
     let closed = sample_stable(t.pid, Duration::from_secs(30));
+    let threads_closed = named_threads_settle(t.pid, "pty-", threads_idle, Duration::from_secs(10));
     let (kids, log) = t.finish();
 
     let name = exe_name(&exe);
@@ -683,6 +774,7 @@ fn bench_tabs(o: &Opts) -> Result<bool, String> {
         print_mem(&format!("{name} {label}"), *m, &format!("   {delta:+.2} MB"));
         prev = *m;
     }
+    print_mem(&format!("{name} after a tab-next round"), after_round, "");
     print_mem(&format!("{name} all closed"), closed, "");
     println!(
         "  children at the peak: {} processes, {:.1} MB private",
@@ -706,7 +798,36 @@ fn bench_tabs(o: &Opts) -> Result<bool, String> {
     println!("  per tab {per_tab:.2} MB, budget {TAB_BUDGET_MB:.0} MB: {}", verdict(tab_ok));
     println!("  per pane {per_pane:.2} MB, budget {PANE_BUDGET_MB:.0} MB: {}", verdict(pane_ok));
     println!("  after closing: {left:.1} MB above idle, memory returned: {}", if returned { "yes" } else { "NO" });
-    Ok(tab_ok && pane_ok && returned)
+
+    let round = (mb(after_round.private) - mb(before_round.private)).abs();
+    let round_ok = round <= ROUND_SLACK_MB;
+    println!("  tab-next round: {round:.2} MB from before it (within {ROUND_SLACK_MB} MB): {}", verdict(round_ok));
+
+    let hidden_ms = s1.at.duration_since(s0.at).as_millis() as u64;
+    let (frames, ticks, cpu_ms) = (s1.frames - s0.frames, s1.ticks - s0.ticks, s1.cpu_ms - s0.cpu_ms);
+    let frames_ok = frames == 0;
+    // At most one tick per `TICK_EVERY` (250 ms) per pane with output (the
+    // driver's), plus the first.
+    let ticks_ok = ticks <= hidden_ms / 250 + 1;
+    // GetThreadTimes counts in scheduler ticks (~15.6 ms).
+    let cpu_ok = cpu_ms.saturating_mul(100) < hidden_ms;
+    let title_ok = seen && !window.starts_with("bench:");
+    println!("  hidden tab under output: {frames} frames over {hidden_ms} ms: {}", verdict(frames_ok));
+    println!("  background ticks: {ticks} (at most 4 a second): {}", verdict(ticks_ok));
+    println!("  UI thread CPU: {cpu_ms} ms (< 1 %): {}", verdict(cpu_ok));
+    println!(
+        "  hidden tab title seen: {}; window title {window:?} (the active tab's): {}",
+        if seen { "yes" } else { "no" },
+        verdict(title_ok)
+    );
+
+    let threads_ok = threads_idle == 2 && threads_peak == 2 + 2 * (TABS + PANES) && threads_closed == threads_idle;
+    println!(
+        "  pty-* threads: {threads_idle} idle, {threads_peak} at the peak, {threads_closed} after closing: {}",
+        verdict(threads_ok)
+    );
+    println!("  spawn ms (tab-new): {spawn_ms:?}; close ms: {close_ms:?}");
+    Ok(tab_ok && pane_ok && returned && round_ok && frames_ok && ticks_ok && cpu_ok && title_ok && threads_ok)
 }
 
 /// The visible top-level window of process `pid`.
