@@ -278,6 +278,9 @@ mod tests {
             at_least(t, "tab_text on tab_hover", t.tab_text, t.tab_hover, 4.5);
             at_least(t, "tab_text on button_hover", t.tab_text, t.button_hover.over(t.titlebar), 4.5);
             at_least(t, "tab_text_inactive", t.tab_text_inactive, t.titlebar, 3.0);
+            // An unfocused window's active tab, and a hovered inactive tab.
+            at_least(t, "tab_text_inactive on tab_active", t.tab_text_inactive, t.tab_active, 3.0);
+            at_least(t, "tab_text_inactive on tab_hover", t.tab_text_inactive, t.tab_hover, 3.0);
             at_least(t, "divider", t.divider, t.background, 1.5);
             at_least(t, "scrollbar", t.scrollbar.over(t.background), t.background, 1.5);
             // The close icon turns white on the red hover, in both themes.
