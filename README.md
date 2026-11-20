@@ -10,7 +10,7 @@ default.
 
 Status: **Phase 1 done** (own grid and VT): 9 MB private idle, 100k scrollback
 lines in +9.5 MB, vttest menus 1, 2, 3, 6 and 8 pass. See
-[docs/ROADMAP.md](docs/ROADMAP.md) and [docs/phase-1.md](docs/phase-1.md).
+[docs/ROADMAP.md](docs/ROADMAP.md) and [docs/phase-1/](docs/phase-1/README.md).
 
 ## Build
 

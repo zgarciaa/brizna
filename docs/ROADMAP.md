@@ -78,12 +78,12 @@ and each tab's shell are reported separately (every Windows terminal needs them)
   grapheme table, cold-page compression, reflow, selection + clipboard
   (OSC 52 write-only), mouse, win32-input-mode, config hot-reload.
   *Gate: reasonable vttest; 100k lines < 15 MB.* Design and results:
-  [phase-1.md](phase-1.md).
+  [phase-1/](phase-1/README.md).
 - **Phase 2 — Window, tabs and themes:** own dark (default) and light
   themes, custom title bar, tabs with drag-reorder, splits, multiple windows,
   SDF primitives, procedural box drawing, font fallback, scrollbar overlay,
   freeing hidden-tab and minimized resources. Proposal:
-  [phase-2.md](phase-2.md).
+  [phase-2/](phase-2/README.md).
 - **Phase 3 — Blocks + input editor:** injected shell integration (pwsh and
   bash/zsh for WSL) emitting OSC 133/OSC 7, `BlockList`, block cards, input
   editor (`ropey`), command palette, scrollback search.
@@ -126,7 +126,7 @@ ConPTY + pwsh spawn), first present ~30 ms.
 ### Phase 1 — done (2026-11-18)
 
 Design, per-milestone measurements, the vttest round and the post-`clear`
-residue analysis: [phase-1.md](phase-1.md).
+residue analysis: [phase-1/](phase-1/README.md).
 
 | Criterion | Result |
 |---|---|
@@ -142,7 +142,7 @@ residue analysis: [phase-1.md](phase-1.md).
   ~18 cells of 8 B. Real output averages 40–80 non-blank chars per line
   (320–640 B), so the uncompressed paged grid alone would land at 30–60 MB.
   *Resolved (2026-11-18):* cold-page compression moves from Phase 4 into
-  Phase 1 (see [phase-1.md](phase-1.md#paged-scrollback)); measured 11.5 MB
+  Phase 1 (see [milestone 6](phase-1/m06-cold-compression.md)); measured 11.5 MB
   in milestone 6.
 - First-frame time sits at the budget edge; candidates: create the device
   before the window (adapter + device don't need an HWND), defer atlas

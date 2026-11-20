@@ -3,6 +3,10 @@
 Native Windows terminal in Rust with its own look (dark theme by default) and
 a hard RAM budget.
 Roadmap, budget and design rationale: [docs/ROADMAP.md](docs/ROADMAP.md).
+Each phase is a folder, `docs/phase-N/`: a `README.md` (scope, milestone index,
+budget, gate) and one `mNN-<name>.md` per milestone with its goal, design and
+results. Implementing a milestone needs the README, its file and the earlier
+milestones it cites, not the whole phase.
 
 ## Hard rules
 

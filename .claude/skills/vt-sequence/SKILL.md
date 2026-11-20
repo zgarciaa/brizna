@@ -27,7 +27,7 @@ description: Add or fix support for a VT/ANSI escape sequence (CSI, ESC, OSC, DE
   drains them with `Term::take_responses` and writes them to the PTY.
 - Mouse and input modes are only tracked here (`Modes`); their encoders live
   in `brizna-app` (`mouse.rs`, `win32key.rs`, `input.rs`).
-- Design notes for all of this: `docs/phase-1.md`.
+- Design notes for all of this: `docs/phase-1/` (one file per milestone).
 
 ## Steps
 

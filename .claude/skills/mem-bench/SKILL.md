@@ -32,7 +32,7 @@ for 3 s and sets a title while minimized, then restores it. Besides Private
 Bytes it samples the GPU memory of the process (PDH `GPU Process Memory`),
 and it checks: 0 frames while minimized, UI thread CPU < 1 %, the title
 reaches the window, the GPU memory drops by at least the back buffers and
-the restore draws within 50 ms. Design: `docs/phase-2.md` (*Measurement*).
+the restore draws within 50 ms. Design: `docs/phase-2/m02-measurement.md`.
 
 The `scrollback` scenario points `APPDATA` at `target\mem-bench\scrollback`,
 whose `config.toml` makes `xtask emit-corpus` the shell. It measures idle
