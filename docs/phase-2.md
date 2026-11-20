@@ -599,77 +599,536 @@ foreground. `brizna-term` needs no change.
   steady-state frame allocates nothing. Idle Private Bytes must stay at
   9.1 MB (the larger `FrameCell` adds ~20 KB at 1400×800).
 
-### Font fallback
-- When no Hack face has a codepoint and no sprite covers it, the families in
-  the new `font.fallback = [...]` config are tried first (a Nerd Font for
-  prompt icons: they live in the Private Use Area, which system fallback
-  does not map), then `IDWriteFontFallback::MapCharacters` from the system.
-- The chosen face's file comes from `IDWriteLocalFontFileLoader` and is
-  memory-mapped read-only (`MapViewOfFile`: shared pages, not private),
-  then rasterized with swash and scaled down to fit its cells. Cell widths
-  stay wcwidth, as decided in Phase 1.
-- The DirectWrite factory is created on the first miss, so idle does not
-  change. At most 8 fonts stay mapped (LRU); misses are cached too, so a
-  glyph nobody has costs one lookup.
-- Monochrome only: color fonts draw as masks in the foreground color.
+### Tabs
+Milestone 8. Today `Running` holds one `session`, its `frame`, `cols` and
+`rows`; `UserEvent::Wakeup` and `ChildExited(code)` carry no id, and a child
+exit ends the process. `bench:tab-new` and `bench:split` open headless
+sessions in `Running::extra`. Hidden-window wakeups go through
+`background_tick` and `hidden_timers` (milestone 3), and the title bar
+(milestone 7) shows the terminal's title between the left edge and the
+caption buttons. Everything here stays inside the one window; milestone 12
+moves it into `WindowState`.
 
-### Windows, tabs and panes
-- `App` holds `Vec<WindowState>`: the winit `Window`, HWND, `Surface`,
-  chrome state, scale, the per-window mouse, modifier and focus state, and
-  `tabs` with the active index. `Tab { title, tree: PaneTree, focused }`;
-  `Pane { id, session, frame: Option<Frame>, rect, cols, rows }`.
-- `PaneId(u32)` is process-wide: `UserEvent::Wakeup(PaneId)` and
-  `ChildExited(PaneId, code)`. A wakeup from a pane that is not on screen
-  does not redraw; its damage waits in `Term` and the pane is marked dirty
-  when shown.
-- Closing cascades: a shell exits → its pane closes; the last pane closes
-  the tab, the last tab the window, the last window the process.
-- Ctrl+Shift+N opens a window in the same process, sharing `Gpu`. New tabs,
-  panes and windows start the configured shell in `shell.cwd` (following the
-  current directory needs OSC 7, Phase 3).
+- Model (`crates/app/src/tabs.rs`):
+  - `PaneId(u32)`, from a process-wide counter in `App`, never reused.
+  - `Pane { id, session, frame, cols, rows, title: String, program: String }`.
+    `title` is the last OSC 0/2 title, reused across updates (`clear` +
+    `push_str`), and `program` is the file stem of the shell that started
+    (`pwsh`), returned by `Session::spawn`.
+  - `Tab { panes: Vec<Pane>, focus: PaneId }`. A tab holds exactly one pane
+    until milestone 10 adds the tree over `panes`.
+  - `Running` replaces `session`, `frame`, `cols` and `rows` with `tabs:
+    Vec<Tab>` and `active: usize`. Panes are found by a linear search over
+    the tabs (tens of panes at most, no map).
+  - `UserEvent::Wakeup(PaneId)` and `ChildExited(PaneId, u32)`; the reader
+    thread and the exit callback capture their pane's id.
+- Drawing and wakeups:
+  - Only the active tab draws, and only drawn panes clear their
+    `wakeup_pending`. A wakeup from a drawn pane requests a redraw.
+  - Every other pane (in a hidden tab, or in a window that is not
+    `Visible`) is *undrawn* and goes through the background tick of
+    milestone 3. The window keeps its one `tick_at`: a wakeup from an
+    undrawn pane ticks that pane at once and schedules the deadline if
+    none is set; at the deadline `hidden_timers` swaps the flag of every
+    undrawn pane, ticks those that were set and schedules the next one if
+    any was. Under constant output that is at most 4 locks a second per
+    hidden pane, and none when idle.
+  - A tick takes the pane's `Outbox` as today. `bench:*` titles are ops
+    wherever they come from (the driver's tab is hidden after the first
+    `tab-new`). A changed title of a hidden tab, in a visible window,
+    requests a redraw for the bar; the active panes have no damage, so the
+    snapshot copies no rows.
+- Hidden-tab release, the same as a minimize does for the window: leaving a
+  tab sets each of its panes' `frame.cells = Vec::new()` and `cols = rows =
+  0`, and calls `Term::release_caches()`. Showing it marks its panes dirty
+  and redraws. A resize, DPI or font change lays out every tab, hidden ones
+  included, and resizes their PTYs, so a shell in a hidden tab reflows to
+  the real width instead of on the switch.
+- Titles: the tab's title is its focused pane's `title`, or `program` while
+  that is empty. `window.set_title` follows the active tab (on a switch and
+  on a title change of its focused pane), for the taskbar and Alt+Tab.
+- Layout: `chrome::layout(width, scale, tabs) -> ChromeLayout` stays a pure
+  function returning a `Copy` value, in physical px on whole pixels:
+  - The strip starts 8 logical px from the left edge. Tabs are all one
+    width, so tab `i` is at `tab_x0 + i · tab_pitch` and the layout needs no
+    list: `tab_w = clamp((avail + gap) / n − gap, 120, 240)` logical px,
+    with a gap of 4 between tabs.
+  - After the last tab, one gap, the new-tab button (28 × 28 logical,
+    centered vertically), then a drag area of at least 40 logical px, then
+    the caption buttons. `avail` is what is left for the tabs. At 1400
+    logical px wide `avail` is 1182: 4 tabs are 240 wide, 9 are 127, and
+    the 10th no longer fits at 120. Until milestone 9 a strip that
+    overflows keeps 120 px tabs and leaves the ones past its end
+    undrawn and unreachable by the pointer; the keys still reach them.
+  - A tab pill is the bar's height minus 5 logical px above and below
+    (26 logical at 36), radius half its height. The ✕ slot is 16 logical px
+    square, 6 from the tab's right end. The title starts 12 logical px in
+    and always stops before the ✕ slot, so it does not move on hover.
+  - `ChromeLayout` gains `tab_x0`, `tab_w`, `tab_pitch`, `tabs`, `new_tab`
+    and `drag_x0`.
+- Hit test: `chrome::hit` returns `HTCLIENT` on the tabs and the new-tab
+  button, so their pointer messages reach winit as client input, and
+  `HTCAPTION` on the rest of the bar (gaps, the drag area). The top resize
+  band still wins over a tab. In the client area,
+  `chrome::tab_hit(&layout, x, y) -> Option<TabHit>` with `Tab(i)`,
+  `Close(i)` and `NewTab`.
+- Pointer: a press, motion or wheel with `y` inside the bar goes to the bar,
+  below it to the pane. A drag that started in the pane (a selection or a
+  reported button) stays with the pane until its release, as today, and a
+  press in the bar never starts one. The app keeps `TabHover { tab:
+  Option<usize>, close: bool, new_tab: bool }`; a change redraws, and
+  `CursorLeft` clears it.
+  - Left press on a tab activates it; on its ✕ (shown on the active and the
+    hovered tab) it closes the tab on release over the same ✕. Middle click
+    on a tab closes it. A press on the new-tab button opens a tab on
+    release over it.
+- Drawing, into the window's `Scene` as milestone 7's bar (fills in
+  `under`, text and icons in `over`):
+  - The active tab is a `tab_active` pill with its title in `tab_text`; a
+    hovered inactive tab is a `tab_hover` pill; other tabs have no fill and
+    `tab_text_inactive` titles. While the window is unfocused every title
+    is `tab_text_inactive` and the active pill stays.
+  - The ✕ is two `SEGMENT`s, 8 logical px across, in the title's color;
+    under the pointer it sits on a `button_hover` circle (a `ROUNDED` of
+    radius 8). The new-tab button is a `+` of two segments, with a
+    `button_hover` rounded square under the pointer. Icon boxes on whole
+    pixels and strokes of `round(scale).max(1)` px, as milestone 7's.
+  - The terminal title that milestone 7 drew in the bar gives way to the
+    tabs.
+- Keys, in a fixed table in `crates/app/src/keymap.rs` (see
+  *Keybindings*): `keymap::action(logical, physical, mods) -> Option<Action>`
+  is pure. Letters match the logical key, as the clipboard keys do today;
+  Ctrl+1 … Ctrl+9 match the physical `KeyCode::Digit1..9`, so they work on
+  layouts whose digits need Shift. Ctrl+9 goes to the last tab, Ctrl+1 … 8
+  to that tab if it exists. The keymap runs before any encoding, in
+  win32-input-mode too, and a matched key is not sent to the shell.
+- Closing:
+  - Ctrl+Shift+W, the ✕, a middle click, or the shell exiting
+    (`ChildExited(id)`, logged when the code is not 0) closes the pane, and
+    so the tab in this milestone. The next active tab is the one to the
+    right, else the one to the left (`tabs::next_active(active, closed,
+    len)`, pure). Closing the last tab closes the window, which in this
+    milestone ends the process.
+  - Dropping a `Session` closes the pseudoconsole (`Pty::drop`); the reader
+    sees EOF and exits, and the writer exits once the reader's `tx` clone
+    is gone. The UI thread does not join them. Instead `--scenario tabs`
+    counts the process's `pty-*` threads (Toolhelp thread snapshot and
+    `GetThreadDescription`, which `std::thread::Builder::name` sets): 2 at
+    idle, 18 at the peak, back to 2 after closing.
+  - With `BRIZNA_BENCH` a close is acked with `bench op=close panes=<n>
+    ms=<n>`, the time the drop took on the UI thread. If
+    `ClosePseudoConsole` ever takes more than 16 ms, the drop moves to a
+    thread-pool work item; *Results* records the times.
+- New tabs start the configured shell in `shell.cwd`, spawned on the UI
+  thread at the active tab's grid size. With `BRIZNA_BENCH` the ack of
+  `bench:tab-new` carries `spawn_ms=<n>`; a spawn over 50 ms is recorded in
+  *Results* (moving it to a thread is left open).
+- Bench ops:
+  - `bench:tab-new` opens a real tab and makes it active. `bench:split`
+    still opens a headless session until milestone 10. `bench:close`
+    closes the newest thing a bench op opened, a tab or a headless session
+    (a stack of them in `Running`), never the driver's tab.
+  - `bench:tab-next` is Ctrl+Tab. `bench:stats` logs `bench op=stats
+    frames=<n> ticks=<n> ui_cpu_ms=<n>` (totals since startup; the xtask
+    subtracts).
+- Tests:
+  - `chrome.rs`: the layout with 1, 4, 9, 10 and 30 tabs at 100, 125, 150
+    and 175 % (equal widths within the clamp, whole-pixel edges, the
+    new-tab button after the last tab, the drag area at least 40 logical
+    px, buttons flush right); `hit` on a tab, the new-tab button, a gap, the
+    drag area and the top band over a tab; `tab_hit` on a title, the ✕ and
+    its edges.
+  - `keymap.rs`: every row of the table, a Spanish and an AZERTY layout
+    for the digits, and keys that must not match (Ctrl+T without Shift,
+    Ctrl+Alt+digits, which AltGr layouts type).
+  - `tabs.rs`: `next_active` for the first, a middle and the last tab.
+- `cargo xtask chrome-check` switches its shell to `bench-shell` (the bar is
+  what it checks) and opens two more tabs with `bench:tab-new`. It adds the
+  hit codes of a tab, the new-tab button and the drag area, and the hover
+  of a tab and of its ✕ through posted `WM_MOUSEMOVE`s (acked by `bench
+  op=tab-hover tab=<i> close=<bool>`), with a capture of each and pixel
+  checks of the `tab_active`, `tab_hover` and `button_hover` fills.
+- `--scenario tabs` adds, after the 4 tabs: a round of 4 `tab-next`, after
+  which Private Bytes are within 0.2 MB of before it (each tab's frame is
+  released as it is left); then `stats`, `stream 3000` in the driver's tab
+  (hidden), `title hidden-tab#<n>` and `stats` again: 0 frames, at most 4
+  ticks a second, UI thread CPU under 1 % of the time, and the window
+  title still `bench:…` of the active tab (the driver's title only reaches
+  its own tab).
+- Memory and allocations: a hidden tab costs its `Session` and `Term`
+  (0.25 MB measured with headless sessions) plus a few strings. The bar is
+  ~5 primitives per tab in the reused `Scene`, and tab titles are reused
+  `String`s; UI glyphs of non-ASCII titles are rasterized on first use.
+  Opening and closing tabs allocate; a steady frame does not.
+- Left open: tab titles from OSC 0 are taken as they come (no shortening of
+  paths); the per-tab cwd for new tabs needs OSC 7 (Phase 3).
 
-### Tab bar
-- Lives in the title bar row: tabs from the left, 120–240 logical px wide
-  and shrinking as they multiply, the new-tab button, a drag area, the
-  caption buttons.
-- The active tab is a `tab_active` pill (SDF); the × shows on hover and on
-  the active tab; middle click closes. The title is the focused pane's
-  OSC 0/2 title, or the shell program's name.
-- Drag to reorder: a press plus more than 4 px of horizontal motion starts
-  a drag; the tab follows the pointer within the bar and the others move one
-  slot at a time; release commits. No tear-off.
-- Overflow: at minimum width the strip scrolls with the wheel and keeps the
-  active tab visible.
+### Tab drag and overflow
+Milestone 9. After milestone 8 a press activates a tab, the strip has a fixed
+order, and a strip with more tabs than fit leaves the extra ones undrawn.
+`Scene::under` and `over` are not clipped, so nothing can draw a tab cut at
+the strip's edge.
+
+- Drag to reorder:
+  - A left press on a tab (not on its ✕) activates it and records
+    `TabDrag { index, press_x, grab_dx, active: false }`. More than 4
+    logical px of horizontal motion with the button held makes it active.
+    winit captures the pointer while a button is held, so motion outside
+    the window keeps arriving.
+  - While active, the dragged tab is drawn at `pointer_x − grab_dx`,
+    clamped to the strip, last (over its neighbours). Its slot is
+    `round((x − tab_x0 + scroll) / tab_pitch)`, clamped to the tabs; the
+    other tabs are laid out in order with the dragged one taken out and
+    put back at that slot, so they move one slot at a time. Positions are
+    computed per frame from the pointer; there is no animation.
+  - Moving the pointer out of the bar vertically keeps the drag (no
+    tear-off, see *Design*).
+  - Release commits: `tabs.remove(index)` and `tabs.insert(slot, …)`, which
+    reuse the `Vec`; `active` follows the dragged tab. Esc (taken by the
+    keymap only while a drag is active), a right press or losing focus
+    cancels it and the order stays.
+  - With `BRIZNA_BENCH` a commit logs `bench op=tabs order=<pane ids>`.
+- Overflow:
+  - When the tabs at 120 logical px do not fit in `avail`, the strip
+    scrolls: `scroll` in physical px, clamped to `[0, content − avail]`.
+  - The wheel over the strip scrolls it by one `tab_pitch` per notch; a
+    horizontal wheel and a touchpad's pixel deltas (x or y) scroll it by
+    their px.
+  - Activating, opening or closing a tab, and a resize, scroll the strip so
+    that the active tab is fully visible (`ensure_visible`, the least
+    movement that does it).
+  - The new-tab button stays right after the visible strip, so it never
+    scrolls away; the drag area keeps its 40 logical px.
+  - While a dragged tab is within 24 logical px of either end of the
+    visible strip, the strip scrolls 8 logical px every 40 ms toward it
+    (the `AUTOSCROLL_EVERY` deadline of the selection drag, through
+    `about_to_wait`).
+- Clipping: `Prim::Clip(Option<Rect>)` in `Scene`. In a layer it closes the
+  current draw range and sets the scissor for the primitives after it, up
+  to the next `Clip` or the layer's end (`None` is the whole surface). The
+  strip's pills, titles and ✕s go between `Clip(Some(strip))` and
+  `Clip(None)`, so a tab at either end is cut cleanly. It costs one or two
+  more draws per frame.
+- Closing with the ✕: the tab widths are frozen (`ChromeLayout` gets a
+  `frozen_w`) while the pointer stays in the strip, so the next tab's ✕
+  lands under the pointer and a row of tabs can be closed with repeated
+  clicks; they are laid out again when the pointer leaves the strip.
+- Tests (`chrome.rs`): the slot for pointer positions at both ends, between
+  two slots and past the strip; the reorder as a pure function over a list
+  of ids (to the left, to the right, back to its own slot); the scroll
+  clamp and `ensure_visible` for the first, the last and a middle tab; hits
+  with a scroll offset (a tab cut at the edge is hit only in its visible
+  part); the frozen width. WARP (`d3d11.rs`): a rect half outside a
+  `Clip` leaves the outside clear, and the primitives after `Clip(None)`
+  are not clipped.
+- `cargo xtask chrome-check` adds a drag of the first tab to the third slot
+  with posted `WM_LBUTTONDOWN`, `WM_MOUSEMOVE` steps and `WM_LBUTTONUP`
+  (checked against `bench op=tabs order=`), a cancelled drag (Esc), and an
+  overflow step: 20 tabs through `bench:tab-new`, then a capture with the
+  last tab active and visible and pixel checks that nothing of a tab is
+  drawn past the strip's end.
+- Memory and allocations: the drag state and the scroll are a few fields;
+  the reorder moves elements of the existing `Vec`. 0 allocations per frame
+  while dragging and while scrolling the strip.
 
 ### Splits
-- `PaneTree` is an arena of `Leaf(PaneId) | Split { dir, ratio, a, b }`.
-  Layout is a pure function of the tab rect and the cell metrics: pane rects
-  snap to whole cells (the remainder goes to padding), dividers are 1
-  logical px with a 6 px hit zone.
-- Split right or down (the new pane takes half and starts the shell), close
-  (the sibling takes the space), focus by direction (the nearest pane that
-  overlaps on the other axis), resize by dragging a divider (each side keeps
-  at least 10 columns and 3 rows).
-- Unfocused panes get a `pane_dim` overlay and a hollow cursor. A pane's PTY
-  is resized only when its columns or rows change.
-- Unit tests: snapping, closing collapses the tree, directional focus,
-  ratio clamps.
+Milestone 10. After milestone 8 a tab holds one pane, which takes the whole
+area below the bar; `Frame::rect` is that area and the renderer already draws
+any number of panes, each clipped to its `rect` (milestone 6).
+`bench:split` still opens a headless session.
+
+- Tree (`crates/app/src/panes.rs`, pure, generic over the leaf id so the
+  tests need no session):
+  - `PaneTree` is an arena: `Vec<Node>` with a free list and a root, `Node
+    = Leaf(PaneId) | Split { dir: Dir, ratio: f32, a: NodeIdx, b: NodeIdx }`.
+    `Dir::Right` puts `b` to the right of `a` (a vertical divider),
+    `Dir::Down` below it. `ratio` is `a`'s share.
+  - `Tab` gains `tree`, and reused `rects: Vec<(PaneId, Rect)>` and
+    `dividers: Vec<Divider { rect, hit, node, dir }>`, laid out again only
+    when the layout changes (a split, a close, a divider drag, a resize, a
+    DPI or font change), not per frame.
+- Layout: `panes::layout(&tree, rect, cell, pad, divider_px, &mut rects,
+  &mut dividers)` in physical px:
+  - A split takes `divider_px = round(scale).max(1)` out of its extent and
+    gives `a` `2·pad + round((ratio · avail − 2·pad) / cell) · cell`, so `a`
+    holds whole cells; `b` gets the rest. Every pane keeps the configured
+    padding inside its rect, and the remainder of the last pane in each
+    direction goes to its right or bottom padding.
+  - Each side keeps at least 10 columns and 3 rows: `a` is clamped, and a
+    window too small for both gives the leftover to `b`.
+  - A divider's hit zone is 6 logical px across, centered on it.
+  - At 1400×800 logical and 125 % (132×35 cells of 13×26 px, padding 15 px,
+    1 px dividers), splitting the new pane right, down, right, down gives
+    65 | 64 × 35, then 64 × 17 / 17, then 31 | 31 × 17, then 31 × 8 / 8.
+- Operations:
+  - Split right (Ctrl+Shift+D) or down (Ctrl+Shift+E): the focused leaf
+    becomes a `Split` with ratio 0.5 whose `b` is the new pane. The new
+    pane is laid out first, its shell spawned at that grid size, and it
+    takes the focus. A split that cannot give both sides 10×3 is refused
+    (logged, nothing changes).
+  - Close (Ctrl+Shift+W, the shell exiting): the sibling subtree takes the
+    parent's place and space, and the focus goes to the sibling subtree's
+    leaf whose rect is nearest the closed pane's center. The last pane
+    closes the tab (milestone 8).
+  - Focus by direction (Ctrl+Alt+arrows): among the panes beyond the
+    focused one's edge in that direction that overlap it on the other
+    axis, the nearest; ties go to the largest overlap, then to the top or
+    left one. No pane in that direction: nothing happens.
+  - A press in an unfocused pane focuses it, then is handled as usual
+    (selection, mouse report, paste).
+- Focus and dim:
+  - The snapshot's `focused` is the window's focus and the pane being the
+    tab's focus, so unfocused panes draw the hollow cursor.
+  - Unfocused panes get a `pane_dim` rect over their `rect` in `over`.
+  - A pane focus change sends `\x1b[O` to the old pane and `\x1b[I` to the
+    new one, each only if its terminal has focus events on; a window focus
+    change sends them to the focused pane only.
+- Dividers:
+  - `divider` rects in `over`. Over a hit zone the cursor becomes
+    `CursorIcon::ColResize` or `RowResize` (`window.set_cursor`), back to the
+    default when it leaves.
+  - A left press in a hit zone drags that split: the pointer sets `ratio`,
+    clamped by the 10×3 minimum, and the tab is laid out again; the
+    dragged divider is drawn in `accent`. A pane's PTY and `Term` are
+    resized only when its columns or rows change.
+  - Dividers take the press before the panes do.
+- Input routing:
+  - Keys go to the focused pane. Copy and paste act on it too.
+  - The wheel goes to the pane under the pointer, focused or not.
+  - A press goes to the pane under the pointer, which captures the pointer
+    until the release: `Mouse` gains `pane: Option<PaneId>`, and
+    `cell_at`, the selection, the autoscroll and the mouse reports use that
+    pane's `rect` and grid.
+- Rendering: `render(&mut surface, &scene, tab.panes.iter().map(|p|
+  &p.frame))`, a `Clone` iterator over the active tab. N panes cost N + 2
+  draws (plus milestone 9's clip).
+- Hidden-tab release and the background tick cover every pane of a tab.
+- `bench:split` splits the focused pane of the active tab for real,
+  alternating right and down (the sizes above), and the headless
+  `Running::extra` sessions go away.
+- Tests (`panes.rs`, at 100, 125 and 150 % and several window sizes):
+  - Snapping: every pane's grid area is whole cells, the rects and
+    dividers tile the tab's rect exactly, nothing overlaps.
+  - Splitting and closing: closing `a` or `b` at any depth collapses the
+    tree, the sibling takes the parent's rect, and freed nodes are reused.
+  - Directional focus in a 2×2 grid, an L shape and three side by side,
+    with the tie rules.
+  - Ratio clamps at the 10×3 minimum on both sides; a refused split.
+  - Divider hit zones, and that a zone wins over the panes' cells.
+- `cargo xtask chrome-check` adds a state with two splits (right, then
+  down): pixel checks of a `divider` column and of the `pane_dim` overlay
+  on an unfocused pane, and captures in both themes.
+- Memory and allocations: a pane costs its `Session`, `Term` and `Frame`
+  (20 B per cell of its own grid: the panes of a tab together hold at most
+  the window's cells). The layout buffers are reused. 0 allocations per
+  frame with 3 tabs, 2 splits and output in every pane.
 
 ### Scrollbar overlay
-- A rounded thumb 6 logical px wide at the pane's right edge, inside the
-  padding. Shown while `display_offset > 0` and for ~1 s after a scroll,
-  hidden with `ControlFlow::WaitUntil` (no animation loop). Height is
-  proportional to the view over the whole history, at least 24 px. Dragging
-  it scrolls; hidden on the alt screen.
+Milestone 11. Today the scrollback is only reachable with the wheel,
+Shift+PageUp/PageDown and the selection's autoscroll; nothing shows where the
+view is. `Term` has `display_offset()`, `scrollback_len()`, `is_alt_screen()`
+and `scroll_display(delta)`.
 
-### Freeing resources
-- Hidden tabs drop their panes' `Frame` and the scrollback decode cache
-  (`Term::release_caches()`: two hot-page slots of 64 KiB); the grid stays.
-  Showing a tab reallocates and marks everything dirty.
-- Minimized and occluded windows draw nothing until they are visible again;
-  see the next section.
-- Closing a pane, tab or window returns all of it: threads joined, the
-  pseudoconsole closed, `Term` and its page pool dropped.
+- Per pane `ScrollInfo { offset, len, alt }`, copied under the snapshot's
+  lock, and `scroll_until: Option<Instant>`.
+- Geometry (`crates/app/src/scrollbar.rs`, pure, physical px):
+  - The track is 6 logical px wide, its right edge 3 logical px inside the
+    pane's right edge, so with the default 12 px padding it sits in the
+    padding with 3 px on each side (with less padding it overlaps the last
+    column, translucent). It runs from 3 logical px below the pane's top to
+    3 above its bottom.
+  - The thumb is `max(24 logical, track · rows / (rows + len))` tall (at
+    most the track), at `track_y + (track − thumb) · (len − offset) / len`:
+    offset 0 is at the bottom, `len` at the top.
+  - Drawn as a pill (`ROUNDED`, radius 3 logical) in `scrollbar` into
+    `over`, after the panes and their dim.
+- When it shows:
+  - While `offset > 0`; for 1 s after any change of `offset`, whatever
+    caused it (wheel, keys, the selection's autoscroll, a drag of the
+    thumb, a resize); and while the pointer is in the hit zone (12 logical
+    px at the pane's right edge) and the scrollback is not empty.
+  - Never on the alternate screen or with an empty scrollback.
+  - The 1 s is `scroll_until`; `about_to_wait` merges the earliest
+    deadline into `ControlFlow::WaitUntil` and the redraw at it removes the
+    thumb. No fade, no animation loop.
+- Pointer, while the thumb is shown (the hit zone takes the press before the
+  selection and the mouse reports):
+  - A press on the thumb drags it: the pointer's offset in the thumb is
+    kept, and each move converts the thumb's top back into an offset and
+    applies the difference with `scroll_display`. `Term` does not change.
+  - A press on the track above or below the thumb scrolls one page (`rows
+    − 1`, as Shift+PageUp).
+- With `BRIZNA_BENCH`, `bench:scroll-page` scrolls the focused pane one page
+  up and `bench:scroll-end` back to the bottom.
+- Tests (`scrollbar.rs`): the minimum height, the thumb at both ends and in
+  the middle, proportional sizes, the round trip from a thumb position to an
+  offset and back within one line at several track and history sizes, and
+  hidden on the alternate screen, with an empty scrollback and after the
+  timeout.
+- `cargo xtask chrome-check` adds a scrollbar step: `bench-shell` prints a
+  few screens, `bench:scroll-page` shows the thumb (pixel check of its
+  color over the background, captures in both themes), then
+  `bench:scroll-end` and a capture 1.5 s later without it.
+- Memory and allocations: a few fields per pane and one primitive per shown
+  thumb. A drag through cold pages decodes them through the scrollback's
+  two hot slots (Phase 1); 0 allocations per frame is checked by hand with
+  `alloc-count` on 100k lines of `emit-corpus` while dragging the thumb from
+  the bottom to the top, recorded in *Results*.
+
+### Multiple windows
+Milestone 12. Today `App` holds one `Running` (window, HWND, `Gpu`, surface,
+scene, tabs, visibility and timers) next to per-window state of its own
+(`modifiers`, `focused`, `mouse`, `shown`). The `Gpu` and its surface split
+already exists (milestone 6); the `Text` it owns has one size, and `trim()`
+runs on every minimize.
+
+- Structure:
+  - `App { gpu: Option<D3D11Gpu>, windows: Vec<WindowState>, next_pane, … }`.
+    `WindowState` takes what is per window: the winit `Window`, HWND,
+    `Surface`, `Scene`, chrome state, `FontId`, scale, `tabs` and `active`,
+    `Mouse`, modifiers, focus, `shown`, `Visibility` and its timers.
+  - Window events find their window by `WindowId`, user events by `PaneId`
+    or HWND, all by linear search. `about_to_wait` merges the deadlines of
+    every window.
+  - The cloak hook of milestone 7 is installed once per process; its
+    callback sends the event's HWND, which picks the window.
+- New window (Ctrl+Shift+N, and `bench:window-new`): a window of the
+  configured size at the system's default position (`CW_USEDEFAULT`, which
+  cascades), the `system_theme` and `chrome` subclasses, the
+  `SWP_FRAMECHANGED` resize of milestone 7, a surface on the shared `Gpu`
+  and one tab with the configured shell. It is shown after its first
+  present, like the first. Only the first window overlaps the device
+  creation with the shell spawn.
+- Font sizes per scale (left open in milestone 6):
+  - The trait's `set_font` becomes `font(px, line_height, ui_px) ->
+    Result<FontId>`, which returns the existing set for equal sizes or adds
+    one, and `release_font(FontId)`. `cell_metrics` and `ui_metrics` take a
+    `FontId`, and `Scene::reset` gets the window's `FontId`, so `render`
+    draws with it.
+  - `Text` keeps the faces once and the metrics per set; the sprites are
+    drawn per set (they depend on the cell size).
+  - `GlyphCache` keys become `(ch, font, set)`, and each set has its own
+    ASCII fast path (1024 entries, ~14 KB).
+  - At most 4 sets. Each window holds one; a DPI change asks for the new
+    set and releases the old one. A set with no window left has its cache
+    entries removed (its atlas space comes back at the next atlas reset or
+    `trim`). A fifth distinct scale reuses the nearest set and logs it.
+  - A font change in the config replaces every set.
+- Resources:
+  - A minimized window calls `trim_surface` on its own surface; `Gpu::trim`
+    runs only when no window is visible. A restore of any window brings the
+    `Gpu` back as today (instance buffer and atlas grow on demand).
+  - Device lost: a new `Gpu`, then each window's `recreate_surface` (each
+    drops its old swapchain first) and `font` again.
+  - A theme change (config or `SystemTheme`) applies to every window: their
+    `set_theme`, border color and full redraw. Each window's subclass
+    forwards the same `WM_SETTINGCHANGE`; `apply_theme` is a no-op when the
+    theme did not change, so the repeats cost nothing.
+  - A config reload lays out every window.
+- Closing: the close button, Alt+F4 or the last tab closing closes that
+  window: its sessions, surface, font set and window are dropped. The last
+  window ends the process. `bench:window-close` closes the newest window,
+  never the driver's.
+- `cargo xtask mem-bench --scenario windows` (`bench-shell`, as `tabs`): idle,
+  2 × `window-new` with a stable sample after each, the GPU memory of the
+  process at each step (PDH, as in `minimized`), 2 × `window-close`, a last
+  sample. Per window = (after both − idle) / 2 < 8 MB; after closing within
+  1 MB of idle and the `pty-*` threads back to 2. The GPU memory per window
+  is reported, not budgeted.
+- Tests:
+  - WARP (`d3d11.rs`): two offscreen targets drawn alternately with two
+    `FontId`s of different sizes; the glyphs have each set's size, and the
+    second draw of each target is identical to its first (the sets do not
+    evict each other).
+  - `atlas.rs`: the same char in two sets gives two entries; releasing a
+    set removes its entries only.
+- Memory and allocations: a window costs its winit window, `Scene`,
+  surface (back buffers, outside Private Bytes on this adapter, see
+  milestone 2) and its tab. 0 allocations per frame with two windows drawing
+  output.
+- Left open: tearing a tab off into a new window (out of scope, see
+  *Design*); remembering window positions.
+
+### Font fallback
+Milestone 13. Today `Text::rasterize` tries the styled Hack face, then Hack
+Regular, then draws Hack's `.notdef`. Sprites (milestone 5) cover box drawing,
+blocks, Powerline and the scan lines before Hack is asked. UI text counts
+every char as one advance (milestone 6). Cell widths come from `brizna-term`'s
+wcwidth; wide cells carry `cell_flags::WIDE`.
+
+- Lookup, on a glyph cache miss for a char no sprite covers: the styled Hack
+  face, Hack Regular, the families in the new `font.fallback = [...]`
+  config, then the system fallback. The first face that has the char draws
+  it; none draws Hack's `.notdef`. The cache key does not change: the entry
+  for `(ch, font)` holds whatever face drew it.
+  - Configured families (for Nerd Font icons, which live in the Private
+    Use Area that system fallback does not map): `FindFamilyName` in the
+    system font collection, `GetFirstMatchingFont` at the cell's weight
+    and style, `HasCharacter`.
+  - System fallback: `IDWriteFactory2::GetSystemFontFallback` and
+    `MapCharacters` over the one char, with no base collection or family,
+    the cell's weight and style, and the user's locale
+    (`GetUserDefaultLocaleName`, which picks the CJK variant). It needs an
+    `IDWriteTextAnalysisSource`, implemented in `brizna-render` with the
+    `windows` crate's `#[implement]` (`windows-implement` is already in
+    the dependency tree; no crate is added).
+  - Bold and italic ask the family for that weight and style; when it has
+    none the regular face draws, with no synthetic bold or slant.
+- Faces:
+  - The chosen font's file: `CreateFontFace`, `GetFiles`, the reference
+    key and `IDWriteLocalFontFileLoader::GetFilePathFromKey`. A font that
+    is not a local file is skipped.
+  - The file is opened and mapped read-only (`CreateFileMappingW`,
+    `MapViewOfFile`): file-backed shared pages, not private memory. swash
+    reads it with the face's index (`GetIndex`), so `.ttc` collections
+    work.
+  - Known faces are a small list of (path, index); at most 8 of them are
+    mapped at a time, least recently used unmapped first. Glyphs already
+    in the atlas are bitmaps and stay.
+  - A map `char → Option<face>` remembers every answer, misses included,
+    so a char nobody has costs one lookup.
+- Placement:
+  - Rasterized at the terminal size (or the UI size for `UI_*` ids). If
+    the glyph's advance is wider than `span` cells (2 for a wide char, by
+    wcwidth) or its box is taller than the cell, the size goes down by that
+    ratio and it is rasterized again. It is centered in its cells on Hack's
+    baseline. Cell widths stay wcwidth, as decided in Phase 1.
+  - The span comes with the miss: `push_pane` passes 2 for `WIDE` cells,
+    and UI text uses `unicode-width` (already in the workspace for
+    `brizna-term`; now also a dependency of `brizna-render`). `text::fit`
+    counts wide chars as two advances.
+- Monochrome only: color fonts (Segoe UI Emoji) draw their outline glyphs as
+  masks in the text color; the RGBA emoji atlas is out of scope.
+- The DirectWrite factory (`DWriteCreateFactory(SHARED)`) and the system
+  fallback are created on the first char Hack lacks, so idle does not change.
+- `font.fallback` is a list of family names, empty by default, with parse
+  tests; a reload that changes it clears the fallback state and the glyph
+  cache, as a font change does.
+- New `windows` features in `brizna-render`: `Win32_Graphics_DirectWrite`,
+  `Win32_Globalization` (`GetUserDefaultLocaleName`), `Win32_Storage_FileSystem`
+  and `Win32_System_Memory`.
+- Review sample: `glyph-sample` gains a fallback block: ♦ and the vttest
+  menu 3 control pictures (`ESC ( 0` then `` ` `` and `b`–`e`, `h`, `i`),
+  ✓ ✗ ★ → ⏎, Japanese, Chinese and Korean text, an emoji, and Nerd Font
+  icons (U+E0A0, U+F115, U+E7A8, U+F07B). `cargo xtask screenshot` writes
+  `font.fallback = ["Symbols Nerd Font Mono"]` into its config; if that font
+  is not installed, *Results* says so and the icons draw `.notdef`.
+- `cargo xtask mem-bench --scenario fallback` (`bench-shell`, new command
+  `fallback` that prints the same block): idle, then the block, its title
+  ack and a stable sample. The first use costs < 2 MB private.
+- Tests:
+  - The placement for wide and narrow glyphs at the six cell sizes of
+    milestone 5 (never past its cells, centered, scaled only when needed).
+  - The LRU of mapped faces, and that an unmapped face's glyphs stay
+    cached.
+  - 'あ' resolves through the system fallback to a face that rasterizes a
+    non-empty mask; a Private Use Area char with nothing configured is a
+    cached miss (the second lookup does not reach DirectWrite).
+  - Config: `font.fallback` parses, defaults to empty, rejects a non-list.
+- Memory and allocations: fallback state is created once and the maps grow
+  with new chars only; a steady frame allocates nothing.
+- Left open: complex shaping with `rustybuzz` and color emoji (see
+  *Design*); fonts installed while brizna runs are seen on the next start.
 
 ### Minimized and occluded windows
 Milestone 3. Today a minimized window calls `trim()` and then draws again on
@@ -789,21 +1248,36 @@ swapchain nobody sees (see the milestone 2 baseline).
   least two BGRA back buffers at the client size (physical px: the xtask
   reads it in a per-monitor DPI context), Private Bytes do not rise above
   visible, and the restore draws within 50 ms.
+- Milestones 8–13 add, all ignored without `BRIZNA_BENCH`:
+  - Ops: `tab-next`, `stats` (frames, background ticks, UI thread CPU),
+    `scroll-page` and `scroll-end`, `window-new` and `window-close`;
+    `tab-new` and `split` open real tabs and panes from milestones 8 and 10.
+  - `tabs`: the `pty-*` thread count at idle, at the peak and after
+    closing; a round of `tab-next` that must not grow Private Bytes; output
+    streamed into a hidden tab with 0 frames (milestone 8).
+  - `--scenario windows`: 2 extra windows, each < 8 MB, returned when they
+    close (milestone 12).
+  - `--scenario fallback`: the first use of font fallback, < 2 MB private
+    (milestone 13).
+  - `bench-shell` gains the command `fallback`, which prints the fallback
+    block of `glyph-sample`.
 - A scenario that fails midway still kills the terminal and its children.
 
 ### Keybindings
-Fixed table in `crates/app/src/keymap.rs` (configurable later). The
-clipboard and scrollback keys from Phase 1 stay.
+Fixed table in `crates/app/src/keymap.rs` (configurable later), checked
+before any key encoding. The clipboard and scrollback keys from Phase 1 stay.
+Letters match the logical key; digits match the physical key.
 
-| Action | Keys |
-|---|---|
-| New tab | Ctrl+Shift+T |
-| Close pane (tab when it is the last) | Ctrl+Shift+W |
-| Next / previous tab | Ctrl+Tab / Ctrl+Shift+Tab |
-| Go to tab n | Ctrl+1 … Ctrl+9 |
-| Split right / down | Ctrl+Shift+D / Ctrl+Shift+E |
-| Focus pane | Ctrl+Alt+arrows |
-| New window | Ctrl+Shift+N |
+| Action | Keys | Milestone |
+|---|---|---|
+| New tab | Ctrl+Shift+T | 8 |
+| Close pane (tab when it is the last) | Ctrl+Shift+W | 8 (pane from 10) |
+| Next / previous tab | Ctrl+Tab / Ctrl+Shift+Tab | 8 |
+| Go to tab n (Ctrl+9: the last) | Ctrl+1 … Ctrl+9 | 8 |
+| Cancel a tab drag | Esc (only while dragging) | 9 |
+| Split right / down | Ctrl+Shift+D / Ctrl+Shift+E | 10 |
+| Focus pane | Ctrl+Alt+arrows | 10 |
+| New window | Ctrl+Shift+N | 12 |
 
 ### Budget
 The roadmap budget stays. Proposed additions:
@@ -889,20 +1363,93 @@ The roadmap budget stays. Proposed additions:
    buttons; 0 allocations per frame with `alloc-count` while hovering the
    buttons and under output; idle Private Bytes unchanged (9.1–9.2 MB),
    first frame not slower than milestone 6, `--scenario tabs` unchanged.
-8. Tabs: model, tab bar, keys, hidden-tab release → per-tab budget.
-9. Tab drag-reorder and overflow.
-10. Splits → per-pane budget.
-11. Scrollbar overlay.
-12. Multiple windows → per-window budget.
-13. Font fallback.
-14. Gate round and results in *Results*.
+8. Tabs: `Pane` / `Tab` and `PaneId` events, the tab strip in the title
+   bar (pills, ✕, new-tab button, hover, middle click), `keymap.rs`, the
+   background tick for hidden tabs, hidden-tab release, closing cascade,
+   real tabs behind `bench:tab-new`, `tab-next` and `stats`. Done when: the
+   `chrome.rs`, `keymap.rs` and `tabs.rs` tests pass; `cargo xtask
+   chrome-check` passes in both themes with 3 tabs (hit codes of a tab, the
+   new-tab button and the drag area; tab and ✕ hover colors) and its
+   captures are reviewed in *Results*; `--scenario tabs`: each tab < 3 MB,
+   within 1 MB of idle after closing, the `pty-*` threads back to 2, the
+   `tab-next` round within 0.2 MB, and 0 frames, at most 4 ticks a second
+   and under 1 % UI thread CPU while the hidden driver tab streams output;
+   the close times are recorded; 0 allocations per frame with `alloc-count`
+   with 3 tabs while hovering the strip and under output; idle Private Bytes
+   unchanged (9.1–9.2 MB), first frame not slower than milestone 7;
+   checklist: every key of the table for this milestone, middle click, the
+   taskbar title follows the active tab, a shell in a hidden tab is resized
+   with the window (its prompt is at the new width when shown), closing the
+   last tab exits.
+9. Tab drag-reorder and overflow: `TabDrag`, the strip's scroll and
+   `ensure_visible`, the edge autoscroll while dragging, `Prim::Clip`,
+   frozen widths after a ✕ close. Done when: the `chrome.rs` and WARP tests
+   pass; `cargo xtask chrome-check` passes with the drag (order acked), the
+   cancelled drag and the 20-tab overflow (the active tab visible, nothing
+   drawn past the strip), captures reviewed in *Results*; 0 allocations per
+   frame while dragging and scrolling the strip; checklist: drag a tab to
+   both ends of an overflowing strip, wheel and touchpad scrolling, Esc
+   cancels, closing a row of tabs with repeated clicks on one spot.
+10. Splits: `PaneTree` and its layout, split, close, directional focus,
+    click to focus, `pane_dim`, divider drag and cursor, per-pane input
+    routing, real panes behind `bench:split`. Done when: the `panes.rs`
+    tests pass; `--scenario tabs`: each pane < 3 MB and the memory returned
+    after closing; `cargo xtask chrome-check` passes with the split state
+    (`divider` and `pane_dim` pixels), captures reviewed; 0 allocations per
+    frame with 3 tabs, 2 splits and output in every pane; checklist: a TUI
+    (vim, htop through WSL) in a pane follows a divider drag and a window
+    resize, focus events reach the right pane, the wheel scrolls the pane
+    under the pointer, closing panes collapses the layout down to the tab.
+11. Scrollbar overlay: `ScrollInfo`, `scrollbar.rs`, show and hide rules
+    with the 1 s deadline, thumb drag and track paging,
+    `bench:scroll-page` / `scroll-end`. Done when: the `scrollbar.rs` tests
+    pass; `cargo xtask chrome-check` shows the thumb and its removal in both
+    themes, captures reviewed; 0 allocations per frame with `alloc-count`
+    while dragging the thumb through 100k lines of cold pages (recorded in
+    *Results*); no wakeups or frames while the thumb is hidden and nothing
+    changes; idle Private Bytes unchanged.
+12. Multiple windows: `WindowState`, Ctrl+Shift+N, font sets per scale
+    (`FontId`), `Gpu::trim` only when no window is visible, device lost
+    across windows, per-window closing, `--scenario windows`. Done when: the
+    WARP and `atlas.rs` tests pass; `--scenario windows`: each window
+    < 8 MB, within 1 MB of idle and the `pty-*` threads back to 2 after
+    closing, GPU memory per window recorded; with two windows, minimizing
+    one trims only its surface (logged) and restoring it draws within
+    50 ms; 0 allocations per frame with two windows under output; mixed DPI
+    tried with a second monitor at another scale if one is available (else
+    *Results* says so and the WARP test stands in); `--scenario tabs` and
+    `--scenario minimized` unchanged; the milestone 7 window checklist on
+    the second window.
+13. Font fallback: `font.fallback`, DirectWrite system fallback with the
+    `IDWriteTextAnalysisSource`, mapped font files with an LRU of 8, cached
+    misses, placement into one or two cells, wide chars in UI text, the
+    fallback block in `glyph-sample`, `--scenario fallback`. Done when: the
+    fallback and config tests pass; `--scenario fallback` < 2 MB on first
+    use and idle Private Bytes unchanged (no factory at idle); the glyph
+    sample's captures in both themes show ♦, the control pictures, the
+    symbols, CJK and Korean in their cells, the emoji as a mask and the
+    Nerd Font icons (or *Results* records that the font is missing),
+    reviewed in *Results*; vttest menu 3 shows ♦ and the control pictures;
+    a CJK tab title draws in the tab; 0 allocations per frame with
+    `alloc-count` on the glyph sample.
+14. Gate round: every item of *Gate criteria*, each with its command
+    (`mem-bench` idle, `tabs`, `windows`, `scrollback`, `minimized` and
+    `fallback`; `alloc-count` with 3 tabs, 2 splits, the pointer on the
+    strip and the scrollbar dragged through cold pages; a hidden tab under
+    output; `chrome-check` and `screenshot --sample themes|glyphs|ui` at
+    100, 125 and 150 %, the scale changed by hand; the window and rendering
+    checklists). Results go to *Results*; the roadmap's budget rows lose
+    "proposed" and get the measured values, Phase 2 is marked done in its
+    *Status*, and `CLAUDE.md` lists the new xtask commands and scenarios.
 
 ### Gate criteria
 - `cargo xtask mem-bench`: idle < 35 MB with the title bar and tab bar,
   first frame < 150 ms; `--scenario tabs`: each extra tab and each extra
-  pane < 3 MB, within 1 MB of idle after closing them; an extra window
-  < 8 MB and returned when it closes; `--scenario scrollback` still
-  < 15 MB; `--scenario minimized` shows the drop.
+  pane < 3 MB, within 1 MB of idle after closing them, the `pty-*` threads
+  back to 2; `--scenario windows`: an extra window < 8 MB and returned when
+  it closes; `--scenario fallback`: < 2 MB on first use;
+  `--scenario scrollback` still < 15 MB; `--scenario minimized` shows the
+  drop.
 - 0 allocations per frame (`alloc-count`) with 3 tabs, 2 splits, the
   pointer hovering the tab bar, the scrollbar visible and scrolling through
   cold pages.
