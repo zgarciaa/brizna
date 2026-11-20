@@ -1,12 +1,21 @@
 //! `chrome-check`: drives the title bar of a running terminal and checks it.
 //!
+//! The shell is `bench-shell`, and two more tabs are opened with
+//! `bench:tab-new`, so the bar has three tabs.
 //! - Hit tests: `WM_NCHITTEST` sent at points of the top band and its
-//!   corners, the empty bar, each caption button, the pane and the side and
-//!   bottom frames.
+//!   corners (one over a tab), the drag area, a tab, the gap after it, the
+//!   new-tab button, each caption button, the pane and the side and bottom
+//!   frames.
 //! - Hover: the real cursor is moved onto the maximize and close buttons
-//!   (so the system generates the non-client messages), each state
-//!   acknowledged by the app's `bench op=chrome` line and captured.
+//!   (so the system generates the non-client messages), then onto a tab,
+//!   its ✕ and the new-tab button, and onto the drag area (the hover must
+//!   clear); each state acknowledged by the app's `bench op=chrome` or
+//!   `bench op=tab-hover` line and captured.
 //! - The inactive bar (`WM_NCACTIVATE`), captured.
+//! - Tabs with the real mouse: a click on another tab activates it, the
+//!   new-tab button opens a fourth one, a click on a ✕ and a middle click
+//!   close two; a right click on the drag area opens the system menu (closed
+//!   with Esc).
 //! - The buttons and the caption clicked with the real mouse: maximize (the
 //!   client area must then be the monitor's work area, with no top band),
 //!   restore, a double click on the caption, minimize, and close (the
@@ -17,8 +26,8 @@
 //! `target\screenshots\chrome-<theme>-<scale>-<state>.bmp`. The check moves
 //! the mouse: leave the machine alone while it runs.
 
-use crate::screenshot::{SETTLE, Shot, capture, theme_named, write_bmp, write_config};
-use crate::{Launched, Opts, Scenario, client_size, field, show, terminal_exe, window_of, workspace_root};
+use crate::screenshot::{SETTLE, capture, theme_named, write_bmp};
+use crate::{Commands, Launched, Opts, Scenario, client_size, field, show, terminal_exe, window_of, workspace_root};
 use brizna_theme::{Rgba, Theme};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -30,47 +39,112 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT, SendInput,
+    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, MOUSE_EVENT_FLAGS,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GetAncestor, GetClientRect, GetCursorPos, HTBOTTOM, HTCAPTION, HTCLIENT, HTCLOSE, HTLEFT, HTMAXBUTTON,
-    HTMINBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, SW_RESTORE,
-    SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetCursorPos, SetWindowPos, WM_NCACTIVATE, WM_NCHITTEST, WindowFromPoint,
+    FindWindowW, GA_ROOT, GetAncestor, GetClientRect, GetCursorPos, HTBOTTOM, HTCAPTION, HTCLIENT, HTCLOSE, HTLEFT,
+    HTMAXBUTTON, HTMINBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic,
+    IsWindowVisible, SW_RESTORE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetCursorPos, SetWindowPos, WM_NCACTIVATE,
+    WM_NCHITTEST, WindowFromPoint,
 };
+use windows::core::w;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The bar's geometry, from `bench op=layout bar=<px> buttons=<x>
-/// button_w=<px> band=<px>`.
+/// The bar's geometry, from `bench op=layout bar=<px> buttons=<x> ...`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Layout {
     bar: i32,
     buttons: i32,
     button_w: i32,
     band: i32,
+    tab_x0: i32,
+    tab_w: i32,
+    tab_pitch: i32,
+    tabs: i32,
+    new_tab: i32,
+    new_w: i32,
+    drag_x0: i32,
+    /// The pill's distance to the bar's top and bottom.
+    pill: i32,
+    /// The ✕ slot's left edge from its tab's left edge, and its side.
+    close_dx: i32,
+    close_w: i32,
 }
 
 impl Layout {
     fn parse(line: &str) -> Option<Self> {
         let get = |k| field(line, k).map(|v| v as i32);
-        Some(Self { bar: get("bar")?, buttons: get("buttons")?, button_w: get("button_w")?, band: get("band")? })
+        Some(Self {
+            bar: get("bar")?,
+            buttons: get("buttons")?,
+            button_w: get("button_w")?,
+            band: get("band")?,
+            tab_x0: get("tab_x0")?,
+            tab_w: get("tab_w")?,
+            tab_pitch: get("tab_pitch")?,
+            tabs: get("tabs")?,
+            new_tab: get("new_tab")?,
+            new_w: get("new_w")?,
+            drag_x0: get("drag_x0")?,
+            pill: get("pill")?,
+            close_dx: get("close_dx")?,
+            close_w: get("close_w")?,
+        })
+    }
+
+    /// Below the top band, in the middle of what is left of the bar.
+    fn mid_y(&self) -> i32 {
+        (self.band + self.bar) / 2
     }
 
     /// Center of button `i` (0 minimize, 1 maximize, 2 close), below the
     /// top band.
     fn button(&self, i: i32) -> (i32, i32) {
-        (self.buttons + i * self.button_w + self.button_w / 2, (self.band + self.bar) / 2)
+        (self.buttons + i * self.button_w + self.button_w / 2, self.mid_y())
     }
 
-    /// A point of the empty bar, below the top band.
+    /// A point of the drag area, below the top band.
     fn caption(&self) -> (i32, i32) {
-        (self.buttons / 2, (self.band + self.bar) / 2)
+        ((self.drag_x0 + self.buttons) / 2, self.mid_y())
+    }
+
+    fn tab_x(&self, i: i32) -> i32 {
+        self.tab_x0 + i * self.tab_pitch
+    }
+
+    /// The middle of tab `i`'s title area, below the top band.
+    fn tab(&self, i: i32) -> (i32, i32) {
+        (self.tab_x(i) + self.close_dx / 2, self.mid_y())
+    }
+
+    /// A pixel of tab `i`'s pill that no text covers: just inside its top.
+    fn tab_fill(&self, i: i32) -> (i32, i32) {
+        (self.tab_x(i) + self.close_dx / 2, self.pill + 2)
+    }
+
+    /// Center of tab `i`'s ✕ slot.
+    fn close(&self, i: i32) -> (i32, i32) {
+        (self.tab_x(i) + self.close_dx + self.close_w / 2, (self.bar - self.close_w + 1) / 2 + self.close_w / 2)
+    }
+
+    fn new_tab_center(&self) -> (i32, i32) {
+        (self.new_tab + self.new_w / 2, self.bar / 2)
     }
 }
 
 fn wait_layout(t: &mut Launched) -> Result<Layout, String> {
     let line = t.wait_line("bench op=layout ", TIMEOUT)?.ok_or("no `bench op=layout` line")?;
     Layout::parse(&line).ok_or_else(|| format!("bad layout line: {line}"))
+}
+
+/// Waits for an ack line; reports it and returns whether it came.
+fn ack(t: &mut Launched, prefix: &str, what: &str) -> Result<bool, String> {
+    let ok = t.wait_line(prefix, TIMEOUT)?.is_some();
+    println!("  {what}: acked {}", verdict(ok));
+    Ok(ok)
 }
 
 fn screen(hwnd: HWND, x: i32, y: i32) -> POINT {
@@ -128,11 +202,41 @@ fn mouse(flags: MOUSE_EVENT_FLAGS) {
     unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
 }
 
+/// A click at the cursor with the button whose down and up flags these are.
+fn click_with(down: MOUSE_EVENT_FLAGS, up: MOUSE_EVENT_FLAGS) {
+    mouse(down);
+    std::thread::sleep(Duration::from_millis(30));
+    mouse(up);
+}
+
 /// A left click at the cursor.
 fn click() {
-    mouse(MOUSEEVENTF_LEFTDOWN);
-    std::thread::sleep(Duration::from_millis(30));
-    mouse(MOUSEEVENTF_LEFTUP);
+    click_with(MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP);
+}
+
+/// A press and release of `vk`.
+fn key(vk: VIRTUAL_KEY) {
+    let input = |flags: KEYBD_EVENT_FLAGS| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: flags, ..Default::default() } },
+    };
+    unsafe { SendInput(&[input(KEYBD_EVENT_FLAGS(0)), input(KEYEVENTF_KEYUP)], size_of::<INPUT>() as i32) };
+}
+
+/// A popup menu (the system menu) is open.
+fn menu_open() -> bool {
+    unsafe { FindWindowW(w!("#32768"), None) }.is_ok_and(|h| unsafe { IsWindowVisible(h) }.as_bool())
+}
+
+fn wait_for(cond: impl Fn() -> bool) -> bool {
+    let t0 = Instant::now();
+    while t0.elapsed() < TIMEOUT {
+        if cond() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
 }
 
 /// The client area in screen coordinates and the work area of its monitor.
@@ -213,6 +317,26 @@ pub fn chrome_check(args: &[String]) -> Result<bool, String> {
     Ok(ok)
 }
 
+/// The config of a run: the theme, and `bench-shell` driven through `dir`.
+fn write_config(dir: &Path, theme: &str) -> Result<(), String> {
+    let me = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
+    // TOML literal strings: no escaping needed for Windows paths.
+    let config = format!(
+        "theme = '{theme}'\n\n[window]\nwidth = 1400\nheight = 800\n\n[shell]\nprogram = '{}'\nargs = ['bench-shell', '{}']\n",
+        me.display(),
+        dir.display()
+    );
+    std::fs::write(dir.join("brizna").join("config.toml"), config).map_err(|e| format!("write config: {e}"))
+}
+
+/// Opens a tab through the driver: the layout changes, then the ack.
+fn tab_new(t: &mut Launched, cmds: &mut Commands) -> Result<Layout, String> {
+    cmds.send(&format!("title tab-new#{}", cmds.next))?;
+    let l = wait_layout(t)?;
+    t.wait_line("bench op=tab-new ", TIMEOUT)?.ok_or("no ack for bench:tab-new")?;
+    Ok(l)
+}
+
 fn check_theme(exe: &Path, theme: &str) -> Result<bool, String> {
     let t_theme: &Theme = theme_named(theme).unwrap();
     let dir = workspace_root().join("target").join("chrome-check");
@@ -220,14 +344,13 @@ fn check_theme(exe: &Path, theme: &str) -> Result<bool, String> {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("brizna")).map_err(|e| format!("create {}: {e}", dir.display()))?;
     std::fs::create_dir_all(&shots).map_err(|e| format!("create {}: {e}", shots.display()))?;
-    let shot = Shot { shell: "theme-sample", prefix: "", line_height: None, ready: "bench title=bench:sample" };
-    write_config(&dir, theme, &shot)?;
+    write_config(&dir, theme)?;
 
     let mut t = Launched::spawn(exe, &[("APPDATA", &dir)])?;
-    let l = wait_layout(&mut t)?;
-    if t.wait_line(shot.ready, TIMEOUT)?.is_none() {
-        return Err("the sample did not set its title".into());
-    }
+    wait_layout(&mut t)?;
+    let mut cmds = Commands { dir: dir.clone(), next: 0 };
+    tab_new(&mut t, &mut cmds)?;
+    let mut l = tab_new(&mut t, &mut cmds)?;
     let t0 = Instant::now();
     let hwnd = loop {
         match window_of(t.pid) {
@@ -245,22 +368,39 @@ fn check_theme(exe: &Path, theme: &str) -> Result<bool, String> {
     std::thread::sleep(SETTLE);
     let (w, h) = client_size(hwnd);
     let (w, h) = (w as i32, h as i32);
+    // Raised is not active: another app may keep the foreground, and then
+    // the inactive step changes nothing. A real click in the pane activates
+    // the window (an empty selection in the driver's tab).
+    point_at(hwnd, w / 2, h * 3 / 4)?;
+    click();
+    let _ = t.wait_line("bench op=focus focused=true", Duration::from_secs(1))?;
     println!("chrome-check: {theme} at {scale} %, client {w}x{h}, {l:?}");
-    let mut ok = true;
+    let mut ok = l.tabs == 3;
 
     // Hit tests.
     let (cx, cy) = l.caption();
+    let (tx, ty) = l.tab(0);
+    let (nx, ny) = l.new_tab_center();
     let mut hits = vec![
         ("top band", cx, 0, HTTOP),
         ("top band, last row", cx, l.band - 1, HTTOP),
         ("top-left corner", 0, 0, HTTOPLEFT),
         ("top-right corner", w - 1, 0, HTTOPRIGHT),
         ("top band over close", w - l.button_w / 2, 0, HTTOP),
-        ("empty bar", cx, cy, HTCAPTION),
-        ("empty bar, first row below the band", cx, l.band, HTCAPTION),
-        ("empty bar, last row", cx, l.bar - 1, HTCAPTION),
+        ("top band over a tab", tx, 0, HTTOP),
+        ("drag area", cx, cy, HTCAPTION),
+        ("drag area, first row below the band", cx, l.band, HTCAPTION),
+        ("drag area, last row", cx, l.bar - 1, HTCAPTION),
+        ("drag area, left column", l.drag_x0, cy, HTCAPTION),
         ("left of minimize", l.buttons - 1, cy, HTCAPTION),
         ("minimize, left column", l.buttons, cy, HTMINBUTTON),
+        ("left of the first tab", l.tab_x0 - 1, cy, HTCAPTION),
+        ("tab 0", tx, ty, HTCLIENT),
+        ("tab 0, first row below the band", tx, l.band, HTCLIENT),
+        ("tab 0's ✕", l.close(0).0, l.close(0).1, HTCLIENT),
+        ("gap after tab 0", l.tab_x0 + l.tab_w, cy, HTCAPTION),
+        ("tab 2", l.tab(2).0, cy, HTCLIENT),
+        ("new-tab button", nx, ny, HTCLIENT),
         ("pane, first row", cx, l.bar, HTCLIENT),
         ("pane", w / 2, (l.bar + h) / 2, HTCLIENT),
         ("left frame", -2, h / 2, HTLEFT),
@@ -277,16 +417,21 @@ fn check_theme(exe: &Path, theme: &str) -> Result<bool, String> {
         println!("  hit {what} ({x}, {y}): {}, expected {}  {}", hit_name(got), hit_name(want), verdict(got == want));
     }
 
-    // Hover with the real cursor.
+    // Hover with the real cursor: the caption buttons.
     let titlebar = t_theme.titlebar;
-    let bar_px = (l.buttons / 2, l.bar - 2, titlebar, "empty bar");
-    ok &= capture_check(hwnd, &shots, theme, scale, "idle", &[bar_px])?;
+    let bar_px = (cx, l.bar - 2, titlebar, "drag area");
+    let (ax, ay) = l.tab_fill(2);
+    let (ix, iy) = l.tab_fill(0);
+    let active_px = (ax, ay, t_theme.tab_active, "active tab");
+    ok &= capture_check(hwnd, &shots, theme, scale, "idle", &[
+        bar_px,
+        active_px,
+        (ix, iy, titlebar, "inactive tab"),
+    ])?;
     for (i, name) in [(1, "max"), (2, "close")] {
         let (x, y) = l.button(i);
         point_at(hwnd, x, y)?;
-        let acked = t.wait_line(&format!("bench op=chrome hover={name} "), TIMEOUT)?.is_some();
-        ok &= acked;
-        println!("  hover {name}: acked {}", verdict(acked));
+        ok &= ack(&mut t, &format!("bench op=chrome hover={name} "), &format!("hover {name}"))?;
         std::thread::sleep(SETTLE);
         // A corner of the button, away from the icon.
         let corner = (l.buttons + i * l.button_w + 2, l.bar - 2);
@@ -297,19 +442,88 @@ fn check_theme(exe: &Path, theme: &str) -> Result<bool, String> {
         ])?;
     }
     point_at(hwnd, w / 2, (l.bar + h) / 2)?;
-    let left = t.wait_line("bench op=chrome hover=none ", TIMEOUT)?.is_some();
-    ok &= left;
-    println!("  hover leaves: acked {}", verdict(left));
+    ok &= ack(&mut t, "bench op=chrome hover=none ", "hover leaves")?;
+
+    // Hover on the strip: a tab, its ✕, the new-tab button.
+    point_at(hwnd, tx, ty)?;
+    ok &= ack(&mut t, "bench op=tab-hover tab=0 close=false new=false", "hover tab 0")?;
+    std::thread::sleep(SETTLE);
+    ok &= capture_check(hwnd, &shots, theme, scale, "hover-tab", &[
+        (ix, iy, t_theme.tab_hover, "hovered tab"),
+        active_px,
+    ])?;
+    let (kx, ky) = l.close(0);
+    point_at(hwnd, kx, ky)?;
+    ok &= ack(&mut t, "bench op=tab-hover tab=0 close=true new=false", "hover tab 0's ✕")?;
+    std::thread::sleep(SETTLE);
+    // Inside the circle, off the ✕'s strokes.
+    let circle = t_theme.button_hover.over(t_theme.tab_hover);
+    ok &= capture_check(hwnd, &shots, theme, scale, "hover-tab-close", &[
+        (kx, ky - l.close_w * 3 / 10, circle, "hovered ✕"),
+        (ix, iy, t_theme.tab_hover, "its tab"),
+    ])?;
+    point_at(hwnd, nx, ny)?;
+    ok &= ack(&mut t, "bench op=tab-hover tab=none close=false new=true", "hover new-tab button")?;
+    std::thread::sleep(SETTLE);
+    let new_px = (l.new_tab + 3, (l.bar - l.new_w + 1) / 2 + l.new_w / 2);
+    ok &= capture_check(hwnd, &shots, theme, scale, "hover-new-tab", &[(
+        new_px.0,
+        new_px.1,
+        t_theme.button_hover.over(titlebar),
+        "hovered new-tab button",
+    )])?;
+    // Onto the drag area (`HTCAPTION`): the client area's leave clears it.
+    point_at(hwnd, cx, cy)?;
+    ok &= ack(&mut t, "bench op=tab-hover tab=none close=false new=false", "hover leaves for the drag area")?;
 
     // Inactive.
     unsafe { SendMessageW(hwnd, WM_NCACTIVATE, Some(WPARAM(0)), None) };
     let inactive = t.wait_line("bench op=focus focused=false", TIMEOUT)?.is_some();
     std::thread::sleep(SETTLE);
-    ok &= inactive && capture_check(hwnd, &shots, theme, scale, "inactive", &[bar_px])?;
+    ok &= inactive && capture_check(hwnd, &shots, theme, scale, "inactive", &[bar_px, active_px])?;
     unsafe { SendMessageW(hwnd, WM_NCACTIVATE, Some(WPARAM(1)), None) };
     let active = t.wait_line("bench op=focus focused=true", TIMEOUT)?.is_some();
     ok &= active;
     println!("  inactive and back: {}", verdict(inactive && active));
+
+    // Tabs with the real mouse. Each click waits for the hover ack: winit
+    // gives buttons no position, so the app must have seen the pointer
+    // arrive (`SetCursorPos` and an immediate `SendInput` can race).
+    point_at(hwnd, tx, ty)?;
+    ok &= ack(&mut t, "bench op=tab-hover tab=0 close=false", "hover tab 0")?;
+    click();
+    ok &= ack(&mut t, "bench op=tab-active active=0 tabs=3", "click on tab 0 activates it")?;
+    point_at(hwnd, nx, ny)?;
+    ok &= ack(&mut t, "bench op=tab-hover tab=none close=false new=true", "hover new-tab button")?;
+    click();
+    l = wait_layout(&mut t)?;
+    ok &= ack(&mut t, "bench op=tab-new ", "click on the new-tab button opens a tab")?;
+    ok &= ack(&mut t, "bench op=tab-active active=3 tabs=4", "the new tab is active")?;
+    // Tab 1's ✕ shows under the pointer.
+    let (kx, ky) = l.close(1);
+    point_at(hwnd, kx, ky)?;
+    ok &= ack(&mut t, "bench op=tab-hover tab=1 close=true", "hover tab 1's ✕")?;
+    click();
+    l = wait_layout(&mut t)?;
+    ok &= ack(&mut t, "bench op=close ", "click on tab 1's ✕ closes it")?;
+    let (mx, my) = l.tab(0);
+    point_at(hwnd, mx, my)?;
+    ok &= ack(&mut t, "bench op=tab-hover tab=0 close=false", "hover tab 0")?;
+    click_with(MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP);
+    l = wait_layout(&mut t)?;
+    ok &= ack(&mut t, "bench op=close ", "middle click on tab 0 closes it")?;
+    ok &= l.tabs == 2;
+    std::thread::sleep(SETTLE);
+    ok &= capture_check(hwnd, &shots, theme, scale, "two-tabs", &[bar_px])?;
+    // The system menu from the drag area, closed with Esc.
+    let (cx, cy) = l.caption();
+    point_at(hwnd, cx, cy)?;
+    click_with(MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP);
+    let opened = wait_for(menu_open);
+    key(VK_ESCAPE);
+    let closed = wait_for(|| !menu_open());
+    ok &= opened && closed;
+    println!("  right click on the drag area opens the system menu, Esc closes it: {}", verdict(opened && closed));
 
     // Maximize with the button.
     let (x, y) = l.button(1);
@@ -335,7 +549,10 @@ fn check_theme(exe: &Path, theme: &str) -> Result<bool, String> {
     let top = hit_at(hwnd, lm.caption().0, 0);
     ok &= top == HTCAPTION;
     println!("  maximized, top row: {}, expected HTCAPTION  {}", hit_name(top), verdict(top == HTCAPTION));
-    ok &= capture_check(hwnd, &shots, theme, scale, "maximized", &[(lm.buttons / 2, 0, titlebar, "top row")])?;
+    let top_tab = hit_at(hwnd, lm.tab(0).0, 0);
+    ok &= top_tab == HTCLIENT;
+    println!("  maximized, top row over a tab: {}, expected HTCLIENT  {}", hit_name(top_tab), verdict(top_tab == HTCLIENT));
+    ok &= capture_check(hwnd, &shots, theme, scale, "maximized", &[(lm.caption().0, 0, titlebar, "top row")])?;
     // Restore with the same button.
     let (x, y) = lm.button(1);
     point_at(hwnd, x, y)?;
@@ -343,7 +560,7 @@ fn check_theme(exe: &Path, theme: &str) -> Result<bool, String> {
     let lr = wait_layout(&mut t)?;
     ok &= lr == l;
     println!("  restored by the button: {}", verdict(lr == l));
-    // A double click on the caption maximizes and restores.
+    // A double click on the drag area maximizes and restores.
     let (x, y) = l.caption();
     for (what, want) in [("maximizes", lm), ("restores", l)] {
         std::thread::sleep(SETTLE);
@@ -353,7 +570,7 @@ fn check_theme(exe: &Path, theme: &str) -> Result<bool, String> {
         click();
         let got = wait_layout(&mut t)?;
         ok &= got == want;
-        println!("  double click on the caption {what}: {}", verdict(got == want));
+        println!("  double click on the drag area {what}: {}", verdict(got == want));
     }
     // Minimize with the button, then restore.
     std::thread::sleep(SETTLE);
@@ -367,7 +584,7 @@ fn check_theme(exe: &Path, theme: &str) -> Result<bool, String> {
     let restored = t.wait_line("bench op=restored ", TIMEOUT)?.is_some();
     ok &= restored;
     println!("  restored: {}", verdict(restored));
-    // Close with the button: the terminal exits.
+    // Close with the button: the terminal exits, both tabs with it.
     std::thread::sleep(SETTLE);
     let (x, y) = l.button(2);
     point_at(hwnd, x, y)?;

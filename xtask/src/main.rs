@@ -97,8 +97,9 @@ tasks:
       config.toml, plus a switch while minimized) into
       target\\screenshots\\[glyphs-|ui-]<theme>[-lh<x>]-<scale>.bmp.
   chrome-check [--theme dark|light] [--no-build] [--exe <path>]
-      Drive the title bar (hit tests, hover with the real cursor, the
-      inactive state, clicks on every button and the caption) and check it;
+      Drive the title bar with three tabs (hit tests, hover with the real
+      cursor, the inactive state, clicks on tabs, the new-tab button, a ✕,
+      a middle click, every caption button and the drag area) and check it;
       captures go to target\\screenshots\\chrome-<theme>-<scale>-<state>.bmp.
       Moves the mouse: leave the machine alone while it runs.
   theme-sample, glyph-sample, ui-sample
