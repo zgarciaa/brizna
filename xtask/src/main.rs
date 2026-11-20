@@ -16,7 +16,9 @@
 //!   while minimized, restores it; samples Private Bytes and the GPU memory
 //!   of the process at each step. Checks that nothing is drawn while
 //!   minimized, the title still reaches the window, the GPU memory drops by
-//!   at least the back buffers and the restore draws within 50 ms.
+//!   at least the back buffers and the restore draws within 50 ms. Then the
+//!   app cloaks itself (`bench:cloak`, as on another virtual desktop):
+//!   nothing is drawn while cloaked under output, and the title follows.
 
 mod screenshot;
 
@@ -80,7 +82,7 @@ tasks:
       closing them gives the memory back.
       minimized: memory and GPU memory while minimized, after output while
       minimized and after restoring; no frames while minimized, restore
-      < 50 ms.
+      < 50 ms; then no frames while cloaked.
   screenshot [--theme dark|light] [--sample themes|glyphs|ui]
              [--line-height <x>] [--no-build] [--exe <path>]
       Capture a sample in each theme (default: both, switched live through
@@ -868,6 +870,24 @@ fn bench_minimized(o: &Opts) -> Result<bool, String> {
     let restore = t.wait_line("bench op=restored ", Duration::from_secs(10))?;
     let restored = sample_stable(t.pid, Duration::from_secs(30));
     let restored_gpu = gpu_memory(t.pid);
+
+    // Cloaked (as on another virtual desktop): the app cloaks itself, since
+    // another process cannot. Output and a title while cloaked, as above.
+    bench_step(&mut t, &mut cmds, "cloak")?;
+    let hooked = t.wait_line("bench op=cloaked", Duration::from_secs(10))?.is_some();
+    let (mut cloaked, mut cloaked_gpu, mut cloak_title, mut uncloak) = (None, None, String::new(), None);
+    if hooked {
+        cmds.send(&format!("stream {STREAM_MS}"))?;
+        let title = format!("cloaked#{}", cmds.next + 1);
+        cmds.send(&format!("title {title}"))?;
+        if t.wait_line(&format!("bench title=bench:{title} "), Duration::from_secs(30))?.is_some() {
+            cloak_title = window_title(hwnd);
+        }
+        cloaked = Some(sample_stable(t.pid, Duration::from_secs(30)));
+        cloaked_gpu = gpu_memory(t.pid);
+        bench_step(&mut t, &mut cmds, "uncloak")?;
+        uncloak = t.wait_line("bench op=uncloaked ", Duration::from_secs(10))?;
+    }
     let (kids, log) = t.finish();
 
     let name = exe_name(&exe);
@@ -877,11 +897,17 @@ fn bench_minimized(o: &Opts) -> Result<bool, String> {
     print_mem(&format!("{name} minimized"), minimized, "");
     print_mem(&format!("{name} minimized + output"), after_output, "");
     print_mem(&format!("{name} restored"), restored, "");
+    if let Some(c) = cloaked {
+        print_mem(&format!("{name} cloaked + output"), c, "");
+    }
     print_children(&kids);
     print_gpu("GPU visible", visible_gpu);
     print_gpu("GPU minimized", minimized_gpu);
     print_gpu("GPU minimized + output", after_output_gpu);
     print_gpu("GPU restored", restored_gpu);
+    if cloaked.is_some() {
+        print_gpu("GPU cloaked + output", cloaked_gpu);
+    }
     print_first_frame(first_frame);
     print_log(&log);
     let drop = |m: Mem| mb(visible.private) - mb(m.private);
@@ -937,7 +963,32 @@ fn bench_minimized(o: &Opts) -> Result<bool, String> {
             false
         }
     };
-    Ok(gpu_ok && private_ok && title_ok && restore_ok)
+    let cloak_ok = match (&uncloak, cloaked) {
+        (Some(line), Some(c)) => {
+            let get = |k| field(line, k).unwrap_or(u64::MAX);
+            let (hidden_ms, frames, ticks, cpu_ms) = (get("hidden_ms"), get("frames_hidden"), get("ticks"), get("ui_cpu_ms"));
+            let frames_ok = frames == 0;
+            // At most one tick per `TICK_EVERY` (250 ms), plus the first.
+            let ticks_ok = ticks <= hidden_ms / 250 + 1;
+            let cpu_ok = cpu_ms.saturating_mul(100) < hidden_ms;
+            let title_ok = cloak_title.starts_with("bench:cloaked#");
+            let private_ok = c.private <= restored.private.max(visible.private);
+            println!("  frames while cloaked: {frames} over {hidden_ms} ms: {}", verdict(frames_ok));
+            println!("  background ticks while cloaked: {ticks} (at most 4 a second): {}", verdict(ticks_ok));
+            println!("  UI thread CPU while cloaked: {cpu_ms} ms (< 1 %): {}", verdict(cpu_ok));
+            println!("  title while cloaked: window title {cloak_title:?}: {}", verdict(title_ok));
+            println!("  private while cloaked not above visible: {}", verdict(private_ok));
+            frames_ok && ticks_ok && cpu_ok && title_ok && private_ok
+        }
+        _ => {
+            println!(
+                "  cloaked: {}: FAIL",
+                if hooked { "no `bench op=uncloaked` line" } else { "the hook did not report the cloak" }
+            );
+            false
+        }
+    };
+    Ok(gpu_ok && private_ok && title_ok && restore_ok && cloak_ok)
 }
 
 /// The shell of the scrollback scenario: draws and erases one screen of
