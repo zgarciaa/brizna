@@ -23,16 +23,20 @@ use brizna_theme::{Rgba, Theme};
 use std::cell::Cell;
 use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, GetSystemMetricsForDpi};
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_SPACE,
+};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GWL_STYLE, GetWindowLongW, HTCAPTION, HTCLIENT, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, IsZoomed, NCCALCSIZE_PARAMS, PostMessageW, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE,
-    SM_CXPADDEDBORDER, SM_CYSIZEFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
-    WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_SYSCOMMAND,
+    EnableMenuItem, GWL_EXSTYLE, GWL_STYLE, GetSystemMenu, GetWindowLongW, HTCAPTION, HTCLIENT, HTCLOSE, HTMAXBUTTON,
+    HTMINBUTTON, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsZoomed, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED, NCCALCSIZE_PARAMS,
+    PostMessageW, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, SM_CXPADDEDBORDER, SM_CYSIZEFRAME,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetMenuDefaultItem, SetWindowPos, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenu, WINDOW_EX_STYLE, WINDOW_STYLE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
+    WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCRBUTTONDBLCLK,
+    WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN,
 };
 use winit::event_loop::EventLoopProxy;
 
@@ -242,6 +246,31 @@ pub fn install(hwnd: HWND, proxy: EventLoopProxy<UserEvent>, width: u32, height:
     state
 }
 
+/// Opens the system menu at a screen point and runs the chosen command.
+/// `DefWindowProc` does not open it for a window without a caption (right
+/// click on the bar), and winit keeps Alt+Space from reaching it.
+fn system_menu(hwnd: HWND, x: i32, y: i32) {
+    // SAFETY: plain calls on a live window of this thread.
+    unsafe {
+        let menu = GetSystemMenu(hwnd, false);
+        if menu.is_invalid() {
+            return;
+        }
+        // The item states `DefWindowProc` would set.
+        let max = is_maximized(hwnd);
+        let state = |enabled: bool| MF_BYCOMMAND | if enabled { MF_ENABLED } else { MF_GRAYED };
+        let items = [(SC_RESTORE, max), (SC_MOVE, !max), (SC_SIZE, !max), (SC_MINIMIZE, true), (SC_MAXIMIZE, !max)];
+        for (item, enabled) in items.into_iter().chain([(SC_CLOSE, true)]) {
+            let _ = EnableMenuItem(menu, item, state(enabled));
+        }
+        let _ = SetMenuDefaultItem(menu, SC_CLOSE, 0);
+        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, None, hwnd, None).0;
+        if cmd != 0 {
+            let _ = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(cmd as usize), LPARAM(0));
+        }
+    }
+}
+
 fn x_of(lparam: LPARAM) -> i32 {
     lparam.0 as u32 as u16 as i16 as i32
 }
@@ -342,6 +371,24 @@ unsafe extern "system" fn subclass(
             }
             unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
         }
+        // `DefWindowProc` would track the right button itself and never open
+        // the menu: take the press, open it on the release.
+        WM_NCRBUTTONDOWN | WM_NCRBUTTONDBLCLK if wparam.0 as u32 == HTCAPTION => LRESULT(0),
+        WM_NCRBUTTONUP if wparam.0 as u32 == HTCAPTION => {
+            system_menu(hwnd, x_of(lparam), y_of(lparam));
+            LRESULT(0)
+        }
+        // Alt+Space (not Ctrl+Alt+Space): the key goes to neither winit nor
+        // the terminal, and its char opens the system menu below the bar.
+        WM_SYSKEYDOWN if wparam.0 == VK_SPACE.0 as usize && unsafe { GetKeyState(VK_CONTROL.0 as i32) } >= 0 => {
+            LRESULT(0)
+        }
+        WM_SYSCHAR if wparam.0 == ' ' as usize && unsafe { GetKeyState(VK_CONTROL.0 as i32) } >= 0 => {
+            let mut p = POINT { x: 0, y: st.layout.get().bar as i32 };
+            let _ = unsafe { ClientToScreen(hwnd, &mut p) };
+            system_menu(hwnd, p.x, p.y);
+            LRESULT(0)
+        }
         _ => unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) },
     }
 }
@@ -387,8 +434,9 @@ pub fn button(scene: &mut Scene, b: Rect, icon: Icon, fill: Option<u32>, bg: u32
     let cy = b.y + b.h / 2.0;
     // The icon's box, on whole pixels so its 1 px outlines stay crisp.
     let (ix, iy) = ((cx - k / 2.0).round(), (cy - k / 2.0).round());
-    let outline =
-        |scene: &mut Scene, r: Rect, fill: u32| scene.over.push(Prim::Rounded { rect: r, radius: line, fill, border: color, border_width: line });
+    let outline = |scene: &mut Scene, r: Rect, fill: u32| {
+        scene.over.push(Prim::Rounded { rect: r, radius: line, fill, border: color, border_width: line });
+    };
     match icon {
         // A line centered on a pixel row.
         Icon::Minimize => {
