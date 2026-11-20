@@ -1,14 +1,17 @@
-//! Window, event loop and wiring between input, session and renderer.
+//! Window, event loop and wiring between input, tabs, sessions and the
+//! renderer.
 
-use crate::chrome::{self, Button as ChromeButton, ChromeLayout, ChromeState};
+use crate::chrome::{self, Button as ChromeButton, ChromeLayout, ChromeState, TabHit, TabHover};
 use crate::clipboard;
 use crate::cloak;
 use crate::config_watch;
 use crate::input::{Mods, encode_key, encode_paste, encode_win32, is_modifier};
+use crate::keymap::{self, Action as KeyAction};
 use crate::mouse::{self, Action, Button};
 use crate::session::Session;
 use crate::snapshot;
 use crate::system_theme;
+use crate::tabs::{self, Pane, PaneId, Tab};
 use crate::ui_sample;
 use crate::win32key::{self, LastKeyMsg};
 use brizna_config::{Config, GpuPreference as CfgGpu, ThemeChoice};
@@ -27,16 +30,17 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::platform::windows::{Color, EventLoopBuilderExtWindows, WindowExtWindows};
-use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Window, WindowId};
 
 #[derive(Debug)]
 pub enum UserEvent {
-    /// New PTY output was parsed; redraw.
-    Wakeup,
-    ChildExited(u32),
+    /// New PTY output was parsed in this pane.
+    Wakeup(PaneId),
+    /// This pane's shell exited with this code.
+    ChildExited(PaneId, u32),
     /// `config.toml` changed: the reparsed config, or why it is invalid.
     ConfigChanged(Result<Config, String>),
     /// The Windows app mode may have changed (`theme = "system"`).
@@ -48,6 +52,61 @@ pub enum UserEvent {
     Cloaked(bool),
 }
 
+/// `mem-bench` and `chrome-check` operations, from `bench:<op>[#<n>]`
+/// titles (`BRIZNA_BENCH` only). Queued while a frame or a tick takes a
+/// pane's outbox and run after it, since they change the tab list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BenchOp {
+    TabNew,
+    Split,
+    Close,
+    TabNext,
+    Stats,
+    Cloak,
+    Uncloak,
+    UiSample,
+}
+
+impl BenchOp {
+    /// A `#<n>` suffix is ignored: ConPTY only forwards a title that
+    /// changed, so repeated operations need distinct titles.
+    fn parse(title: &str) -> Option<Self> {
+        let op = title.strip_prefix("bench:")?;
+        let op = op.split_once('#').map_or(op, |(op, _)| op);
+        Some(match op {
+            "tab-new" => Self::TabNew,
+            "split" => Self::Split,
+            "close" => Self::Close,
+            "tab-next" => Self::TabNext,
+            "stats" => Self::Stats,
+            "cloak" => Self::Cloak,
+            "uncloak" => Self::Uncloak,
+            "ui-sample" => Self::UiSample,
+            _ => return None,
+        })
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::TabNew => "tab-new",
+            Self::Split => "split",
+            Self::Close => "close",
+            Self::TabNext => "tab-next",
+            Self::Stats => "stats",
+            Self::Cloak => "cloak",
+            Self::Uncloak => "uncloak",
+            Self::UiSample => "ui-sample",
+        }
+    }
+}
+
+/// What a bench op opened, so `bench:close` closes the newest one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Opened {
+    Tab(PaneId),
+    Headless,
+}
+
 struct Running {
     window: Window,
     hwnd: HWND,
@@ -57,19 +116,22 @@ struct Running {
     scene: Scene,
     /// The title bar's layout and pointer state, shared with its subclass.
     chrome: Rc<ChromeState>,
-    /// The terminal's title, drawn in the bar (reused across updates).
-    title: String,
     /// `BRIZNA_BENCH` only: draw the UI sample (`bench:ui-sample`).
     ui_sample: bool,
-    session: Session,
-    /// `mem-bench` only: sessions opened by `bench:tab-new` / `bench:split`
-    /// titles and never drawn, so the tabs scenario can measure the non-UI
-    /// cost of a tab before tabs exist. Real tabs and panes replace them.
+    /// Never empty; only `tabs[active]` is drawn.
+    tabs: Vec<Tab>,
+    active: usize,
+    /// The tab strip element under the pointer.
+    tab_hover: TabHover,
+    /// `mem-bench` only: sessions opened by `bench:split` titles and never
+    /// drawn, so the tabs scenario can measure the non-UI cost of a pane
+    /// before splits exist.
     extra: Vec<Session>,
-    frame: Frame,
+    /// `BRIZNA_BENCH` only: what bench ops opened, newest last.
+    bench_opened: Vec<Opened>,
+    /// `BRIZNA_BENCH` only: ops waiting for the frame or tick to end.
+    bench_ops: Vec<BenchOp>,
     scale: f64,
-    cols: usize,
-    rows: usize,
     visibility: Visibility,
     /// DWM cloaks the window (another virtual desktop); the last state the
     /// hook reported.
@@ -77,8 +139,8 @@ struct Running {
     /// A layout change (DPI, font or padding) that arrived while minimized,
     /// applied on restore; `true` if the font changed too.
     pending_layout: Option<bool>,
-    /// Hidden window: when to clear `wakeup_pending` and tick again (see
-    /// `background_tick`).
+    /// Undrawn panes: when to clear their `wakeup_pending` and tick again
+    /// (see `background_tick`).
     tick_at: Option<Instant>,
     /// Occluded window: when to `probe` next.
     probe_at: Option<Instant>,
@@ -86,6 +148,48 @@ struct Running {
     hidden: Option<HiddenStats>,
     /// `BRIZNA_BENCH` only: the restore, logged after its first frame.
     restored: Option<(Instant, HiddenStats)>,
+}
+
+impl Running {
+    /// The active tab's focused pane: keys, the mouse and the clipboard go
+    /// there.
+    fn pane(&self) -> &Pane {
+        self.tabs[self.active].focused()
+    }
+
+    /// Tab and pane index of pane `id`; `None` once it closed.
+    fn find(&self, id: PaneId) -> Option<(usize, usize)> {
+        self.tabs
+            .iter()
+            .enumerate()
+            .find_map(|(t, tab)| tab.panes.iter().position(|p| p.id == id).map(|p| (t, p)))
+    }
+
+    /// Tab `t` is drawn: it is the active one in a visible window.
+    fn drawn(&self, t: usize) -> bool {
+        self.visibility == Visibility::Visible && t == self.active
+    }
+
+    /// Every session the process runs, headless ones included.
+    fn pane_count(&self) -> usize {
+        self.tabs.iter().map(|t| t.panes.len()).sum::<usize>() + self.extra.len()
+    }
+
+    /// Lays the bar out again for the current size, scale and tab count.
+    fn layout_chrome(&self, size: PhysicalSize<u32>, bench: bool) -> ChromeLayout {
+        let l = chrome::layout(size.width, self.scale, chrome::frame_px(self.hwnd), self.tabs.len());
+        if bench && l != self.chrome.layout.get() {
+            log_layout(&l);
+        }
+        self.chrome.layout.set(l);
+        l
+    }
+
+    fn mark_drawn_dirty(&self) {
+        for p in &self.tabs[self.active].panes {
+            p.session.term.lock().mark_all_dirty();
+        }
+    }
 }
 
 /// Only a `Visible` window draws.
@@ -117,7 +221,7 @@ struct HiddenStats {
 /// Delay between auto-scroll steps while dragging a selection outside
 /// the window.
 const AUTOSCROLL_EVERY: Duration = Duration::from_millis(40);
-/// A hidden window looks at its terminal at most this often under output.
+/// An undrawn pane looks at its terminal at most this often under output.
 const TICK_EVERY: Duration = Duration::from_millis(250);
 /// An occluded window asks whether it is visible again this often.
 const PROBE_EVERY: Duration = Duration::from_millis(500);
@@ -130,10 +234,10 @@ fn thread_cpu() -> u64 {
     v(k) + v(u)
 }
 
-/// What the UI takes from the terminal besides the cells: the title, an
-/// OSC 52 clipboard write and, for `mem-bench`, the stats of a `bench:`
-/// title. Taken on every frame and by the background tick of a hidden
-/// window.
+/// What the UI takes from a pane's terminal besides the cells: the title,
+/// an OSC 52 clipboard write and, for `mem-bench`, the stats of a `bench:`
+/// title. Taken on every frame of a drawn pane and by the background tick
+/// of an undrawn one.
 struct Outbox {
     title: Option<String>,
     stats: Option<(usize, usize, usize)>,
@@ -150,57 +254,88 @@ impl Outbox {
         Self { title, stats, clip: term.take_clipboard_write() }
     }
 
-    fn apply(self, run: &mut Running, cfg: &Config, proxy: &EventLoopProxy<UserEvent>) {
+    /// Applies what came from pane `p` of tab `t`. Returns whether a title
+    /// other than a `bench:` one changed (the bar shows it).
+    fn apply(self, run: &mut Running, t: usize, p: usize) -> bool {
         if let Some(text) = self.clip
             && let Err(e) = clipboard::set_text(run.hwnd, &text)
         {
             eprintln!("OSC 52: {e}");
         }
-        if let Some(t) = self.title {
-            if let Some((cols, lines, bytes)) = self.stats {
-                eprintln!("bench title={t} cols={cols} scrollback_lines={lines} scrollback_heap_bytes={bytes}");
-                bench_op(run, cfg, proxy, &t);
+        let Some(title) = self.title else { return false };
+        if let Some((cols, lines, bytes)) = self.stats {
+            eprintln!("bench title={title} cols={cols} scrollback_lines={lines} scrollback_heap_bytes={bytes}");
+            if let Some(op) = BenchOp::parse(&title) {
+                run.bench_ops.push(op);
             }
-            run.window.set_title(&t);
-            run.title.clear();
-            run.title.push_str(&t);
         }
+        let tab = &mut run.tabs[t];
+        let focused = tab.focus == tab.panes[p].id;
+        let pane = &mut tab.panes[p];
+        pane.title.clear();
+        pane.title.push_str(&title);
+        // The taskbar and Alt+Tab show the active tab.
+        if focused && t == run.active {
+            run.window.set_title(&title);
+        }
+        self.stats.is_none()
     }
 }
 
 /// Size of the UI text (tab titles), logical px.
 const UI_FONT_PX: f32 = 13.0;
 
-/// Applies the configured padding (and the fonts, if `font`) at the
-/// window's current scale.
+/// Applies the configured padding to every pane (and the fonts, if `font`)
+/// at the window's current scale.
 fn apply_layout(run: &mut Running, cfg: &Config, font: bool) {
     let pad = (cfg.window.padding as f64 * run.scale).round() as f32;
-    run.frame.padding = [pad, pad];
+    for p in run.tabs.iter_mut().flat_map(|t| t.panes.iter_mut()) {
+        p.frame.padding = [pad, pad];
+    }
     let scale = run.scale as f32;
     if font && let Err(e) = run.gpu.set_font(cfg.font.size * scale, cfg.font.line_height, UI_FONT_PX * scale) {
         eprintln!("set_font: {e}");
     }
 }
 
-/// The pane's area: until splits, the client area below the title bar.
+/// A pane's area: until splits, the client area below the title bar.
 fn pane_rect(size: PhysicalSize<u32>, bar: f32) -> Rect {
     Rect::new(0.0, bar, size.width as f32, (size.height as f32 - bar).max(0.0))
 }
 
-/// The title bar for the client `size` at `scale`.
-fn chrome_layout(hwnd: HWND, size: PhysicalSize<u32>, scale: f64) -> ChromeLayout {
-    chrome::layout(size.width, scale, chrome::frame_px(hwnd))
-}
-
 /// `mem-bench` and `chrome-check` read the bar's geometry from this line.
 fn log_layout(l: &ChromeLayout) {
-    eprintln!("bench op=layout bar={} buttons={} button_w={} band={}", l.bar, l.buttons_x, l.button_w, l.band);
+    eprintln!(
+        "bench op=layout bar={} buttons={} button_w={} band={} tab_x0={} tab_w={} tab_pitch={} tabs={} new_tab={} \
+         new_w={} drag_x0={} pill={} close_dx={} close_w={}",
+        l.bar,
+        l.buttons_x,
+        l.button_w,
+        l.band,
+        l.tab_x0,
+        l.tab_w,
+        l.tab_pitch,
+        l.tabs,
+        l.new_tab,
+        l.new_w,
+        l.drag_x0,
+        l.pill_inset,
+        l.close(0).x - l.tab_x0,
+        l.close_slot,
+    );
 }
 
 /// The window border takes the theme's `divider` (Windows 11).
 fn set_border(window: &Window, t: &Theme) {
     let d = t.divider;
     window.set_border_color(Some(Color::from_rgb(d.r(), d.g(), d.b())));
+}
+
+/// Sends a focus report (DECSET 1004) if the pane asked for them.
+fn report_focus(pane: &Pane, focused: bool) {
+    if pane.session.term.lock().modes().focus_events {
+        pane.session.write(if focused { b"\x1b[I".to_vec() } else { b"\x1b[O".to_vec() });
+    }
 }
 
 /// Smallest client area: the caption buttons, a drag area and a few cells.
@@ -228,6 +363,16 @@ struct Mouse {
     mode: MouseMode,
     /// Scroll not applied yet, in lines (fractions from touchpads).
     wheel: f64,
+    /// A press on the tab strip that acts on its release over the same
+    /// element: a ✕ or the new-tab button (left), a tab (middle).
+    bar_press: Option<(MouseButton, TabHit)>,
+}
+
+impl Mouse {
+    /// A drag that started in the pane keeps the pointer until its release.
+    fn dragging(&self) -> bool {
+        self.selecting || self.reported != 0
+    }
 }
 
 fn bit(b: Button) -> u8 {
@@ -258,31 +403,43 @@ pub struct App {
     bench: bool,
     shown: bool,
     /// Frames rendered so far (`mem-bench` checks none are drawn while
-    /// minimized).
+    /// hidden).
     frames: u64,
+    /// Background ticks so far (`bench:stats`).
+    ticks: u64,
+    /// The next `PaneId`.
+    next_pane: u32,
     key_buf: Vec<u8>,
     /// Last key message seen by the message hook (`win32key`).
     last_key: LastKeyMsg,
+    /// The physical key of the last keymap match: its release is not sent
+    /// to the shell (in win32-input-mode it would reach the tab the key
+    /// switched to).
+    swallow: Option<PhysicalKey>,
     mouse: Mouse,
     double_click: Duration,
+    /// The last tab closed: exit once the current events are handled.
+    quit: bool,
     error: Option<String>,
     /// Last config problem logged; one save brings several reloads, so the
     /// same message is not logged again.
     config_report: String,
 }
 
-/// View cell under `pos`: the row may be outside the view (negative or
-/// past the last row) while dragging; the column is clamped.
+/// View cell of the active pane under `pos`: the row may be outside the
+/// view (negative or past the last row) while dragging; the column is
+/// clamped.
 fn cell_at(run: &Running, pos: PhysicalPosition<f64>) -> (isize, usize, Side) {
+    let pane = run.pane();
     let m = run.gpu.cell_metrics();
-    let px = run.frame.rect.x + run.frame.padding[0];
-    let py = run.frame.rect.y + run.frame.padding[1];
+    let px = pane.frame.rect.x + pane.frame.padding[0];
+    let py = pane.frame.rect.y + pane.frame.padding[1];
     let x = (pos.x - px as f64) / m.width as f64;
     let row = ((pos.y - py as f64) / m.height as f64).floor() as isize;
     let (col, side) = if x < 0.0 {
         (0, Side::Left)
-    } else if x >= run.cols as f64 {
-        (run.cols - 1, Side::Right)
+    } else if x >= pane.cols as f64 {
+        (pane.cols - 1, Side::Right)
     } else {
         let c = x.floor();
         (c as usize, if x - c < 0.5 { Side::Left } else { Side::Right })
@@ -291,7 +448,7 @@ fn cell_at(run: &Running, pos: PhysicalPosition<f64>) -> (isize, usize, Side) {
 }
 
 fn clamp_row(run: &Running, row: isize) -> usize {
-    row.clamp(0, run.rows as isize - 1) as usize
+    row.clamp(0, run.pane().rows as isize - 1) as usize
 }
 
 fn resolve_theme(choice: ThemeChoice) -> &'static Theme {
@@ -331,41 +488,6 @@ fn hwnd_of(window: &Window) -> Option<HWND> {
     }
 }
 
-/// `mem-bench` tabs scenario: `bench:tab-new` and `bench:split` open a
-/// headless session at the window's grid size, `bench:close` drops the
-/// newest one (never the driver's). Acked with `bench op=<op> panes=<n>`.
-/// A `#<n>` suffix is ignored: ConPTY only forwards a title that changed,
-/// so repeated operations need distinct titles. Dropping a `Session`
-/// closes its pseudoconsole after unregistering the exit wait, so it never
-/// sends `ChildExited`.
-fn bench_op(run: &mut Running, cfg: &Config, proxy: &EventLoopProxy<UserEvent>, title: &str) {
-    let op = title.strip_prefix("bench:").map(|t| t.split_once('#').map_or(t, |(op, _)| op));
-    let op = match op {
-        Some(op @ ("tab-new" | "split")) => {
-            match Session::spawn(cfg, run.cols, run.rows, proxy.clone()) {
-                Ok(s) => run.extra.push(s),
-                Err(e) => eprintln!("bench {op}: start shell: {e}"),
-            }
-            op
-        }
-        Some(op @ "close") => {
-            run.extra.pop();
-            op
-        }
-        Some(op @ ("cloak" | "uncloak")) => {
-            cloak::set_cloaked(run.hwnd, op == "cloak");
-            op
-        }
-        Some(op @ "ui-sample") => {
-            run.ui_sample = true;
-            run.window.request_redraw();
-            op
-        }
-        _ => return,
-    };
-    eprintln!("bench op={op} panes={}", 1 + run.extra.len());
-}
-
 impl App {
     fn font_px(&self, scale: f64) -> f32 {
         self.cfg.font.size * scale as f32
@@ -373,6 +495,12 @@ impl App {
 
     fn padding_px(&self, scale: f64) -> f32 {
         (self.cfg.window.padding as f64 * scale).round() as f32
+    }
+
+    fn new_pane_id(&mut self) -> PaneId {
+        let id = PaneId(self.next_pane);
+        self.next_pane += 1;
+        id
     }
 
     fn start(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
@@ -404,7 +532,7 @@ impl App {
         mark("chrome installed");
         let scale = window.scale_factor();
         let size = window.inner_size();
-        let layout = chrome_layout(hwnd, size, scale);
+        let layout = chrome::layout(size.width, scale, chrome::frame_px(hwnd), 1);
         chrome.layout.set(layout);
         let rect = pane_rect(size, layout.bar);
         let px = self.font_px(scale);
@@ -414,12 +542,13 @@ impl App {
 
         // Device creation and the shell spawn are independent and each take
         // tens of ms: overlap them.
+        let id = self.new_pane_id();
         let cfg = &self.cfg;
         let proxy = self.proxy.clone();
         let gpu = gpu_pref(cfg.gpu);
         let ui_px = UI_FONT_PX * scale as f32;
         let (renderer, session) = std::thread::scope(|s| {
-            let shell = s.spawn(move || Session::spawn(cfg, cols, rows, proxy));
+            let shell = s.spawn(move || Session::spawn(cfg, cols, rows, id, proxy));
             let renderer = D3D11Gpu::new(gpu, px, line_height, ui_px)
                 .and_then(|gpu| gpu.create_surface(hwnd, size.width, size.height).map(|surface| (gpu, surface)));
             mark("renderer ready");
@@ -428,12 +557,14 @@ impl App {
             (renderer, session)
         });
         let (gpu, surface) = renderer.map_err(|e| format!("Direct3D 11: {e}"))?;
-        let session = session.map_err(|e| format!("start shell: {e}"))?;
+        let (session, program) = session.map_err(|e| format!("start shell: {e}"))?;
         let pad = self.padding_px(scale);
         let frame = Frame { padding: [pad, pad], rect, ..Default::default() };
         if self.bench {
             log_layout(&layout);
         }
+        window.set_title(&program);
+        let pane = Pane { id, session, frame, cols, rows, title: String::new(), program };
         self.run = Some(Running {
             window,
             hwnd,
@@ -441,14 +572,14 @@ impl App {
             surface,
             scene: Scene::default(),
             chrome,
-            title: String::from("brizna"),
             ui_sample: false,
-            session,
+            tabs: vec![Tab::new(pane)],
+            active: 0,
+            tab_hover: TabHover::default(),
             extra: Vec::new(),
-            frame,
+            bench_opened: Vec::new(),
+            bench_ops: Vec::new(),
             scale,
-            cols,
-            rows,
             // The first frame is drawn below either way, so the window
             // shows.
             visibility: if cloaked { Visibility::Cloaked } else { Visibility::Visible },
@@ -473,31 +604,44 @@ impl App {
 
     fn draw_frame(&mut self, el: &ActiveEventLoop) {
         let Some(run) = self.run.as_mut() else { return };
-        run.session.wakeup_pending.store(false, Ordering::Release);
-        let outbox = {
-            let mut term = run.session.term.lock();
-            self.mouse.mode = term.modes().mouse;
-            snapshot::update(&mut run.frame, &mut term, self.theme, self.cfg.cursor.shape, self.focused);
-            term.clear_damage();
-            Outbox::take(&mut term, self.bench)
-        };
-        outbox.apply(run, &self.cfg, &self.proxy);
+        let t = run.active;
+        for p in 0..run.tabs[t].panes.len() {
+            let tab = &mut run.tabs[t];
+            let focused = tab.focus == tab.panes[p].id;
+            let pane = &mut tab.panes[p];
+            pane.session.wakeup_pending.store(false, Ordering::Release);
+            let outbox = {
+                let mut term = pane.session.term.lock();
+                if focused {
+                    self.mouse.mode = term.modes().mouse;
+                }
+                let cursor = self.cfg.cursor.shape;
+                snapshot::update(&mut pane.frame, &mut term, self.theme, cursor, self.focused && focused);
+                term.clear_damage();
+                Outbox::take(&mut term, self.bench)
+            };
+            outbox.apply(run, t, p);
+        }
         self.frames += 1;
-        run.scene.reset(run.frame.default_bg, self.theme.text_contrast);
+        run.scene.reset(run.pane().frame.default_bg, self.theme.text_contrast);
         let bar = chrome::Bar {
-            title: &run.title,
             focused: self.focused,
             maximized: chrome::is_maximized(run.hwnd),
             hover: run.chrome.hover.get(),
             pressed: run.chrome.pressed.get(),
+            active: run.active,
+            tab_hover: run.tab_hover,
         };
         let um = run.gpu.ui_metrics();
-        chrome::build(&mut run.scene, &run.chrome.layout.get(), self.theme, um, run.scale, &bar);
+        let layout = run.chrome.layout.get();
+        chrome::build(&mut run.scene, &layout, self.theme, um, run.scale, &bar, run.tabs.iter().map(Tab::title));
         if run.ui_sample {
             let (m, um) = (run.gpu.cell_metrics(), run.gpu.ui_metrics());
-            ui_sample::build(&mut run.scene, &mut run.frame, self.theme, m, um, run.scale);
+            let frame = &mut run.tabs[t].focused_mut().frame;
+            ui_sample::build(&mut run.scene, frame, self.theme, m, um, run.scale);
         }
-        match run.gpu.render(&mut run.surface, &run.scene, std::iter::once(&run.frame)) {
+        let frames = run.tabs[t].panes.iter().map(|p| &p.frame);
+        match run.gpu.render(&mut run.surface, &run.scene, frames) {
             Ok(Presented::Shown) => {
                 if let Some((at, h)) = run.restored.take() {
                     eprintln!(
@@ -537,7 +681,7 @@ impl App {
                 match recreated {
                     Ok(gpu) => {
                         run.gpu = gpu;
-                        run.session.term.lock().mark_all_dirty();
+                        run.mark_drawn_dirty();
                         run.window.request_redraw();
                     }
                     Err(e) => {
@@ -558,37 +702,53 @@ impl App {
         }
     }
 
-    /// A hidden window draws nothing, but the terminal's title (shown on the
-    /// taskbar button and in Alt+Tab), OSC 52 writes and `bench:` ops must
-    /// not wait for the restore. Takes them under a short lock, without a
-    /// snapshot. `wakeup_pending` stays set, so the reader sends nothing
-    /// more until `hidden_timers` clears it `TICK_EVERY` later: at most 4
-    /// ticks a second under output, none when idle.
-    fn background_tick(&mut self) {
+    /// An undrawn pane (in a hidden tab or a hidden window) draws nothing,
+    /// but its title (the tab's title, and the taskbar's for the active
+    /// tab), OSC 52 writes and `bench:` ops must not wait until it is
+    /// shown. Takes them under a short lock, without a snapshot.
+    /// `wakeup_pending` stays set, so the reader sends nothing more until
+    /// `hidden_timers` clears it `TICK_EVERY` later: at most 4 ticks a
+    /// second per pane under output, none when idle.
+    fn background_tick(&mut self, t: usize, p: usize) {
         let Some(run) = self.run.as_mut() else { return };
-        let outbox = Outbox::take(&mut run.session.term.lock(), self.bench);
-        outbox.apply(run, &self.cfg, &self.proxy);
+        let outbox = Outbox::take(&mut run.tabs[t].panes[p].session.term.lock(), self.bench);
+        // A hidden tab's new title shows in the bar.
+        if outbox.apply(run, t, p) && run.visibility == Visibility::Visible {
+            run.window.request_redraw();
+        }
         if let Some(h) = run.hidden.as_mut() {
             h.ticks += 1;
         }
+        self.ticks += 1;
     }
 
-    /// Ticks and probes of a hidden window that are due; returns the next
-    /// deadline.
-    fn hidden_timers(&mut self) -> Option<Instant> {
+    /// Ticks and probes of undrawn panes and a hidden window that are due.
+    fn hidden_timers(&mut self) {
         let now = Instant::now();
-        let run = self.run.as_mut()?;
+        let Some(run) = self.run.as_ref() else { return };
         if run.tick_at.is_some_and(|t| now >= t) {
             // Set: output was parsed since the flag was last cleared, maybe
             // after the last tick. Clear it first so later output wakes us.
-            if run.session.wakeup_pending.swap(false, Ordering::AcqRel) {
-                run.tick_at = Some(now + TICK_EVERY);
-                self.background_tick();
-            } else {
-                run.tick_at = None;
+            let mut any = false;
+            for t in 0..run.tabs.len() {
+                let Some(run) = self.run.as_ref() else { return };
+                if run.drawn(t) {
+                    continue;
+                }
+                for p in 0..run.tabs[t].panes.len() {
+                    let run = self.run.as_ref().expect("running");
+                    if run.tabs[t].panes[p].session.wakeup_pending.swap(false, Ordering::AcqRel) {
+                        any = true;
+                        // Ticks change no tabs (bench ops wait), so the
+                        // indices stay valid.
+                        self.background_tick(t, p);
+                    }
+                }
             }
+            let Some(run) = self.run.as_mut() else { return };
+            run.tick_at = any.then(|| now + TICK_EVERY);
         }
-        let run = self.run.as_mut()?;
+        let Some(run) = self.run.as_mut() else { return };
         if run.probe_at.is_some_and(|t| now >= t) {
             match run.gpu.probe(&mut run.surface) {
                 Ok(Presented::Occluded) => run.probe_at = Some(now + PROBE_EVERY),
@@ -600,6 +760,9 @@ impl App {
                 }
             }
         }
+    }
+
+    fn hidden_deadline(&self) -> Option<Instant> {
         let run = self.run.as_ref()?;
         match (run.tick_at, run.probe_at) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -619,13 +782,14 @@ impl App {
         // A wakeup whose redraw will not happen left the flag set: the
         // first tick clears it.
         run.tick_at = Some(Instant::now());
-        // `Frame::resize(0, 0)` would keep the capacity. The next snapshot
-        // refills every row (the restore marks everything dirty).
-        run.frame.cells = Vec::new();
-        (run.frame.cols, run.frame.rows) = (0, 0);
-        run.session.term.lock().release_caches();
+        // Hidden tabs are released already.
+        let t = run.active;
+        for p in &mut run.tabs[t].panes {
+            p.release();
+        }
         // The pointer leave may never come for a button that minimized.
         run.chrome.clear();
+        run.tab_hover = TabHover::default();
         // The only window: nothing is visible, so the shared GPU state goes
         // too.
         run.gpu.trim_surface(&mut run.surface);
@@ -692,9 +856,10 @@ impl App {
             eprintln!("bench op=visible");
         }
         run.visibility = Visibility::Visible;
-        run.tick_at = None;
+        // Hidden tabs keep their ticks.
+        run.tick_at = (run.tabs.len() > 1).then(Instant::now);
         run.probe_at = None;
-        run.session.term.lock().mark_all_dirty();
+        run.mark_drawn_dirty();
         run.window.request_redraw();
     }
 
@@ -715,27 +880,29 @@ impl App {
         if let Err(e) = run.gpu.resize(&mut run.surface, size.width, size.height) {
             eprintln!("resize: {e}");
         }
-        let layout = chrome_layout(run.hwnd, size, run.scale);
-        if self.bench && layout != run.chrome.layout.get() {
-            log_layout(&layout);
-        }
-        run.chrome.layout.set(layout);
-        run.frame.rect = pane_rect(size, layout.bar);
+        let layout = run.layout_chrome(size, self.bench);
+        let rect = pane_rect(size, layout.bar);
         let pad = (self.cfg.window.padding as f64 * run.scale).round() as f32;
-        let (cols, rows) = grid_size(run.frame.rect, run.gpu.cell_metrics(), pad);
-        if (cols, rows) != (run.cols, run.rows) {
-            run.cols = cols;
-            run.rows = rows;
-            run.session.resize(cols, rows);
-        } else {
-            run.session.term.lock().mark_all_dirty();
+        let (cols, rows) = grid_size(rect, run.gpu.cell_metrics(), pad);
+        // Hidden tabs too: their shells reflow now, not when shown.
+        let active = run.active;
+        for (t, tab) in run.tabs.iter_mut().enumerate() {
+            for pane in &mut tab.panes {
+                pane.frame.rect = rect;
+                if (cols, rows) != (pane.cols, pane.rows) {
+                    (pane.cols, pane.rows) = (cols, rows);
+                    pane.session.resize(cols, rows);
+                } else if t == active {
+                    pane.session.term.lock().mark_all_dirty();
+                }
+            }
         }
         run.window.request_redraw();
         self.reveal();
     }
 
     /// Applies the font (if `font`) and padding at the current scale and
-    /// fits the grid to the window again. While minimized (a 0×0 window)
+    /// fits the grids to the window again. While minimized (a 0×0 window)
     /// it only records the change for the restore.
     fn relayout(&mut self, font: bool) {
         let Some(run) = self.run.as_mut() else { return };
@@ -785,21 +952,23 @@ impl App {
         }
         let Some(run) = self.run.as_ref() else { return };
         if scrollback {
-            run.session.term.lock().set_scrollback_lines(self.cfg.scrollback.lines);
+            for p in run.tabs.iter().flat_map(|t| t.panes.iter()) {
+                p.session.term.lock().set_scrollback_lines(self.cfg.scrollback.lines);
+            }
         }
         if font || padding {
             self.relayout(font);
         } else {
             // Cursor shape: the snapshot reads it from the config.
-            run.session.term.lock().mark_all_dirty();
+            run.mark_drawn_dirty();
             run.window.request_redraw();
         }
     }
 
     /// Switches to the theme the config asks for now (for `system`, the
     /// current Windows app mode). The snapshot resolves colors per dirty
-    /// row, so marking everything dirty recolors the screen; a minimized
-    /// window only stores it, since the restore marks everything dirty.
+    /// row, so marking the drawn panes dirty recolors the screen; hidden
+    /// tabs and a minimized window are marked when shown.
     fn apply_theme(&mut self) {
         let theme = resolve_theme(self.cfg.theme);
         // Compared by name: each use of a `const` may be a different address.
@@ -813,7 +982,7 @@ impl App {
         let Some(run) = self.run.as_ref() else { return };
         run.window.set_theme(Some(winit_theme(theme)));
         set_border(&run.window, theme);
-        run.session.term.lock().mark_all_dirty();
+        run.mark_drawn_dirty();
         run.window.request_redraw();
     }
 
@@ -828,11 +997,230 @@ impl App {
         }
     }
 
+    /// Opens a tab with a new shell at the active pane's grid size and makes
+    /// it active.
+    fn open_tab(&mut self) -> Option<PaneId> {
+        let id = self.new_pane_id();
+        let run = self.run.as_mut()?;
+        let p = run.pane();
+        let (cols, rows, rect, padding) = (p.cols, p.rows, p.frame.rect, p.frame.padding);
+        let t0 = Instant::now();
+        let spawned = Session::spawn(&self.cfg, cols, rows, id, self.proxy.clone());
+        let spawn_ms = t0.elapsed().as_millis();
+        let (session, program) = match spawned {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("new tab: start shell: {e}");
+                if self.bench {
+                    eprintln!("bench op=tab-new panes={} spawn_ms={spawn_ms} failed", run.pane_count());
+                }
+                return None;
+            }
+        };
+        let frame = Frame { padding, rect, ..Default::default() };
+        run.tabs.push(Tab::new(Pane { id, session, frame, cols, rows, title: String::new(), program }));
+        let size = run.window.inner_size();
+        run.layout_chrome(size, self.bench);
+        if self.bench {
+            eprintln!("bench op=tab-new panes={} spawn_ms={spawn_ms}", run.pane_count());
+        }
+        let last = run.tabs.len() - 1;
+        self.activate(last);
+        Some(id)
+    }
+
+    /// Switches to tab `i`: the tab left releases its frames and gets a
+    /// focus-out report, the one shown repaints.
+    fn activate(&mut self, i: usize) {
+        let Some(run) = self.run.as_mut() else { return };
+        if i >= run.tabs.len() || i == run.active {
+            return;
+        }
+        let old = run.active;
+        if self.focused {
+            report_focus(run.tabs[old].focused(), false);
+        }
+        for p in &mut run.tabs[old].panes {
+            p.release();
+        }
+        run.active = i;
+        // The tab left may have had a wakeup whose redraw will not happen:
+        // the first tick picks it up.
+        if run.tick_at.is_none() {
+            run.tick_at = Some(Instant::now());
+        }
+        self.show_active();
+    }
+
+    /// The active tab changed (a switch or a close): repaint it, report the
+    /// focus to it and show its title on the taskbar.
+    fn show_active(&mut self) {
+        let Some(run) = self.run.as_mut() else { return };
+        run.mark_drawn_dirty();
+        let tab = &run.tabs[run.active];
+        if self.focused {
+            report_focus(tab.focused(), true);
+        }
+        run.window.set_title(tab.title());
+        // A drag never continues in another pane.
+        self.mouse.selecting = false;
+        self.mouse.reported = 0;
+        self.mouse.next_autoscroll = None;
+        if self.bench {
+            eprintln!("bench op=tab-active active={} tabs={}", run.active, run.tabs.len());
+        }
+        run.window.request_redraw();
+    }
+
+    /// Closes pane `id`, and so its tab (one pane per tab until splits).
+    /// The last one closes the window, which ends the process.
+    fn close_pane(&mut self, id: PaneId) {
+        let Some(run) = self.run.as_mut() else { return };
+        let Some((t, _)) = run.find(id) else { return };
+        run.bench_opened.retain(|&o| o != Opened::Tab(id));
+        if run.tabs.len() == 1 {
+            self.quit = true;
+            return;
+        }
+        let was_active = t == run.active;
+        run.active = tabs::next_active(run.active, t, run.tabs.len());
+        let tab = run.tabs.remove(t);
+        // Indices moved.
+        run.tab_hover = TabHover::default();
+        self.mouse.bar_press = None;
+        let size = run.window.inner_size();
+        run.layout_chrome(size, self.bench);
+        // Closes the pseudoconsole; the pane's threads exit on their own.
+        let t0 = Instant::now();
+        drop(tab);
+        let ms = t0.elapsed().as_millis();
+        if self.bench {
+            eprintln!("bench op=close panes={} ms={ms}", run.pane_count());
+        }
+        if was_active {
+            self.show_active();
+        } else {
+            run.window.request_redraw();
+        }
+    }
+
+    /// Closes tab `i` (its every pane).
+    fn close_tab(&mut self, i: usize) {
+        let Some(run) = self.run.as_ref() else { return };
+        if let Some(tab) = run.tabs.get(i) {
+            let id = tab.focused().id;
+            self.close_pane(id);
+        }
+    }
+
+    fn key_action(&mut self, a: KeyAction) {
+        let Some(run) = self.run.as_ref() else { return };
+        let (n, active) = (run.tabs.len(), run.active);
+        match a {
+            KeyAction::NewTab => {
+                self.open_tab();
+            }
+            KeyAction::ClosePane => {
+                let id = run.pane().id;
+                self.close_pane(id);
+            }
+            KeyAction::NextTab => self.activate((active + 1) % n),
+            KeyAction::PrevTab => self.activate((active + n - 1) % n),
+            KeyAction::GoToTab(i) => self.activate(i),
+            KeyAction::LastTab => self.activate(n - 1),
+        }
+    }
+
+    /// Runs the bench ops queued by frames and ticks.
+    fn run_bench_ops(&mut self) {
+        let Some(run) = self.run.as_mut() else { return };
+        if run.bench_ops.is_empty() {
+            return;
+        }
+        // Taken and put back, so the buffer is reused.
+        let mut ops = std::mem::take(&mut run.bench_ops);
+        for op in ops.drain(..) {
+            self.bench_op(op);
+        }
+        if let Some(run) = self.run.as_mut() {
+            run.bench_ops = ops;
+        }
+    }
+
+    /// `mem-bench` and `chrome-check`: `tab-new` opens a real tab,
+    /// `split` a headless session at the window's grid size, `close` closes
+    /// the newest of either (never the driver's tab), `tab-next` is
+    /// Ctrl+Tab, `stats` logs counters since startup. Acked with `bench
+    /// op=<op> panes=<n>` (`tab-new` and `close` by `open_tab` and
+    /// `close_pane`). Dropping a `Session` closes its pseudoconsole after
+    /// unregistering the exit wait, so it never sends `ChildExited`.
+    fn bench_op(&mut self, op: BenchOp) {
+        match op {
+            BenchOp::TabNew => {
+                if let Some(id) = self.open_tab()
+                    && let Some(run) = self.run.as_mut()
+                {
+                    run.bench_opened.push(Opened::Tab(id));
+                }
+                return;
+            }
+            BenchOp::Split => {
+                let id = self.new_pane_id();
+                let Some(run) = self.run.as_mut() else { return };
+                let (cols, rows) = (run.pane().cols, run.pane().rows);
+                match Session::spawn(&self.cfg, cols, rows, id, self.proxy.clone()) {
+                    Ok((s, _)) => {
+                        run.extra.push(s);
+                        run.bench_opened.push(Opened::Headless);
+                    }
+                    Err(e) => eprintln!("bench split: start shell: {e}"),
+                }
+            }
+            BenchOp::Close => {
+                let Some(run) = self.run.as_mut() else { return };
+                match run.bench_opened.pop() {
+                    Some(Opened::Tab(id)) => {
+                        self.close_pane(id);
+                        return;
+                    }
+                    Some(Opened::Headless) => {
+                        let t0 = Instant::now();
+                        run.extra.pop();
+                        eprintln!("bench op=close panes={} ms={}", run.pane_count(), t0.elapsed().as_millis());
+                        return;
+                    }
+                    None => {}
+                }
+            }
+            BenchOp::TabNext => self.key_action(KeyAction::NextTab),
+            BenchOp::Stats => {
+                eprintln!(
+                    "bench op=stats frames={} ticks={} ui_cpu_ms={}",
+                    self.frames,
+                    self.ticks,
+                    thread_cpu() / 10_000
+                );
+                return;
+            }
+            BenchOp::Cloak | BenchOp::Uncloak => {
+                let Some(run) = self.run.as_ref() else { return };
+                cloak::set_cloaked(run.hwnd, op == BenchOp::Cloak);
+            }
+            BenchOp::UiSample => {
+                let Some(run) = self.run.as_mut() else { return };
+                run.ui_sample = true;
+                run.window.request_redraw();
+            }
+        }
+        let Some(run) = self.run.as_ref() else { return };
+        eprintln!("bench op={} panes={} active={}", op.name(), run.pane_count(), run.active);
+    }
+
     /// Copies the selection to the clipboard and clears it.
     fn copy_selection(&mut self) {
         let Some(run) = self.run.as_ref() else { return };
         let text = {
-            let mut term = run.session.term.lock();
+            let mut term = run.pane().session.term.lock();
             let text = term.selection_text();
             term.clear_selection();
             text
@@ -848,15 +1236,16 @@ impl App {
     fn paste(&mut self) {
         let Some(run) = self.run.as_ref() else { return };
         let Some(text) = clipboard::get_text(run.hwnd).filter(|t| !t.is_empty()) else { return };
+        let session = &run.pane().session;
         let bracketed = {
-            let mut term = run.session.term.lock();
+            let mut term = session.term.lock();
             term.scroll_to_bottom();
             term.clear_selection();
             term.modes().bracketed_paste
         };
         let mut buf = Vec::with_capacity(text.len() + 12);
         encode_paste(&text, bracketed, &mut buf);
-        run.session.write(buf);
+        session.write(buf);
         run.window.request_redraw();
     }
 
@@ -865,6 +1254,16 @@ impl App {
         let key = &event.logical_key;
         let pressed = event.state == ElementState::Pressed;
         let mods = Mods::from(self.modifiers);
+        // The app's own keys, before any encoding (win32-input-mode too).
+        if !pressed && self.swallow == Some(event.physical_key) {
+            self.swallow = None;
+            return;
+        }
+        if pressed && let Some(a) = keymap::action(key, event.physical_key, mods) {
+            self.swallow = Some(event.physical_key);
+            self.key_action(a);
+            return;
+        }
         // Clipboard keys (Windows Terminal style): Ctrl+Shift+C/V always,
         // Ctrl+V, and Ctrl+C while something is selected (else it is ^C).
         if pressed
@@ -877,30 +1276,31 @@ impl App {
                 return;
             }
             if s.eq_ignore_ascii_case("c")
-                && (mods.shift || self.run.as_ref().is_some_and(|r| r.session.term.lock().has_selection()))
+                && (mods.shift || self.run.as_ref().is_some_and(|r| r.pane().session.term.lock().has_selection()))
             {
                 self.copy_selection();
                 return;
             }
         }
-        let Some(run) = self.run.as_mut() else { return };
+        let Some(run) = self.run.as_ref() else { return };
+        let session = &run.pane().session;
         // Local scrollback navigation.
         if pressed && mods.shift && !mods.ctrl {
-            let page = run.rows as isize - 1;
+            let page = run.pane().rows as isize - 1;
             let delta = match key {
                 Key::Named(NamedKey::PageUp) => Some(page),
                 Key::Named(NamedKey::PageDown) => Some(-page),
                 _ => None,
             };
             if let Some(d) = delta {
-                run.session.term.lock().scroll_display(d);
+                session.term.lock().scroll_display(d);
                 run.window.request_redraw();
                 return;
             }
         }
         self.key_buf.clear();
         {
-            let mut term = run.session.term.lock();
+            let mut term = session.term.lock();
             if term.modes().win32_input {
                 // Presses and releases, modifiers included.
                 match win32key::key_event(event, msg) {
@@ -923,7 +1323,7 @@ impl App {
             }
         }
         if !self.key_buf.is_empty() {
-            run.session.write(self.key_buf.clone());
+            session.write(self.key_buf.clone());
             run.window.request_redraw();
         }
     }
@@ -937,8 +1337,9 @@ impl App {
         let cell = (col, clamp_row(run, row));
         let mods = Mods::from(self.modifiers);
         let mut buf = Vec::new();
+        let session = &run.pane().session;
         {
-            let mut term = run.session.term.lock();
+            let mut term = session.term.lock();
             let modes = term.modes();
             let (mode, sgr) = (modes.mouse, modes.sgr_mouse);
             self.mouse.mode = mode;
@@ -960,12 +1361,78 @@ impl App {
         }
         self.mouse.report_cell = cell;
         if !buf.is_empty() {
-            run.session.write(buf);
+            session.write(buf);
         }
         true
     }
 
+    /// The pointer is over the title bar (its client part: the tabs and
+    /// the new-tab button).
+    fn in_bar(&self) -> bool {
+        self.run.as_ref().is_some_and(|r| self.mouse.pos.y < r.chrome.layout.get().bar as f64)
+    }
+
+    fn strip_hit(&self) -> Option<TabHit> {
+        let run = self.run.as_ref()?;
+        chrome::tab_hit(&run.chrome.layout.get(), self.mouse.pos.x as f32, self.mouse.pos.y as f32)
+    }
+
+    fn set_tab_hover(&mut self, h: TabHover) {
+        let Some(run) = self.run.as_mut() else { return };
+        if run.tab_hover == h {
+            return;
+        }
+        run.tab_hover = h;
+        if self.bench {
+            let tab = h.tab.map_or_else(|| "none".to_string(), |i| i.to_string());
+            eprintln!("bench op=tab-hover tab={tab} close={} new={}", h.close, h.new_tab);
+        }
+        if run.visibility == Visibility::Visible {
+            run.window.request_redraw();
+        }
+    }
+
+    /// A press or release on the tab strip. A press never reaches the pane
+    /// (no report, no selection, no paste); a ✕, the new-tab button and a
+    /// middle click act on the release over the element pressed.
+    fn on_strip_button(&mut self, state: ElementState, button: MouseButton) {
+        let hit = self.strip_hit();
+        match state {
+            ElementState::Pressed => match (button, hit) {
+                (MouseButton::Left, Some(TabHit::Tab(i))) => self.activate(i),
+                (MouseButton::Left, Some(h @ (TabHit::Close(_) | TabHit::NewTab))) => {
+                    self.mouse.bar_press = Some((button, h));
+                }
+                (MouseButton::Middle, Some(TabHit::Tab(i) | TabHit::Close(i))) => {
+                    self.mouse.bar_press = Some((button, TabHit::Tab(i)));
+                }
+                _ => {}
+            },
+            ElementState::Released => {
+                let Some((b, pressed)) = self.mouse.bar_press.take_if(|(b, _)| *b == button) else { return };
+                let over = if self.in_bar() { hit } else { None };
+                match (b, pressed, over) {
+                    (MouseButton::Left, TabHit::Close(i), Some(TabHit::Close(j))) if i == j => self.close_tab(i),
+                    (MouseButton::Left, TabHit::NewTab, Some(TabHit::NewTab)) => {
+                        self.open_tab();
+                    }
+                    (MouseButton::Middle, TabHit::Tab(i), Some(TabHit::Tab(j) | TabHit::Close(j))) if i == j => {
+                        self.close_tab(i);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     fn on_mouse_button(&mut self, state: ElementState, button: MouseButton) {
+        if !self.mouse.dragging()
+            && ((state == ElementState::Pressed && self.in_bar())
+                || (state == ElementState::Released && self.mouse.bar_press.is_some()))
+        {
+            self.on_strip_button(state, button);
+            return;
+        }
         let b = match button {
             MouseButton::Left => Some(Button::Left),
             MouseButton::Middle => Some(Button::Middle),
@@ -1002,7 +1469,7 @@ impl App {
                 m.last_cell = (row, col);
                 m.selecting = true;
                 let row = clamp_row(run, row);
-                let mut term = run.session.term.lock();
+                let mut term = run.pane().session.term.lock();
                 if m.clicks == 1 && self.modifiers.shift_key() && term.has_selection() {
                     term.extend_selection(row, col, side);
                 } else {
@@ -1028,6 +1495,15 @@ impl App {
 
     fn on_cursor_moved(&mut self, pos: PhysicalPosition<f64>) {
         self.mouse.pos = pos;
+        if !self.mouse.dragging() {
+            // The bar's hover; the pane sees nothing of the pointer there.
+            let in_bar = self.in_bar();
+            let hover = if in_bar { TabHover::from_hit(self.strip_hit()) } else { TabHover::default() };
+            self.set_tab_hover(hover);
+            if in_bar {
+                return;
+            }
+        }
         if !self.mouse.selecting {
             let m = &self.mouse;
             if m.reported != 0 || (m.mode == MouseMode::Motion && !self.modifiers.shift_key()) {
@@ -1037,7 +1513,7 @@ impl App {
         }
         let Some(run) = self.run.as_ref() else { return };
         let (row, col, side) = cell_at(run, pos);
-        if run.session.term.lock().extend_selection(clamp_row(run, row), col, side) {
+        if run.pane().session.term.lock().extend_selection(clamp_row(run, row), col, side) {
             run.window.request_redraw();
         }
     }
@@ -1049,7 +1525,8 @@ impl App {
     fn autoscroll(&mut self) -> Option<Instant> {
         let run = self.run.as_ref().filter(|_| self.mouse.selecting)?;
         let (row, col, side) = cell_at(run, self.mouse.pos);
-        let distance = if row < 0 { -row } else { (row - run.rows as isize + 1).max(0) };
+        let rows = run.pane().rows as isize;
+        let distance = if row < 0 { -row } else { (row - rows + 1).max(0) };
         if distance == 0 {
             self.mouse.next_autoscroll = None;
             return None;
@@ -1058,7 +1535,7 @@ impl App {
         let due = *self.mouse.next_autoscroll.get_or_insert(now);
         if now >= due {
             let lines = distance.min(8) * if row < 0 { 1 } else { -1 };
-            let mut term = run.session.term.lock();
+            let mut term = run.pane().session.term.lock();
             if term.is_alt_screen() {
                 return None;
             }
@@ -1072,6 +1549,10 @@ impl App {
     }
 
     fn on_wheel(&mut self, delta: MouseScrollDelta) {
+        // Nothing scrolls the tab strip until it overflows (milestone 9).
+        if !self.mouse.dragging() && self.in_bar() {
+            return;
+        }
         let Some(run) = self.run.as_ref() else { return };
         self.mouse.wheel += match delta {
             MouseScrollDelta::LineDelta(_, y) => y as f64 * LINES_PER_NOTCH,
@@ -1079,7 +1560,7 @@ impl App {
         };
         // With a mouse mode on (and no Shift) each notch is a wheel button
         // press for the application.
-        let report = !self.modifiers.shift_key() && run.session.term.lock().modes().mouse != MouseMode::Off;
+        let report = !self.modifiers.shift_key() && run.pane().session.term.lock().modes().mouse != MouseMode::Off;
         if report {
             let notches = (self.mouse.wheel / LINES_PER_NOTCH).trunc();
             self.mouse.wheel -= notches * LINES_PER_NOTCH;
@@ -1096,8 +1577,9 @@ impl App {
         if lines == 0 {
             return;
         }
-        let Some(run) = self.run.as_mut() else { return };
-        let mut term = run.session.term.lock();
+        let Some(run) = self.run.as_ref() else { return };
+        let session = &run.pane().session;
+        let mut term = session.term.lock();
         if term.is_alt_screen() {
             // Alternate scroll: TUIs (less, vim) get arrow keys.
             let seq: &[u8] = match (lines > 0, term.modes().app_cursor) {
@@ -1107,7 +1589,7 @@ impl App {
                 (false, false) => b"\x1b[B",
             };
             drop(term);
-            run.session.write(seq.repeat(lines.unsigned_abs()));
+            session.write(seq.repeat(lines.unsigned_abs()));
         } else {
             term.scroll_display(lines);
             drop(term);
@@ -1143,6 +1625,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.reveal();
         }
         match event {
+            // Every tab closes with the window.
             WindowEvent::CloseRequested => el.exit(),
             // Whatever asked for it (a wakeup, a focus change, a config
             // reload, the OS's `WM_PAINT`), a hidden window draws nothing.
@@ -1168,16 +1651,13 @@ impl ApplicationHandler<UserEvent> for App {
                     // The button release may never arrive.
                     self.mouse.selecting = false;
                     self.mouse.reported = 0;
+                    self.mouse.bar_press = None;
                 }
                 if let Some(run) = self.run.as_ref() {
-                    let focus_events = {
-                        let mut term = run.session.term.lock();
-                        term.mark_all_dirty();
-                        term.modes().focus_events
-                    };
-                    if focus_events {
-                        run.session.write(if f { b"\x1b[I".to_vec() } else { b"\x1b[O".to_vec() });
-                    }
+                    // The window's focus is the active tab's focused pane's.
+                    let pane = run.pane();
+                    pane.session.term.lock().mark_all_dirty();
+                    report_focus(pane, f);
                     run.window.request_redraw();
                 }
             }
@@ -1186,36 +1666,47 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::MouseWheel { delta, .. } => self.on_wheel(delta),
             WindowEvent::MouseInput { state, button, .. } => self.on_mouse_button(state, button),
             WindowEvent::CursorMoved { position, .. } => self.on_cursor_moved(position),
+            // Also when the pointer moves from a tab onto the drag area
+            // (`HTCAPTION` is outside the client area for `TrackMouseEvent`).
+            WindowEvent::CursorLeft { .. } => self.set_tab_hover(TabHover::default()),
             _ => {}
         }
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        let deadline = match (self.autoscroll(), self.hidden_timers()) {
+        self.hidden_timers();
+        self.run_bench_ops();
+        if self.quit {
+            el.exit();
+            return;
+        }
+        let deadline = match (self.autoscroll(), self.hidden_deadline()) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
         el.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
-    fn user_event(&mut self, el: &ActiveEventLoop, event: UserEvent) {
+    fn user_event(&mut self, _el: &ActiveEventLoop, event: UserEvent) {
         match event {
-            UserEvent::Wakeup => {
+            UserEvent::Wakeup(id) => {
                 let Some(run) = self.run.as_mut() else { return };
-                if run.visibility == Visibility::Visible {
+                // A closed pane's last wakeup, or a headless session's.
+                let Some((t, p)) = run.find(id) else { return };
+                if run.drawn(t) {
                     run.window.request_redraw();
                 } else if run.tick_at.is_none() {
                     // While a tick is scheduled the flag stays set and
                     // `hidden_timers` picks this output up.
                     run.tick_at = Some(Instant::now() + TICK_EVERY);
-                    self.background_tick();
+                    self.background_tick(t, p);
                 }
             }
-            UserEvent::ChildExited(code) => {
+            UserEvent::ChildExited(id, code) => {
                 if code != 0 {
                     eprintln!("shell exited with code {code}");
                 }
-                el.exit();
+                self.close_pane(id);
             }
             UserEvent::ConfigChanged(Ok(cfg)) => self.apply_config(cfg),
             UserEvent::SystemTheme => {
@@ -1245,8 +1736,8 @@ impl ApplicationHandler<UserEvent> for App {
     }
 }
 
-/// Runs the app until the window closes or the shell exits. Returns a
-/// startup error message, if any.
+/// Runs the app until the window or its last tab closes. Returns a startup
+/// error message, if any.
 pub fn run(start: Instant) -> Result<(), String> {
     let (cfg, cfg_err) = brizna_config::load();
     if let Some(e) = cfg_err {
@@ -1269,10 +1760,14 @@ pub fn run(start: Instant) -> Result<(), String> {
         bench: std::env::var_os("BRIZNA_BENCH").is_some(),
         shown: false,
         frames: 0,
+        ticks: 0,
+        next_pane: 0,
         key_buf: Vec::with_capacity(32),
         last_key,
+        swallow: None,
         mouse: Mouse::default(),
         double_click: Duration::from_millis(unsafe { GetDoubleClickTime() } as u64),
+        quit: false,
         error: None,
         config_report: String::new(),
     };

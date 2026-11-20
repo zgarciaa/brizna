@@ -6,12 +6,13 @@
 //! input bytes and the terminal's replies (DSR, DA) to the PTY.
 
 use crate::app::UserEvent;
+use crate::tabs::PaneId;
 use brizna_config::Config;
 use brizna_pty::{Pty, PtyConfig};
 use brizna_term::Term;
 use parking_lot::FairMutex;
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -38,21 +39,30 @@ fn shell_candidates(cfg: &Config) -> Vec<(String, Vec<String>)> {
 }
 
 impl Session {
-    pub fn spawn(cfg: &Config, cols: usize, rows: usize, proxy: EventLoopProxy<UserEvent>) -> io::Result<Self> {
+    /// Starts the configured shell (or the first default one that starts)
+    /// for pane `id`. Returns the session and the shell's file stem.
+    pub fn spawn(
+        cfg: &Config,
+        cols: usize,
+        rows: usize,
+        id: PaneId,
+        proxy: EventLoopProxy<UserEvent>,
+    ) -> io::Result<(Self, String)> {
         let cwd = cfg.shell.cwd.clone().or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from));
         let mut last_err = None;
         let mut spawned = None;
         for (program, args) in shell_candidates(cfg) {
+            let stem = Path::new(&program).file_stem().map_or_else(|| program.clone(), |s| s.to_string_lossy().into());
             let pc = PtyConfig { program, args, cwd: cwd.clone(), cols: cols as u16, rows: rows as u16 };
             match Pty::spawn(&pc) {
                 Ok(s) => {
-                    spawned = Some(s);
+                    spawned = Some((s, stem));
                     break;
                 }
                 Err(e) => last_err = Some(e),
             }
         }
-        let Some((mut pty, mut reader, mut writer)) = spawned else {
+        let Some(((mut pty, mut reader, mut writer), program)) = spawned else {
             return Err(last_err.unwrap_or_else(|| io::Error::other("no shell configured")));
         };
 
@@ -90,17 +100,17 @@ impl Session {
                         let _ = tx.send(std::mem::take(&mut replies));
                     }
                     if !wake.swap(true, Ordering::AcqRel) {
-                        let _ = proxy.send_event(UserEvent::Wakeup);
+                        let _ = proxy.send_event(UserEvent::Wakeup(id));
                     }
                 }
             })?;
         }
 
         pty.on_exit(move |code| {
-            let _ = proxy.send_event(UserEvent::ChildExited(code));
+            let _ = proxy.send_event(UserEvent::ChildExited(id, code));
         })?;
 
-        Ok(Self { term, wakeup_pending, tx, pty })
+        Ok((Self { term, wakeup_pending, tx, pty }, program))
     }
 
     pub fn write(&self, bytes: Vec<u8>) {

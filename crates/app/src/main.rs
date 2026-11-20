@@ -10,10 +10,12 @@ mod cloak;
 mod clipboard;
 mod config_watch;
 mod input;
+mod keymap;
 mod mouse;
 mod session;
 mod snapshot;
 mod system_theme;
+mod tabs;
 mod ui_sample;
 mod win32key;
 

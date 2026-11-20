@@ -7,8 +7,9 @@
 //! - removes the caption and the top border in `WM_NCCALCSIZE`, keeping the
 //!   side and bottom frames;
 //! - answers `WM_NCHITTEST` for the bar: a top resize band, the caption
-//!   buttons (`HTMAXBUTTON` brings up Snap Layouts on Windows 11) and
-//!   `HTCAPTION` for the rest;
+//!   buttons (`HTMAXBUTTON` brings up Snap Layouts on Windows 11),
+//!   `HTCLIENT` on the tabs and the new-tab button (the app handles them as
+//!   client pointer input) and `HTCAPTION` for the rest;
 //! - handles the caption buttons' non-client pointer messages, which
 //!   `DefWindowProc` would answer by painting the classic buttons.
 //!
@@ -46,10 +47,31 @@ const SUBCLASS_ID: usize = 0x6272_7a63; // "brzc"
 pub const TITLEBAR_PX: f32 = 36.0;
 /// Width of each caption button, logical px.
 pub const BUTTON_PX: f32 = 46.0;
-/// Left inset of the title, logical px.
+/// Left inset of a tab's title, logical px.
 const TITLE_INSET_PX: f32 = 12.0;
 /// Side of a caption button's icon, logical px.
 const ICON_PX: f32 = 10.0;
+/// Where the tab strip starts, logical px from the left edge.
+const STRIP_X0_PX: f32 = 8.0;
+/// Between two tabs, and between the last tab and the new-tab button.
+const TAB_GAP_PX: f32 = 4.0;
+/// Tab widths, logical px: all tabs share one width within these.
+const TAB_MIN_PX: f32 = 120.0;
+const TAB_MAX_PX: f32 = 240.0;
+/// Space between a tab pill and the bar's top and bottom edges.
+const PILL_INSET_PX: f32 = 5.0;
+/// The ✕ slot of a tab: its side, and its gap to the tab's right end.
+const CLOSE_SLOT_PX: f32 = 16.0;
+const CLOSE_GAP_PX: f32 = 6.0;
+/// Side of the ✕ itself.
+const CLOSE_ICON_PX: f32 = 8.0;
+/// The new-tab button, a square centered vertically.
+const NEW_TAB_PX: f32 = 28.0;
+/// Corner radius of the new-tab button's hover fill.
+const NEW_TAB_RADIUS_PX: f32 = 6.0;
+/// The drag area between the new-tab button and the caption buttons is
+/// at least this wide.
+const DRAG_MIN_PX: f32 = 40.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Button {
@@ -94,8 +116,23 @@ pub struct ChromeLayout {
     /// Top resize band (the frame thickness at the window's DPI), unused
     /// while maximized.
     pub band: f32,
-    /// Left edge of the title.
-    pub title_x: f32,
+    /// Left edge of the first tab; tab `i` starts at `tab_x0 + i · tab_pitch`.
+    pub tab_x0: f32,
+    pub tab_w: f32,
+    pub tab_pitch: f32,
+    /// Tabs laid out: all of them, or those that fit (until milestone 9 the
+    /// rest are not drawn and the pointer cannot reach them).
+    pub tabs: usize,
+    /// Left edge of the new-tab button, and its side.
+    pub new_tab: f32,
+    pub new_w: f32,
+    /// Left edge of the drag area, which ends at the caption buttons.
+    pub drag_x0: f32,
+    /// Scaled constants the hit test and the drawing share.
+    pub pill_inset: f32,
+    pub close_slot: f32,
+    pub close_gap: f32,
+    pub title_inset: f32,
 }
 
 impl ChromeLayout {
@@ -103,23 +140,116 @@ impl ChromeLayout {
         let i = b as usize as f32;
         Rect::new(self.buttons_x + i * self.button_w, 0.0, self.button_w, self.bar)
     }
+
+    /// Tab `i`'s pill.
+    pub fn tab(&self, i: usize) -> Rect {
+        let x = self.tab_x0 + i as f32 * self.tab_pitch;
+        Rect::new(x, self.pill_inset, self.tab_w, self.bar - 2.0 * self.pill_inset)
+    }
+
+    /// Tab `i`'s ✕ slot.
+    pub fn close(&self, i: usize) -> Rect {
+        let t = self.tab(i);
+        let y = ((self.bar - self.close_slot) / 2.0).round();
+        Rect::new(t.x + t.w - self.close_gap - self.close_slot, y, self.close_slot, self.close_slot)
+    }
+
+    pub fn new_tab_rect(&self) -> Rect {
+        Rect::new(self.new_tab, ((self.bar - self.new_w) / 2.0).round(), self.new_w, self.new_w)
+    }
+
+    /// The tab whose column `x` is in, if any (gaps are not tabs).
+    fn tab_at(&self, x: f32) -> Option<usize> {
+        let rel = x - self.tab_x0;
+        if rel < 0.0 || self.tab_pitch <= 0.0 {
+            return None;
+        }
+        let i = (rel / self.tab_pitch).floor() as usize;
+        (i < self.tabs && rel - i as f32 * self.tab_pitch < self.tab_w).then_some(i)
+    }
+
+    fn on_new_tab(&self, x: f32) -> bool {
+        x >= self.new_tab && x < self.new_tab + self.new_w
+    }
 }
 
-/// The bar for a client `width` px wide at `scale`; `frame` is the frame
-/// thickness (`frame_px`).
-pub fn layout(width: u32, scale: f64, frame: u32) -> ChromeLayout {
+/// The bar for a client `width` px wide at `scale` with `tabs` tabs; `frame`
+/// is the frame thickness (`frame_px`).
+pub fn layout(width: u32, scale: f64, frame: u32, tabs: usize) -> ChromeLayout {
     let s = |v: f32| (v * scale as f32).round();
     let width = width as f32;
     let button_w = s(BUTTON_PX);
+    // Too narrow for the buttons: they keep their size from the left edge
+    // (the minimum window size avoids that).
+    let buttons_x = (width - 3.0 * button_w).max(0.0);
+    let (x0, gap, new_w) = (s(STRIP_X0_PX), s(TAB_GAP_PX), s(NEW_TAB_PX));
+    // What the tabs may take: after the last one come a gap, the new-tab
+    // button and the drag area.
+    let avail = (buttons_x - x0 - gap - new_w - s(DRAG_MIN_PX)).max(0.0);
+    let n = tabs.max(1) as f32;
+    let tab_w = ((avail + gap) / n - gap).floor().clamp(s(TAB_MIN_PX), s(TAB_MAX_PX));
+    let tab_pitch = tab_w + gap;
+    let fits = (((avail + gap) / tab_pitch).floor() as usize).min(tabs);
+    let new_tab = x0 + fits as f32 * tab_pitch;
     ChromeLayout {
         width,
         bar: s(TITLEBAR_PX),
-        // Too narrow for the buttons: they keep their size from the left
-        // edge (the minimum window size avoids that).
-        buttons_x: (width - 3.0 * button_w).max(0.0),
+        buttons_x,
         button_w,
         band: frame as f32,
-        title_x: s(TITLE_INSET_PX),
+        tab_x0: x0,
+        tab_w,
+        tab_pitch,
+        tabs: fits,
+        new_tab,
+        new_w,
+        drag_x0: new_tab + new_w,
+        pill_inset: s(PILL_INSET_PX),
+        close_slot: s(CLOSE_SLOT_PX),
+        close_gap: s(CLOSE_GAP_PX),
+        title_inset: s(TITLE_INSET_PX),
+    }
+}
+
+/// What a client point of the tab strip is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabHit {
+    Tab(usize),
+    Close(usize),
+    NewTab,
+}
+
+/// The strip element at a client point (physical px), `None` on the gaps,
+/// the drag area, the caption buttons and below the bar.
+pub fn tab_hit(l: &ChromeLayout, x: f32, y: f32) -> Option<TabHit> {
+    if y < 0.0 || y >= l.bar || x >= l.buttons_x {
+        return None;
+    }
+    if let Some(i) = l.tab_at(x) {
+        let c = l.close(i);
+        let on_close = x >= c.x && x < c.x + c.w && y >= c.y && y < c.y + c.h;
+        return Some(if on_close { TabHit::Close(i) } else { TabHit::Tab(i) });
+    }
+    l.on_new_tab(x).then_some(TabHit::NewTab)
+}
+
+/// The strip element under the pointer, as drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TabHover {
+    pub tab: Option<usize>,
+    /// On the hovered tab's ✕.
+    pub close: bool,
+    pub new_tab: bool,
+}
+
+impl TabHover {
+    pub fn from_hit(h: Option<TabHit>) -> Self {
+        match h {
+            Some(TabHit::Tab(i)) => Self { tab: Some(i), ..Self::default() },
+            Some(TabHit::Close(i)) => Self { tab: Some(i), close: true, new_tab: false },
+            Some(TabHit::NewTab) => Self { new_tab: true, ..Self::default() },
+            None => Self::default(),
+        }
     }
 }
 
@@ -166,6 +296,11 @@ pub fn hit(l: &ChromeLayout, x: f32, y: f32, maximized: bool) -> Hit {
     if x >= l.buttons_x {
         let i = ((x - l.buttons_x) / l.button_w).floor().clamp(0.0, 2.0) as usize;
         return Hit::Button(Button::ALL[i]);
+    }
+    // Tabs and the new-tab button are client input (winit's pointer
+    // events); the gaps and the drag area move the window.
+    if l.tab_at(x).is_some() || l.on_new_tab(x) {
+        return Hit::Client;
     }
     Hit::Caption
 }
@@ -454,23 +589,98 @@ pub fn button(scene: &mut Scene, b: Rect, icon: Icon, fill: Option<u32>, bg: u32
     }
 }
 
-/// What the bar shows besides the layout.
-pub struct Bar<'a> {
-    pub title: &'a str,
+/// What the bar shows besides the layout and the tab titles.
+pub struct Bar {
     pub focused: bool,
     pub maximized: bool,
     pub hover: Option<Button>,
     pub pressed: Option<Button>,
+    /// The active tab's index.
+    pub active: usize,
+    pub tab_hover: TabHover,
 }
 
-/// Draws the bar into `scene`: its background under the panes, the title
-/// and the caption buttons over them.
-pub fn build(scene: &mut Scene, l: &ChromeLayout, theme: &Theme, um: UiMetrics, scale: f64, bar: &Bar) {
+/// The tab strip: a pill per tab (`tab_active` for the active one,
+/// `tab_hover` under the pointer), its title and, on the active and the
+/// hovered tab, its ✕; then the new-tab button.
+fn strip<'a>(
+    scene: &mut Scene,
+    l: &ChromeLayout,
+    theme: &Theme,
+    um: UiMetrics,
+    scale: f64,
+    bar: &Bar,
+    titles: impl Iterator<Item = &'a str>,
+) {
+    let s = |v: f32| (v * scale as f32).round();
+    let line = (scale as f32).round().max(1.0);
+    let text = if bar.focused { theme.tab_text } else { theme.tab_text_inactive };
+    for (i, title) in titles.take(l.tabs).enumerate() {
+        let r = l.tab(i);
+        let active = i == bar.active;
+        let hovered = bar.tab_hover.tab == Some(i);
+        let fill = if active {
+            Some(theme.tab_active)
+        } else if hovered {
+            Some(theme.tab_hover)
+        } else {
+            None
+        };
+        if let Some(f) = fill {
+            scene.under.push(Prim::Rounded { rect: r, radius: r.h / 2.0, fill: f.0, border: 0, border_width: 0.0 });
+        }
+        let color = if active { text } else { theme.tab_text_inactive };
+        // The title stops before the ✕ slot whether or not the ✕ shows, so
+        // it does not move on hover.
+        let c = l.close(i);
+        let tx = r.x + l.title_inset;
+        label(scene, um, Rect::new(tx, r.y, (c.x - tx).max(0.0), r.h), 0.0, title, color.0, false);
+        if active || hovered {
+            if hovered && bar.tab_hover.close {
+                scene.over.push(Prim::Rounded {
+                    rect: c,
+                    radius: c.w / 2.0,
+                    fill: theme.button_hover.0,
+                    border: 0,
+                    border_width: 0.0,
+                });
+            }
+            cross(scene, c.x + c.w / 2.0, c.y + c.h / 2.0, s(CLOSE_ICON_PX), line, color.0);
+        }
+    }
+    let nb = l.new_tab_rect();
+    if nb.x + nb.w > l.buttons_x {
+        return;
+    }
+    if bar.tab_hover.new_tab {
+        let radius = s(NEW_TAB_RADIUS_PX);
+        scene.over.push(Prim::Rounded { rect: nb, radius, fill: theme.button_hover.0, border: 0, border_width: 0.0 });
+    }
+    // A + on whole pixels, as the caption icons.
+    let k = s(ICON_PX);
+    let (cx, cy) = (nb.x + nb.w / 2.0, nb.y + nb.h / 2.0);
+    let (ix, iy) = ((cx - k / 2.0).round(), (cy - k / 2.0).round());
+    let ly = (cy - line / 2.0).round() + line / 2.0;
+    let lx = (cx - line / 2.0).round() + line / 2.0;
+    scene.over.push(Prim::Segment { a: [ix, ly], b: [ix + k, ly], width: line, color: text.0 });
+    scene.over.push(Prim::Segment { a: [lx, iy], b: [lx, iy + k], width: line, color: text.0 });
+}
+
+/// Draws the bar into `scene`: its background and the tab pills under the
+/// panes, the titles, the icons and the caption buttons over them.
+pub fn build<'a>(
+    scene: &mut Scene,
+    l: &ChromeLayout,
+    theme: &Theme,
+    um: UiMetrics,
+    scale: f64,
+    bar: &Bar,
+    titles: impl Iterator<Item = &'a str>,
+) {
     let titlebar = theme.titlebar;
     scene.under.push(Prim::Rect { rect: Rect::new(0.0, 0.0, l.width, l.bar), color: titlebar.0 });
     let text = if bar.focused { theme.tab_text } else { theme.tab_text_inactive };
-    let title = Rect::new(l.title_x, 0.0, (l.buttons_x - l.title_x).max(0.0), l.bar);
-    label(scene, um, title, 0.0, bar.title, text.0, false);
+    strip(scene, l, theme, um, scale, bar, titles);
     for b in Button::ALL {
         let lit = bar.hover == Some(b) || bar.pressed == Some(b);
         let (fill, color) = match b {
@@ -504,8 +714,8 @@ mod tests {
         for scale in SCALES {
             let frame = (8.0 * scale).round() as u32;
             for width in [1401, 1750, 2100, 2451] {
-                let l = layout(width, scale, frame);
-                for v in [l.bar, l.buttons_x, l.button_w, l.band, l.title_x] {
+                let l = layout(width, scale, frame, 1);
+                for v in [l.bar, l.buttons_x, l.button_w, l.band, l.tab_x0, l.tab_w, l.new_tab, l.drag_x0] {
                     assert!(whole(v), "{v} at {scale}");
                 }
                 // Flush with the right edge.
@@ -519,7 +729,7 @@ mod tests {
 
     #[test]
     fn narrow_window_keeps_the_buttons_inside() {
-        let l = layout(100, 1.0, 8);
+        let l = layout(100, 1.0, 8, 1);
         assert_eq!(l.buttons_x, 0.0);
         assert_eq!(hit(&l, 0.0, 20.0, false), Hit::Button(Button::Minimize));
         assert_eq!(hit(&l, 50.0, 20.0, false), Hit::Button(Button::Maximize));
@@ -531,9 +741,10 @@ mod tests {
     fn hit_regions() {
         for scale in SCALES {
             let frame = (8.0 * scale).round() as u32;
-            let l = layout(1750, scale, frame);
+            let l = layout(1750, scale, frame, 1);
             let f = frame as f32;
-            let mid = l.buttons_x / 2.0;
+            // The middle of the drag area.
+            let mid = (l.drag_x0 + l.buttons_x) / 2.0;
             // Top band and its corners.
             assert_eq!(hit(&l, mid, 0.0, false), Hit::Top);
             assert_eq!(hit(&l, mid, f - 1.0, false), Hit::Top);
@@ -547,6 +758,7 @@ mod tests {
             // Below the band: caption, then buttons.
             assert_eq!(hit(&l, mid, f, false), Hit::Caption);
             assert_eq!(hit(&l, 0.0, f, false), Hit::Caption);
+            assert_eq!(hit(&l, l.drag_x0, f, false), Hit::Caption);
             assert_eq!(hit(&l, l.buttons_x - 1.0, f, false), Hit::Caption);
             assert_eq!(hit(&l, mid, l.bar - 1.0, false), Hit::Caption);
             for b in Button::ALL {
@@ -562,6 +774,109 @@ mod tests {
             assert_eq!(hit(&l, 0.0, 0.0, true), Hit::Caption);
             assert_eq!(hit(&l, l.width - 1.0, 0.0, true), Hit::Button(Button::Close));
         }
+    }
+
+    const TAB_COUNTS: [usize; 5] = [1, 4, 9, 10, 30];
+
+    #[test]
+    fn strip_layout() {
+        for scale in SCALES {
+            let s = |v: f32| (v * scale as f32).round();
+            let frame = (8.0 * scale).round() as u32;
+            for n in TAB_COUNTS {
+                let l = layout(1750, scale, frame, n);
+                for v in [l.tab_x0, l.tab_w, l.tab_pitch, l.new_tab, l.new_w, l.drag_x0, l.pill_inset] {
+                    assert!(whole(v), "{v} at {scale} with {n} tabs");
+                }
+                // One width for all, within the clamp.
+                assert!(l.tab_w >= s(120.0) && l.tab_w <= s(240.0), "{} at {scale}", l.tab_w);
+                assert_eq!(l.tab_pitch, l.tab_w + s(4.0));
+                assert_eq!(l.tab_x0, s(8.0));
+                assert!(l.tabs <= n);
+                // The new-tab button one gap after the last tab drawn.
+                let last = l.tab(l.tabs - 1);
+                assert_eq!(l.new_tab, last.x + last.w + s(4.0));
+                // The drag area keeps at least 40 logical px.
+                assert!(l.buttons_x - l.drag_x0 >= s(40.0), "drag area at {scale} with {n} tabs");
+                // The caption buttons stay flush right.
+                let close = l.button(Button::Close);
+                assert_eq!(close.x + close.w, 1750.0);
+                // The pill: 5 logical px from the bar's edges.
+                let t = l.tab(0);
+                assert_eq!((t.y, t.h), (s(5.0), l.bar - 2.0 * s(5.0)));
+            }
+        }
+    }
+
+    #[test]
+    fn strip_widths_at_125() {
+        // 1400 logical at 125 %: 1476 px for the tabs.
+        let widths: Vec<_> = TAB_COUNTS.iter().map(|&n| layout(1750, 1.25, 10, n)).map(|l| (l.tab_w, l.tabs)).collect();
+        assert_eq!(widths, [(300.0, 1), (300.0, 4), (159.0, 9), (150.0, 9), (150.0, 9)]);
+    }
+
+    #[test]
+    fn strip_hits() {
+        for scale in SCALES {
+            let frame = (8.0 * scale).round() as u32;
+            let l = layout(1750, scale, frame, 4);
+            let f = frame as f32;
+            let cy = l.bar / 2.0;
+            for i in 0..4 {
+                let t = l.tab(i);
+                // A tab is client input, also on the bar rows above and below
+                // its pill; the top band still wins.
+                assert_eq!(hit(&l, t.x, cy, false), Hit::Client);
+                assert_eq!(hit(&l, t.x + t.w - 1.0, l.bar - 1.0, false), Hit::Client);
+                assert_eq!(hit(&l, t.x + 1.0, f, false), Hit::Client);
+                assert_eq!(hit(&l, t.x + 1.0, f - 1.0, false), Hit::Top);
+                assert_eq!(hit(&l, t.x + 1.0, f - 1.0, true), Hit::Client);
+                // The gap after it moves the window.
+                assert_eq!(hit(&l, t.x + t.w, cy, false), Hit::Caption);
+                assert_eq!(tab_hit(&l, t.x + t.w, cy), None);
+                // Its title and its ✕, edges included.
+                assert_eq!(tab_hit(&l, t.x, cy), Some(TabHit::Tab(i)));
+                assert_eq!(tab_hit(&l, t.x + l.title_inset, cy), Some(TabHit::Tab(i)));
+                let c = l.close(i);
+                assert_eq!(tab_hit(&l, c.x, c.y), Some(TabHit::Close(i)));
+                assert_eq!(tab_hit(&l, c.x + c.w - 1.0, c.y + c.h - 1.0), Some(TabHit::Close(i)));
+                assert_eq!(tab_hit(&l, c.x - 1.0, cy), Some(TabHit::Tab(i)));
+                assert_eq!(tab_hit(&l, c.x + c.w, cy), Some(TabHit::Tab(i)));
+                assert_eq!(tab_hit(&l, c.x + 1.0, c.y - 1.0), Some(TabHit::Tab(i)));
+                assert_eq!(tab_hit(&l, c.x + 1.0, c.y + c.h), Some(TabHit::Tab(i)));
+            }
+            let nb = l.new_tab_rect();
+            assert_eq!(hit(&l, nb.x, cy, false), Hit::Client);
+            assert_eq!(hit(&l, nb.x + nb.w - 1.0, cy, false), Hit::Client);
+            assert_eq!(tab_hit(&l, nb.x, cy), Some(TabHit::NewTab));
+            assert_eq!(tab_hit(&l, nb.x - 1.0, cy), None);
+            // The drag area.
+            assert_eq!(hit(&l, l.drag_x0, cy, false), Hit::Caption);
+            assert_eq!(tab_hit(&l, l.drag_x0, cy), None);
+            assert_eq!(hit(&l, l.buttons_x - 1.0, cy, false), Hit::Caption);
+            // Left of the first tab, and below the bar.
+            assert_eq!(hit(&l, l.tab_x0 - 1.0, cy, false), Hit::Caption);
+            assert_eq!(tab_hit(&l, l.tab_x0 - 1.0, cy), None);
+            assert_eq!(tab_hit(&l, l.tab_x0 + 1.0, l.bar), None);
+        }
+    }
+
+    #[test]
+    fn overflowing_tabs_are_out_of_reach() {
+        let l = layout(1750, 1.25, 10, 30);
+        assert_eq!(l.tabs, 9);
+        let last = l.tab(8);
+        // Past the 9th tab comes the new-tab button, not a 10th tab.
+        assert_eq!(tab_hit(&l, last.x + l.tab_pitch + 1.0, 20.0), Some(TabHit::NewTab));
+        assert_eq!(tab_hit(&l, last.x + 1.0, 20.0), Some(TabHit::Tab(8)));
+    }
+
+    #[test]
+    fn hover_from_hit() {
+        assert_eq!(TabHover::from_hit(None), TabHover::default());
+        assert_eq!(TabHover::from_hit(Some(TabHit::Tab(2))), TabHover { tab: Some(2), close: false, new_tab: false });
+        assert_eq!(TabHover::from_hit(Some(TabHit::Close(1))), TabHover { tab: Some(1), close: true, new_tab: false });
+        assert_eq!(TabHover::from_hit(Some(TabHit::NewTab)), TabHover { tab: None, close: false, new_tab: true });
     }
 
     #[test]

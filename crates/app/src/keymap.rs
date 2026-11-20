@@ -1,0 +1,139 @@
+//! The app's own keys (tabs, later splits and windows), checked before any
+//! key is encoded for the shell. A fixed table for now; configurable
+//! keybindings come later (see `docs/phase-2/README.md`, *Keybindings*).
+//!
+//! Letters match the logical key, as the clipboard keys do, so they follow
+//! the keyboard layout. Digits match the physical key, so Ctrl+1 … Ctrl+9
+//! work on layouts whose digit row needs Shift (AZERTY). Ctrl+Alt never
+//! matches: AltGr layouts type characters with it.
+
+use crate::input::Mods;
+use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    NewTab,
+    /// Closes the focused pane, and its tab when it is the last pane.
+    ClosePane,
+    NextTab,
+    PrevTab,
+    /// Ctrl+1 … Ctrl+8: the tab at this index, if it exists.
+    GoToTab(usize),
+    /// Ctrl+9.
+    LastTab,
+}
+
+pub fn action(logical: &Key, physical: PhysicalKey, mods: Mods) -> Option<Action> {
+    if !mods.ctrl || mods.alt {
+        return None;
+    }
+    match logical {
+        Key::Named(NamedKey::Tab) => return Some(if mods.shift { Action::PrevTab } else { Action::NextTab }),
+        Key::Character(s) if mods.shift => {
+            if s.eq_ignore_ascii_case("t") {
+                return Some(Action::NewTab);
+            }
+            if s.eq_ignore_ascii_case("w") {
+                return Some(Action::ClosePane);
+            }
+        }
+        _ => {}
+    }
+    if mods.shift {
+        return None;
+    }
+    let PhysicalKey::Code(code) = physical else { return None };
+    let digit = match code {
+        KeyCode::Digit1 => 1,
+        KeyCode::Digit2 => 2,
+        KeyCode::Digit3 => 3,
+        KeyCode::Digit4 => 4,
+        KeyCode::Digit5 => 5,
+        KeyCode::Digit6 => 6,
+        KeyCode::Digit7 => 7,
+        KeyCode::Digit8 => 8,
+        KeyCode::Digit9 => return Some(Action::LastTab),
+        _ => return None,
+    };
+    Some(Action::GoToTab(digit - 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CTRL: Mods = Mods { shift: false, ctrl: true, alt: false };
+    const CTRL_SHIFT: Mods = Mods { shift: true, ctrl: true, alt: false };
+    const CTRL_ALT: Mods = Mods { shift: false, ctrl: true, alt: true };
+
+    fn ch(s: &str) -> Key {
+        Key::Character(s.into())
+    }
+
+    fn code(c: KeyCode) -> PhysicalKey {
+        PhysicalKey::Code(c)
+    }
+
+    #[test]
+    fn table() {
+        let tab = Key::Named(NamedKey::Tab);
+        let rows = [
+            (ch("T"), code(KeyCode::KeyT), CTRL_SHIFT, Action::NewTab),
+            (ch("t"), code(KeyCode::KeyT), CTRL_SHIFT, Action::NewTab),
+            (ch("W"), code(KeyCode::KeyW), CTRL_SHIFT, Action::ClosePane),
+            (tab.clone(), code(KeyCode::Tab), CTRL, Action::NextTab),
+            (tab, code(KeyCode::Tab), CTRL_SHIFT, Action::PrevTab),
+            (ch("1"), code(KeyCode::Digit1), CTRL, Action::GoToTab(0)),
+            (ch("8"), code(KeyCode::Digit8), CTRL, Action::GoToTab(7)),
+            (ch("9"), code(KeyCode::Digit9), CTRL, Action::LastTab),
+        ];
+        for (logical, physical, mods, want) in rows {
+            assert_eq!(action(&logical, physical, mods), Some(want), "{logical:?} {mods:?}");
+        }
+    }
+
+    #[test]
+    fn letters_follow_the_layout() {
+        // Dvorak: the key labeled T on QWERTY types "y"; the one typing "t"
+        // is physically K.
+        assert_eq!(action(&ch("t"), code(KeyCode::KeyK), CTRL_SHIFT), Some(Action::NewTab));
+        assert_eq!(action(&ch("y"), code(KeyCode::KeyT), CTRL_SHIFT), None);
+    }
+
+    #[test]
+    fn digits_follow_the_physical_key() {
+        // Spanish: the digit row types digits.
+        assert_eq!(action(&ch("2"), code(KeyCode::Digit2), CTRL), Some(Action::GoToTab(1)));
+        // AZERTY: the digit row types & é " ' ( without Shift.
+        assert_eq!(action(&ch("&"), code(KeyCode::Digit1), CTRL), Some(Action::GoToTab(0)));
+        assert_eq!(action(&ch("é"), code(KeyCode::Digit2), CTRL), Some(Action::GoToTab(1)));
+        assert_eq!(action(&ch("ç"), code(KeyCode::Digit9), CTRL), Some(Action::LastTab));
+        // The numpad is not the digit row.
+        assert_eq!(action(&ch("1"), code(KeyCode::Numpad1), CTRL), None);
+    }
+
+    #[test]
+    fn keys_that_must_not_match() {
+        let none = [
+            // Ctrl+T without Shift goes to the shell (transpose in readline).
+            (ch("t"), code(KeyCode::KeyT), CTRL),
+            (ch("w"), code(KeyCode::KeyW), CTRL),
+            // Ctrl+Alt is AltGr: Spanish AltGr+2 types @, AZERTY AltGr+3 #.
+            (ch("@"), code(KeyCode::Digit2), CTRL_ALT),
+            (ch("#"), code(KeyCode::Digit3), CTRL_ALT),
+            (ch("T"), code(KeyCode::KeyT), Mods { shift: true, ctrl: true, alt: true }),
+            (Key::Named(NamedKey::Tab), code(KeyCode::Tab), CTRL_ALT),
+            // Without Ctrl.
+            (ch("T"), code(KeyCode::KeyT), Mods { shift: true, ctrl: false, alt: false }),
+            (ch("1"), code(KeyCode::Digit1), Mods::default()),
+            (Key::Named(NamedKey::Tab), code(KeyCode::Tab), Mods::default()),
+            // Ctrl+Shift+digits stay with the shell.
+            (ch("!"), code(KeyCode::Digit1), CTRL_SHIFT),
+            // Other Ctrl+Shift letters (the clipboard keys are elsewhere).
+            (ch("C"), code(KeyCode::KeyC), CTRL_SHIFT),
+        ];
+        for (logical, physical, mods) in none {
+            assert_eq!(action(&logical, physical, mods), None, "{logical:?} {mods:?}");
+        }
+    }
+}
