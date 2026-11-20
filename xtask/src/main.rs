@@ -20,6 +20,7 @@
 //!   app cloaks itself (`bench:cloak`, as on another virtual desktop):
 //!   nothing is drawn while cloaked under output, and the title follows.
 
+mod chrome;
 mod screenshot;
 
 use brizna_term::corpus::Corpus;
@@ -88,6 +89,11 @@ tasks:
       Capture a sample in each theme (default: both, switched live through
       config.toml, plus a switch while minimized) into
       target\\screenshots\\[glyphs-|ui-]<theme>[-lh<x>]-<scale>.bmp.
+  chrome-check [--theme dark|light] [--no-build] [--exe <path>]
+      Drive the title bar (hit tests, hover with the real cursor, the
+      inactive state, clicks on every button and the caption) and check it;
+      captures go to target\\screenshots\\chrome-<theme>-<scale>-<state>.bmp.
+      Moves the mouse: leave the machine alone while it runs.
   theme-sample, glyph-sample, ui-sample
       Internal: the shells used by screenshot.
   emit-corpus <dir> <lines>
@@ -1040,6 +1046,7 @@ fn main() -> ExitCode {
         Some("emit-corpus") => emit_corpus(&args[1..]).map(|()| true),
         Some("bench-shell") => bench_shell(&args[1..]).map(|()| true),
         Some("screenshot") => screenshot::screenshot(&args[1..]),
+        Some("chrome-check") => chrome::chrome_check(&args[1..]),
         Some("theme-sample") => screenshot::theme_sample().map(|()| true),
         Some("glyph-sample") => screenshot::glyph_sample().map(|()| true),
         Some("ui-sample") => screenshot::ui_sample().map(|()| true),

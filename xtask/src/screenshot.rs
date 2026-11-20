@@ -25,7 +25,7 @@ use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetD
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, PW_RENDERFULLCONTENT, SW_MINIMIZE, SW_RESTORE};
 
 /// Time for the frame after an event to reach the screen.
-const SETTLE: Duration = Duration::from_millis(400);
+pub(crate) const SETTLE: Duration = Duration::from_millis(400);
 
 /// The shell of `screenshot`: prints the theme sample, sets the title
 /// `bench:sample` and stays alive until killed.
@@ -234,7 +234,7 @@ fn glyphs(s: &mut String) {
     s.push_str("  PS> git \x1b[4:3;58:5:1mstauts\x1b[0m\x1b[4D\x1b[2 q");
 }
 
-fn theme_named(name: &str) -> Option<&'static Theme> {
+pub(crate) fn theme_named(name: &str) -> Option<&'static Theme> {
     match name {
         "dark" => Some(&DARK),
         "light" => Some(&LIGHT),
@@ -243,15 +243,15 @@ fn theme_named(name: &str) -> Option<&'static Theme> {
 }
 
 /// What `screenshot` captures.
-struct Shot {
+pub(crate) struct Shot {
     /// The xtask subcommand used as the shell.
-    shell: &'static str,
+    pub shell: &'static str,
     /// Prefix of the capture names.
-    prefix: &'static str,
+    pub prefix: &'static str,
     /// `font.line_height`, when not the default.
-    line_height: Option<f32>,
+    pub line_height: Option<f32>,
     /// The terminal's log line that says the sample is on screen.
-    ready: &'static str,
+    pub ready: &'static str,
 }
 
 impl Shot {
@@ -263,7 +263,7 @@ impl Shot {
 
 /// Writes `config.toml` under a temporary name and renames it, as editors
 /// do, so the terminal never reads half a file.
-fn write_config(dir: &Path, theme: &str, shot: &Shot) -> Result<(), String> {
+pub(crate) fn write_config(dir: &Path, theme: &str, shot: &Shot) -> Result<(), String> {
     let me = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
     let font = shot.line_height.map(|l| format!("[font]\nline_height = {l}\n\n")).unwrap_or_default();
     // `theme` is a top-level key, so it goes before any table.
@@ -395,7 +395,7 @@ fn capture_checked(hwnd: HWND, path: &Path, theme: &str) -> Result<bool, String>
 }
 
 /// The client area as top-down BGRA rows, in physical px.
-fn capture(hwnd: HWND) -> Result<(u32, u32, Vec<u8>), String> {
+pub(crate) fn capture(hwnd: HWND) -> Result<(u32, u32, Vec<u8>), String> {
     let (w, h) = client_size(hwnd);
     if w == 0 || h == 0 {
         return Err("the window has no client area".into());
@@ -436,7 +436,7 @@ fn capture(hwnd: HWND) -> Result<(u32, u32, Vec<u8>), String> {
 }
 
 /// A 32-bit top-down BMP: no encoder needed.
-fn write_bmp(path: &Path, w: u32, h: u32, bgra: &[u8]) -> Result<(), String> {
+pub(crate) fn write_bmp(path: &Path, w: u32, h: u32, bgra: &[u8]) -> Result<(), String> {
     let mut f = Vec::with_capacity(54 + bgra.len());
     let size = 54 + bgra.len() as u32;
     f.extend_from_slice(b"BM");
