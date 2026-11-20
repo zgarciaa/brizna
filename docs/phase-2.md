@@ -613,18 +613,23 @@ foreground. `brizna-term` needs no change.
 Milestone 8. Today `Running` holds one `session`, its `frame`, `cols` and
 `rows`; `UserEvent::Wakeup` and `ChildExited(code)` carry no id, and a child
 exit ends the process. `bench:tab-new` and `bench:split` open headless
-sessions in `Running::extra`. Hidden-window wakeups go through
-`background_tick` and `hidden_timers` (milestone 3), and the title bar
-(milestone 7) shows the terminal's title between the left edge and the
-caption buttons. Everything here stays inside the one window; milestone 12
-moves it into `WindowState`.
+sessions in `Running::extra`. Hidden-window wakeups (minimized, occluded or
+cloaked) go through `background_tick` and `hidden_timers` (milestones 3 and
+7). The title bar (milestone 7) draws `Running::title`, the terminal's title
+in a reused `String`, between the left edge and the caption buttons; its
+layout and the caption buttons' hover live in `Running::chrome`
+(`Rc<ChromeState>`, shared with the subclass). A right click on the bar
+(`HTCAPTION`) and Alt+Space open the system menu from the subclass.
+Everything here stays inside the one window; milestone 12 moves it into
+`WindowState`.
 
 - Model (`crates/app/src/tabs.rs`):
   - `PaneId(u32)`, from a process-wide counter in `App`, never reused.
   - `Pane { id, session, frame, cols, rows, title: String, program: String }`.
     `title` is the last OSC 0/2 title, reused across updates (`clear` +
-    `push_str`), and `program` is the file stem of the shell that started
-    (`pwsh`), returned by `Session::spawn`.
+    `push_str`) as `Running::title` is today, which it replaces; `program`
+    is the file stem of the shell that started (`pwsh`), returned by
+    `Session::spawn`.
   - `Tab { panes: Vec<Pane>, focus: PaneId }`. A tab holds exactly one pane
     until milestone 10 adds the tree over `panes`.
   - `Running` replaces `session`, `frame`, `cols` and `rows` with `tabs:
@@ -636,7 +641,7 @@ moves it into `WindowState`.
   - Only the active tab draws, and only drawn panes clear their
     `wakeup_pending`. A wakeup from a drawn pane requests a redraw.
   - Every other pane (in a hidden tab, or in a window that is not
-    `Visible`) is *undrawn* and goes through the background tick of
+    `Visible`: minimized, occluded or cloaked) is *undrawn* and goes through the background tick of
     milestone 3. The window keeps its one `tick_at`: a wakeup from an
     undrawn pane ticks that pane at once and schedules the deadline if
     none is set; at the deadline `hidden_timers` swaps the flag of every
@@ -666,15 +671,20 @@ moves it into `WindowState`.
     with a gap of 4 between tabs.
   - After the last tab, one gap, the new-tab button (28 × 28 logical,
     centered vertically), then a drag area of at least 40 logical px, then
-    the caption buttons. `avail` is what is left for the tabs. At 1400
-    logical px wide `avail` is 1182: 4 tabs are 240 wide, 9 are 127, and
-    the 10th no longer fits at 120. Until milestone 9 a strip that
-    overflows keeps 120 px tabs and leaves the ones past its end
-    undrawn and unreachable by the pointer; the keys still reach them.
+    the caption buttons. `avail` is what is left for the tabs. At 1400×800
+    logical and 125 % (1750 px wide, a 45 px bar, 58 px buttons, as
+    measured in milestone 7) `avail` is 1476 px: 4 tabs are 300 px (240
+    logical), 9 are 159, and a 10th no longer fits at 150. Until milestone
+    9 a strip that overflows keeps 120 logical px tabs and leaves the ones
+    past its end undrawn and unreachable by the pointer; the keys still
+    reach them.
   - A tab pill is the bar's height minus 5 logical px above and below
-    (26 logical at 36), radius half its height. The ✕ slot is 16 logical px
-    square, 6 from the tab's right end. The title starts 12 logical px in
-    and always stops before the ✕ slot, so it does not move on hover.
+    (26 logical at 36; 33 px at 125 %), radius half its height. The ✕ slot
+    is 16 logical px square, 6 from the tab's right end. The title starts
+    12 logical px in and always stops before the ✕ slot, so it does not
+    move on hover.
+  - The top resize band (9 px at 125 %) covers the pills' top 3 px: there
+    the pointer resizes, as on any edge of the window.
   - `ChromeLayout` gains `tab_x0`, `tab_w`, `tab_pitch`, `tabs`, `new_tab`
     and `drag_x0`; `title_x` goes, since no title is drawn in the bar.
 - Hit test: `chrome::hit` returns `Hit::Client` (`HTCLIENT`) on the tabs and
@@ -693,6 +703,10 @@ moves it into `WindowState`.
     hovered tab) it closes the tab on release over the same ✕. Middle click
     on a tab closes it. A press on the new-tab button opens a tab on
     release over it.
+  - A right click on the gaps and the drag area still opens the system
+    menu (they are `HTCAPTION`, handled by milestone 7's subclass). On a
+    tab or the new-tab button it does nothing in this milestone (a tab
+    context menu is left open), and a right press in the bar never pastes.
 - Drawing, into the window's `Scene` as milestone 7's bar (fills in
   `under`, text and icons in `over`):
   - The active tab is a `tab_active` pill with its title in `tab_text`; a
@@ -756,22 +770,31 @@ moves it into `WindowState`.
   - `tabs.rs`: `next_active` for the first, a middle and the last tab.
 - `cargo xtask chrome-check` switches its shell to `bench-shell` (the bar is
   what it checks) and opens two more tabs with `bench:tab-new`. It adds the
-  hit codes of a tab, the new-tab button and the drag area, and the hover
-  of a tab and of its ✕ through posted `WM_MOUSEMOVE`s (acked by `bench
-  op=tab-hover tab=<i> close=<bool>`), with a capture of each and pixel
-  checks of the `tab_active`, `tab_hover` and `button_hover` fills.
+  hit codes of a tab, the new-tab button and the drag area, and, with the
+  real cursor as milestone 7's checks (`point_at`, `click`: the window
+  raised and every point `WindowFromPoint`-guarded), the hover of a tab and
+  of its ✕ (acked by `bench op=tab-hover tab=<i> close=<bool>`), with a
+  capture of each and pixel checks of the `tab_active`, `tab_hover` and
+  `button_hover` fills; then a click on another tab (it becomes active), a
+  click on the new-tab button (a fourth tab), a click on a ✕ and a middle
+  click (two tabs closed), each acked, and a right click on the drag area
+  that opens the system menu (closed with Esc).
 - `--scenario tabs` adds, after the 4 tabs: a round of 4 `tab-next`, after
   which Private Bytes are within 0.2 MB of before it (each tab's frame is
   released as it is left); then `stats`, `stream 3000` in the driver's tab
   (hidden), `title hidden-tab#<n>` and `stats` again: 0 frames, at most 4
-  ticks a second, UI thread CPU under 1 % of the time, and the window
-  title still `bench:…` of the active tab (the driver's title only reaches
+  ticks a second, UI thread CPU under 1 % of the time, the
+  `hidden-tab#<n>` title seen by the background tick (`bench title=`), and
+  the window title still the active tab's (the driver's title only reaches
   its own tab).
 - Memory and allocations: a hidden tab costs its `Session` and `Term`
   (0.25 MB measured with headless sessions) plus a few strings. The bar is
   ~5 primitives per tab in the reused `Scene`, and tab titles are reused
   `String`s; UI glyphs of non-ASCII titles are rasterized on first use.
-  Opening and closing tabs allocate; a steady frame does not.
+  Opening and closing tabs allocate; a steady frame does not. A title
+  change still allocates in winit's `set_title` (its UTF-16 copy), probably
+  the one allocation milestone 7's `alloc-count` run saw; it is not a
+  steady-state frame, and the run here logs titles to tell them apart.
 - Left open: tab titles from OSC 0 are taken as they come (no shortening of
   paths); the per-tab cwd for new tabs needs OSC 7 (Phase 3).
 
@@ -834,9 +857,10 @@ the strip's edge.
   `Clip` leaves the outside clear, and the primitives after `Clip(None)`
   are not clipped.
 - `cargo xtask chrome-check` adds a drag of the first tab to the third slot
-  with posted `WM_LBUTTONDOWN`, `WM_MOUSEMOVE` steps and `WM_LBUTTONUP`
-  (checked against `bench op=tabs order=`), a cancelled drag (Esc), and an
-  overflow step: 20 tabs through `bench:tab-new`, then a capture with the
+  with the real mouse (`SendInput` down, `point_at` steps, up, as
+  milestone 7's clicks), checked against `bench op=tabs order=`, a
+  cancelled drag (Esc), and an overflow step: 20 tabs through
+  `bench:tab-new`, wheel notches over the strip, then a capture with the
   last tab active and visible and pixel checks that nothing of a tab is
   drawn past the strip's end.
 - Memory and allocations: the drag state and the scroll are a few fields;
@@ -1383,7 +1407,9 @@ The roadmap budget stays. Proposed additions:
    real tabs behind `bench:tab-new`, `tab-next` and `stats`. Done when: the
    `chrome.rs`, `keymap.rs` and `tabs.rs` tests pass; `cargo xtask
    chrome-check` passes in both themes with 3 tabs (hit codes of a tab, the
-   new-tab button and the drag area; tab and ✕ hover colors) and its
+   new-tab button and the drag area; tab and ✕ hover colors; activating,
+   opening and closing tabs with the real mouse; the system menu from the
+   drag area) and its
    captures are reviewed in *Results*; `--scenario tabs`: each tab < 3 MB,
    within 1 MB of idle after closing, the `pty-*` threads back to 2, the
    `tab-next` round within 0.2 MB, and 0 frames, at most 4 ticks a second
