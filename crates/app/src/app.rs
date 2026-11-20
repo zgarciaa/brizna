@@ -2,6 +2,7 @@
 
 use crate::chrome::{self, Button as ChromeButton, ChromeLayout, ChromeState};
 use crate::clipboard;
+use crate::cloak;
 use crate::config_watch;
 use crate::input::{Mods, encode_key, encode_paste, encode_win32, is_modifier};
 use crate::mouse::{self, Action, Button};
@@ -42,6 +43,9 @@ pub enum UserEvent {
     SystemTheme,
     /// The hovered or pressed caption button changed; redraw the bar.
     Chrome,
+    /// The window was cloaked (`true`, e.g. moved to another virtual
+    /// desktop) or uncloaked.
+    Cloaked(bool),
 }
 
 struct Running {
@@ -67,6 +71,9 @@ struct Running {
     cols: usize,
     rows: usize,
     visibility: Visibility,
+    /// DWM cloaks the window (another virtual desktop); the last state the
+    /// hook reported.
+    cloaked: bool,
     /// A layout change (DPI, font or padding) that arrived while minimized,
     /// applied on restore; `true` if the font changed too.
     pending_layout: Option<bool>,
@@ -90,6 +97,9 @@ enum Visibility {
     /// `Present` reported `DXGI_STATUS_OCCLUDED`: drawing stops, nothing is
     /// released (the window can come back at any moment).
     Occluded,
+    /// DWM cloaked the window (another virtual desktop): like `Occluded`,
+    /// but uncloaking sends its own event, so there is no probe.
+    Cloaked,
 }
 
 /// `mem-bench` minimized scenario: counters taken at the minimize.
@@ -342,6 +352,10 @@ fn bench_op(run: &mut Running, cfg: &Config, proxy: &EventLoopProxy<UserEvent>, 
             run.extra.pop();
             op
         }
+        Some(op @ ("cloak" | "uncloak")) => {
+            cloak::set_cloaked(run.hwnd, op == "cloak");
+            op
+        }
         Some(op @ "ui-sample") => {
             run.ui_sample = true;
             run.window.request_redraw();
@@ -385,6 +399,8 @@ impl App {
         let size = window.inner_size();
         let chrome = chrome::install(hwnd, self.proxy.clone(), size.width, size.height);
         set_border(&window, self.theme);
+        cloak::watch(hwnd, self.proxy.clone());
+        let cloaked = cloak::is_cloaked(hwnd);
         mark("chrome installed");
         let scale = window.scale_factor();
         let size = window.inner_size();
@@ -433,9 +449,12 @@ impl App {
             scale,
             cols,
             rows,
-            visibility: Visibility::Visible,
+            // The first frame is drawn below either way, so the window
+            // shows.
+            visibility: if cloaked { Visibility::Cloaked } else { Visibility::Visible },
+            cloaked,
             pending_layout: None,
-            tick_at: None,
+            tick_at: cloaked.then(Instant::now),
             probe_at: None,
             hidden: None,
             restored: None,
@@ -617,10 +636,56 @@ impl App {
         }
     }
 
-    /// Back to `Visible` from either hidden state: repaint everything.
+    /// Cloaked: stop drawing like `Occluded`, release nothing.
+    fn enter_cloaked(&mut self) {
+        let Some(run) = self.run.as_mut() else { return };
+        run.visibility = Visibility::Cloaked;
+        run.probe_at = None;
+        // A wakeup whose redraw will not happen left the flag set.
+        run.tick_at = Some(Instant::now());
+        if self.bench {
+            run.hidden = Some(HiddenStats { since: Instant::now(), frames: self.frames, cpu: thread_cpu(), ticks: 0 });
+            eprintln!("bench op=cloaked");
+        }
+    }
+
+    /// The hook reported a cloaking change.
+    fn set_cloaked(&mut self, cloaked: bool) {
+        let Some(run) = self.run.as_mut() else { return };
+        run.cloaked = cloaked;
+        match run.visibility {
+            Visibility::Visible | Visibility::Occluded if cloaked => self.enter_cloaked(),
+            Visibility::Cloaked if !cloaked => {
+                if self.bench
+                    && let Some(h) = run.hidden.take()
+                {
+                    eprintln!(
+                        "bench op=uncloaked hidden_ms={} frames_hidden={} ticks={} ui_cpu_ms={}",
+                        h.since.elapsed().as_millis(),
+                        self.frames - h.frames,
+                        h.ticks,
+                        (thread_cpu() - h.cpu) / 10_000,
+                    );
+                }
+                self.reveal();
+            }
+            // A minimized window stays minimized; the restore looks at
+            // `cloaked`.
+            _ => {}
+        }
+    }
+
+    /// Back to `Visible` from any hidden state: repaint everything. A
+    /// cloaked window goes to `Cloaked` instead.
     fn reveal(&mut self) {
         let Some(run) = self.run.as_mut() else { return };
         if run.visibility == Visibility::Visible {
+            return;
+        }
+        if run.cloaked {
+            if run.visibility != Visibility::Cloaked {
+                self.enter_cloaked();
+            }
             return;
         }
         if self.bench && run.visibility == Visibility::Occluded {
@@ -1161,6 +1226,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.apply_theme();
                 }
             }
+            UserEvent::Cloaked(c) => self.set_cloaked(c),
             UserEvent::Chrome => {
                 let Some(run) = self.run.as_ref() else { return };
                 if self.bench {

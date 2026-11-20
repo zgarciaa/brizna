@@ -6,6 +6,7 @@
 mod alloc_count;
 mod app;
 mod chrome;
+mod cloak;
 mod clipboard;
 mod config_watch;
 mod input;
