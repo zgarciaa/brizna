@@ -5,6 +5,7 @@
 #[cfg(feature = "alloc-count")]
 mod alloc_count;
 mod app;
+mod chrome;
 mod clipboard;
 mod config_watch;
 mod input;

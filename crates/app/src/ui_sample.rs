@@ -10,6 +10,7 @@
 //! clipped. Everything goes into the window's reused `Scene`, so a frame
 //! allocates nothing once the buffers have grown.
 
+use crate::chrome::{self, Icon, cross, label};
 use brizna_render::{CellMetrics, Frame, Prim, Rect, Scene, UiMetrics};
 use brizna_theme::Theme;
 
@@ -31,21 +32,6 @@ fn segment(scene: &mut Scene, a: [f32; 2], b: [f32; 2], width: f32, color: u32) 
     scene.over.push(Prim::Segment { a, b, width, color });
 }
 
-/// A line of text centered vertically in `r`, `inset` px from its left
-/// edge and cut at its right edge minus `inset`.
-fn label(scene: &mut Scene, um: UiMetrics, r: Rect, inset: f32, s: &str, color: u32, bold: bool) {
-    let y = r.y + ((r.h - um.height as f32) / 2.0).round();
-    let p = scene.text(s, r.x + inset, y, r.w - 2.0 * inset, color, bold);
-    scene.over.push(p);
-}
-
-/// A ✕ of side `k` centered on (cx, cy).
-fn cross(scene: &mut Scene, cx: f32, cy: f32, k: f32, width: f32, color: u32) {
-    let h = k / 2.0;
-    segment(scene, [cx - h, cy - h], [cx + h, cy + h], width, color);
-    segment(scene, [cx - h, cy + h], [cx + h, cy - h], width, color);
-}
-
 pub fn build(scene: &mut Scene, frame: &mut Frame, theme: &Theme, m: CellMetrics, um: UiMetrics, scale: f64) {
     let s = |v: f32| (v * scale as f32).round();
     // Physical px for strokes: 1 px at 100 and 125 %, 2 px at 150 %.
@@ -53,7 +39,7 @@ pub fn build(scene: &mut Scene, frame: &mut Frame, theme: &Theme, m: CellMetrics
     let clip = (frame.rect.x + frame.padding[0] + CLIP_COL * m.width as f32).round();
     frame.rect.w = frame.rect.w.min(clip - frame.rect.x);
     let x0 = clip + s(24.0);
-    let mut y = s(16.0);
+    let mut y = frame.rect.y + s(16.0);
 
     // A title bar: an active tab, a hovered one with its ✕, and the
     // caption buttons (minimize hovered, close hovered).
@@ -69,36 +55,16 @@ pub fn build(scene: &mut Scene, frame: &mut Frame, theme: &Theme, m: CellMetrics
     cross(scene, close_x, hover.y + hover.h / 2.0, s(8.0), line, theme.tab_text_inactive.0);
 
     let bw = s(46.0);
-    let k = s(10.0);
-    let cy = bar.y + bar.h / 2.0;
-    let icon = theme.tab_text.0;
-    for i in 0..4 {
+    let titlebar = theme.titlebar.0;
+    let icons = [
+        (Icon::Minimize, Some(theme.button_hover.0), theme.button_hover.over(theme.titlebar).0, theme.tab_text.0),
+        (Icon::Maximize, None, titlebar, theme.tab_text.0),
+        (Icon::Restore, None, titlebar, theme.tab_text.0),
+        (Icon::Close, Some(theme.close_hover.0), theme.close_hover.0, WHITE),
+    ];
+    for (i, (icon, fill, bg, color)) in icons.into_iter().enumerate() {
         let b = Rect::new(bar.x + bar.w - (4 - i) as f32 * bw, bar.y, bw, bar.h);
-        let cx = b.x + (bw / 2.0).round();
-        // The icon's box, on whole pixels so its 1 px outlines stay crisp.
-        let (ix, iy) = ((cx - k / 2.0).round(), (cy - k / 2.0).round());
-        match i {
-            // Minimize, hovered: a line centered on a pixel row.
-            0 => {
-                rect(scene, b, theme.button_hover.0);
-                let ly = (cy - line / 2.0).round() + line / 2.0;
-                segment(scene, [ix, ly], [ix + k, ly], line, icon);
-            }
-            // Maximize.
-            1 => rounded(scene, Rect::new(ix, iy, k, k), line, 0, icon, line),
-            // Restore: the back window, then the front one filled to hide
-            // the overlap.
-            2 => {
-                let o = s(2.0);
-                rounded(scene, Rect::new(ix + o, iy, k - o, k - o), line, 0, icon, line);
-                rounded(scene, Rect::new(ix, iy + o, k - o, k - o), line, theme.titlebar.0, icon, line);
-            }
-            // Close, hovered.
-            _ => {
-                rect(scene, b, theme.close_hover.0);
-                cross(scene, cx, cy, k, line, WHITE);
-            }
-        }
+        chrome::button(scene, b, icon, fill, bg, color, scale);
     }
     y += bar.h + s(20.0);
 

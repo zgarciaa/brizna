@@ -1,5 +1,6 @@
 //! Window, event loop and wiring between input, session and renderer.
 
+use crate::chrome::{self, Button as ChromeButton, ChromeLayout, ChromeState};
 use crate::clipboard;
 use crate::config_watch;
 use crate::input::{Mods, encode_key, encode_paste, encode_win32, is_modifier};
@@ -15,6 +16,7 @@ use brizna_render::{
 };
 use brizna_term::{MouseMode, SelectionKind, Side, Term};
 use brizna_theme::{DARK, LIGHT, Theme};
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{FILETIME, HWND};
@@ -24,7 +26,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::platform::windows::EventLoopBuilderExtWindows;
+use winit::platform::windows::{Color, EventLoopBuilderExtWindows, WindowExtWindows};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Window, WindowId};
@@ -38,6 +40,8 @@ pub enum UserEvent {
     ConfigChanged(Result<Config, String>),
     /// The Windows app mode may have changed (`theme = "system"`).
     SystemTheme,
+    /// The hovered or pressed caption button changed; redraw the bar.
+    Chrome,
 }
 
 struct Running {
@@ -47,6 +51,10 @@ struct Running {
     surface: D3D11Surface,
     /// The window's UI primitives, refilled every frame.
     scene: Scene,
+    /// The title bar's layout and pointer state, shared with its subclass.
+    chrome: Rc<ChromeState>,
+    /// The terminal's title, drawn in the bar (reused across updates).
+    title: String,
     /// `BRIZNA_BENCH` only: draw the UI sample (`bench:ui-sample`).
     ui_sample: bool,
     session: Session,
@@ -144,6 +152,8 @@ impl Outbox {
                 bench_op(run, cfg, proxy, &t);
             }
             run.window.set_title(&t);
+            run.title.clear();
+            run.title.push_str(&t);
         }
     }
 }
@@ -162,10 +172,29 @@ fn apply_layout(run: &mut Running, cfg: &Config, font: bool) {
     }
 }
 
-/// The pane's area: until splits, the whole client area.
-fn full_rect(size: PhysicalSize<u32>) -> Rect {
-    Rect::new(0.0, 0.0, size.width as f32, size.height as f32)
+/// The pane's area: until splits, the client area below the title bar.
+fn pane_rect(size: PhysicalSize<u32>, bar: f32) -> Rect {
+    Rect::new(0.0, bar, size.width as f32, (size.height as f32 - bar).max(0.0))
 }
+
+/// The title bar for the client `size` at `scale`.
+fn chrome_layout(hwnd: HWND, size: PhysicalSize<u32>, scale: f64) -> ChromeLayout {
+    chrome::layout(size.width, scale, chrome::frame_px(hwnd))
+}
+
+/// `mem-bench` and `chrome-check` read the bar's geometry from this line.
+fn log_layout(l: &ChromeLayout) {
+    eprintln!("bench op=layout bar={} buttons={} button_w={} band={}", l.bar, l.buttons_x, l.button_w, l.band);
+}
+
+/// The window border takes the theme's `divider` (Windows 11).
+fn set_border(window: &Window, t: &Theme) {
+    let d = t.divider;
+    window.set_border_color(Some(Color::from_rgb(d.r(), d.g(), d.b())));
+}
+
+/// Smallest client area: the caption buttons, a drag area and a few cells.
+const MIN_SIZE: LogicalSize<f64> = LogicalSize::new(360.0, 160.0);
 
 #[derive(Default)]
 struct Mouse {
@@ -277,10 +306,11 @@ fn gpu_pref(g: CfgGpu) -> GpuPreference {
     }
 }
 
-/// Grid size that fits in `size` (physical px) with padding `pad` on each side.
-fn grid_size(size: PhysicalSize<u32>, m: CellMetrics, pad: f32) -> (usize, usize) {
-    let cols = ((size.width as f32 - 2.0 * pad) / m.width as f32).floor().max(1.0) as usize;
-    let rows = ((size.height as f32 - 2.0 * pad) / m.height as f32).floor().max(1.0) as usize;
+/// Grid size that fits in the pane `rect` (physical px) with padding `pad`
+/// on each side.
+fn grid_size(rect: Rect, m: CellMetrics, pad: f32) -> (usize, usize) {
+    let cols = ((rect.w - 2.0 * pad) / m.width as f32).floor().max(1.0) as usize;
+    let rows = ((rect.h - 2.0 * pad) / m.height as f32).floor().max(1.0) as usize;
     (cols, rows)
 }
 
@@ -335,6 +365,7 @@ impl App {
         let attrs = Window::default_attributes()
             .with_title("brizna")
             .with_inner_size(LogicalSize::new(self.cfg.window.width, self.cfg.window.height))
+            .with_min_inner_size(MIN_SIZE)
             .with_visible(false)
             .with_theme(Some(winit_theme(self.theme)));
         let bench = self.bench;
@@ -349,12 +380,21 @@ impl App {
         mark("window created");
         let hwnd = hwnd_of(&window).ok_or("no Win32 window handle")?;
         system_theme::watch(hwnd, self.proxy.clone());
+        // winit sized the client area for a native caption; the subclass
+        // removes it and keeps that size, now with the bar in it.
+        let size = window.inner_size();
+        let chrome = chrome::install(hwnd, self.proxy.clone(), size.width, size.height);
+        set_border(&window, self.theme);
+        mark("chrome installed");
         let scale = window.scale_factor();
         let size = window.inner_size();
+        let layout = chrome_layout(hwnd, size, scale);
+        chrome.layout.set(layout);
+        let rect = pane_rect(size, layout.bar);
         let px = self.font_px(scale);
         let line_height = self.cfg.font.line_height;
         let metrics = brizna_render::text::cell_metrics(px, line_height);
-        let (cols, rows) = grid_size(size, metrics, self.padding_px(scale));
+        let (cols, rows) = grid_size(rect, metrics, self.padding_px(scale));
 
         // Device creation and the shell spawn are independent and each take
         // tens of ms: overlap them.
@@ -374,13 +414,18 @@ impl App {
         let (gpu, surface) = renderer.map_err(|e| format!("Direct3D 11: {e}"))?;
         let session = session.map_err(|e| format!("start shell: {e}"))?;
         let pad = self.padding_px(scale);
-        let frame = Frame { padding: [pad, pad], rect: full_rect(size), ..Default::default() };
+        let frame = Frame { padding: [pad, pad], rect, ..Default::default() };
+        if self.bench {
+            log_layout(&layout);
+        }
         self.run = Some(Running {
             window,
             hwnd,
             gpu,
             surface,
             scene: Scene::default(),
+            chrome,
+            title: String::from("brizna"),
             ui_sample: false,
             session,
             extra: Vec::new(),
@@ -420,6 +465,15 @@ impl App {
         outbox.apply(run, &self.cfg, &self.proxy);
         self.frames += 1;
         run.scene.reset(run.frame.default_bg, self.theme.text_contrast);
+        let bar = chrome::Bar {
+            title: &run.title,
+            focused: self.focused,
+            maximized: chrome::is_maximized(run.hwnd),
+            hover: run.chrome.hover.get(),
+            pressed: run.chrome.pressed.get(),
+        };
+        let um = run.gpu.ui_metrics();
+        chrome::build(&mut run.scene, &run.chrome.layout.get(), self.theme, um, run.scale, &bar);
         if run.ui_sample {
             let (m, um) = (run.gpu.cell_metrics(), run.gpu.ui_metrics());
             ui_sample::build(&mut run.scene, &mut run.frame, self.theme, m, um, run.scale);
@@ -551,6 +605,8 @@ impl App {
         run.frame.cells = Vec::new();
         (run.frame.cols, run.frame.rows) = (0, 0);
         run.session.term.lock().release_caches();
+        // The pointer leave may never come for a button that minimized.
+        run.chrome.clear();
         // The only window: nothing is visible, so the shared GPU state goes
         // too.
         run.gpu.trim_surface(&mut run.surface);
@@ -594,9 +650,14 @@ impl App {
         if let Err(e) = run.gpu.resize(&mut run.surface, size.width, size.height) {
             eprintln!("resize: {e}");
         }
-        run.frame.rect = full_rect(size);
+        let layout = chrome_layout(run.hwnd, size, run.scale);
+        if self.bench && layout != run.chrome.layout.get() {
+            log_layout(&layout);
+        }
+        run.chrome.layout.set(layout);
+        run.frame.rect = pane_rect(size, layout.bar);
         let pad = (self.cfg.window.padding as f64 * run.scale).round() as f32;
-        let (cols, rows) = grid_size(size, run.gpu.cell_metrics(), pad);
+        let (cols, rows) = grid_size(run.frame.rect, run.gpu.cell_metrics(), pad);
         if (cols, rows) != (run.cols, run.rows) {
             run.cols = cols;
             run.rows = rows;
@@ -686,6 +747,7 @@ impl App {
         }
         let Some(run) = self.run.as_ref() else { return };
         run.window.set_theme(Some(winit_theme(theme)));
+        set_border(&run.window, theme);
         run.session.term.lock().mark_all_dirty();
         run.window.request_redraw();
     }
@@ -1034,6 +1096,9 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::Focused(f) => {
                 self.focused = f;
+                if self.bench {
+                    eprintln!("bench op=focus focused={f}");
+                }
                 if !f {
                     // The button release may never arrive.
                     self.mouse.selecting = false;
@@ -1094,6 +1159,16 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 if self.cfg.theme == ThemeChoice::System {
                     self.apply_theme();
+                }
+            }
+            UserEvent::Chrome => {
+                let Some(run) = self.run.as_ref() else { return };
+                if self.bench {
+                    let (h, p) = (run.chrome.hover.get(), run.chrome.pressed.get());
+                    eprintln!("bench op=chrome hover={} pressed={}", ChromeButton::name(h), ChromeButton::name(p));
+                }
+                if run.visibility == Visibility::Visible {
+                    run.window.request_redraw();
                 }
             }
             // Keep the running config until the file is valid again.
