@@ -23,15 +23,19 @@ use brizna_theme::{Rgba, Theme};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
-use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetThreadDpiAwarenessContext};
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetThreadDpiAwarenessContext,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT, SendInput,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GetAncestor, GetClientRect, GetCursorPos, HTBOTTOM, HTCAPTION, HTCLIENT, HTCLOSE, HTLEFT, HTMAXBUTTON,
-    HTMINBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsIconic, SW_RESTORE, SendMessageW, SetCursorPos,
-    WM_NCACTIVATE, WM_NCHITTEST, WindowFromPoint,
+    HTMINBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, SW_RESTORE,
+    SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetCursorPos, SetWindowPos, WM_NCACTIVATE, WM_NCHITTEST, WindowFromPoint,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -232,6 +236,11 @@ fn check_theme(exe: &Path, theme: &str) -> Result<bool, String> {
             _ => std::thread::sleep(Duration::from_millis(50)),
         }
     };
+    // A window launched from the background may open behind others: raise
+    // it, so the cursor and the clicks reach it.
+    for after in [HWND_TOPMOST, HWND_NOTOPMOST] {
+        let _ = unsafe { SetWindowPos(hwnd, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE) };
+    }
     let scale = unsafe { GetDpiForWindow(hwnd) } * 100 / 96;
     std::thread::sleep(SETTLE);
     let (w, h) = client_size(hwnd);

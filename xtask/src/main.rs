@@ -972,7 +972,8 @@ fn bench_minimized(o: &Opts) -> Result<bool, String> {
     let cloak_ok = match (&uncloak, cloaked) {
         (Some(line), Some(c)) => {
             let get = |k| field(line, k).unwrap_or(u64::MAX);
-            let (hidden_ms, frames, ticks, cpu_ms) = (get("hidden_ms"), get("frames_hidden"), get("ticks"), get("ui_cpu_ms"));
+            let (hidden_ms, frames) = (get("hidden_ms"), get("frames_hidden"));
+            let (ticks, cpu_ms) = (get("ticks"), get("ui_cpu_ms"));
             let frames_ok = frames == 0;
             // At most one tick per `TICK_EVERY` (250 ms), plus the first.
             let ticks_ok = ticks <= hidden_ms / 250 + 1;
