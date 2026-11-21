@@ -12,10 +12,17 @@
 //!   clear); each state acknowledged by the app's `bench op=chrome` or
 //!   `bench op=tab-hover` line and captured.
 //! - The inactive bar (`WM_NCACTIVATE`), captured.
+//! - Tab drags with the real mouse (down, steps, up): tab 0 to the third
+//!   slot (the order acked), and a drag cancelled with Esc.
 //! - Tabs with the real mouse: a click on another tab activates it, the
 //!   new-tab button opens a fourth one, a click on a ✕ and a middle click
-//!   close two; a right click on the drag area opens the system menu (closed
+//!   close two (their widths stay frozen until the pointer leaves the
+//!   strip); a right click on the drag area opens the system menu (closed
 //!   with Esc).
+//! - Overflow: 20 tabs, the last one active and whole, nothing drawn outside
+//!   the strip (also with a tab cut at its end, hovered); wheel notches
+//!   over it; a drag to each end, which scrolls the strip there; down to 6
+//!   tabs and three of them closed by clicks on one spot (frozen widths).
 //! - The buttons and the caption clicked with the real mouse: maximize (the
 //!   client area must then be the monitor's work area, with no top band),
 //!   restore, a double click on the caption, minimize, and close (the
@@ -41,13 +48,13 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, MOUSE_EVENT_FLAGS,
     MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_ESCAPE,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GA_ROOT, GetAncestor, GetClientRect, GetCursorPos, HTBOTTOM, HTCAPTION, HTCLIENT, HTCLOSE, HTLEFT,
-    HTMAXBUTTON, HTMINBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic,
-    IsWindowVisible, SW_RESTORE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetCursorPos, SetWindowPos, WM_NCACTIVATE,
-    WM_NCHITTEST, WindowFromPoint,
+    FindWindowW, GA_ROOT, GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, HTBOTTOM, HTCAPTION, HTCLIENT,
+    HTCLOSE, HTLEFT, HTMAXBUTTON, HTMINBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST,
+    IsIconic, IsWindowVisible, SW_RESTORE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetCursorPos, SetWindowPos,
+    WM_NCACTIVATE, WM_NCHITTEST, WindowFromPoint,
 };
 use windows::core::w;
 
@@ -72,6 +79,13 @@ struct Layout {
     /// The ✕ slot's left edge from its tab's left edge, and its side.
     close_dx: i32,
     close_w: i32,
+    /// The visible strip's width from `tab_x0`, its scroll and how far it
+    /// can scroll.
+    strip_w: i32,
+    scroll: i32,
+    max_scroll: i32,
+    /// The tab width is frozen (after a close with the ✕): 0 or 1.
+    frozen: i32,
 }
 
 impl Layout {
@@ -92,6 +106,10 @@ impl Layout {
             pill: get("pill")?,
             close_dx: get("close_dx")?,
             close_w: get("close_w")?,
+            strip_w: get("strip_w")?,
+            scroll: get("scroll")?,
+            max_scroll: get("max_scroll")?,
+            frozen: get("frozen")?,
         })
     }
 
@@ -111,8 +129,13 @@ impl Layout {
         ((self.drag_x0 + self.buttons) / 2, self.mid_y())
     }
 
+    /// Left edge of tab `i`, with the scroll.
     fn tab_x(&self, i: i32) -> i32 {
-        self.tab_x0 + i * self.tab_pitch
+        self.tab_x0 + i * self.tab_pitch - self.scroll
+    }
+
+    fn strip_end(&self) -> i32 {
+        self.tab_x0 + self.strip_w
     }
 
     /// The middle of tab `i`'s title area, below the top band.
@@ -138,6 +161,20 @@ impl Layout {
 fn wait_layout(t: &mut Launched) -> Result<Layout, String> {
     let line = t.wait_line("bench op=layout ", TIMEOUT)?.ok_or("no `bench op=layout` line")?;
     Layout::parse(&line).ok_or_else(|| format!("bad layout line: {line}"))
+}
+
+/// Waits for a layout that `want` accepts, skipping the others (each
+/// scroll step logs one).
+fn wait_layout_until(t: &mut Launched, what: &str, want: impl Fn(&Layout) -> bool) -> Result<Layout, String> {
+    let t0 = Instant::now();
+    while let Some(left) = TIMEOUT.checked_sub(t0.elapsed()) {
+        let Some(line) = t.wait_line("bench op=layout ", left)? else { break };
+        let l = Layout::parse(&line).ok_or_else(|| format!("bad layout line: {line}"))?;
+        if want(&l) {
+            return Ok(l);
+        }
+    }
+    Err(format!("no layout with {what}"))
 }
 
 /// Waits for an ack line; reports it and returns whether it came.
@@ -181,6 +218,14 @@ fn verdict(ok: bool) -> &'static str {
     if ok { "OK" } else { "FAIL" }
 }
 
+/// Brings the window to the top, so the cursor and the clicks reach it (a
+/// window launched from the background, or restored, may be behind others).
+fn raise(hwnd: HWND) {
+    for after in [HWND_TOPMOST, HWND_NOTOPMOST] {
+        let _ = unsafe { SetWindowPos(hwnd, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE) };
+    }
+}
+
 /// Moves the real cursor to a client point; fails if another window covers
 /// it there.
 fn point_at(hwnd: HWND, x: i32, y: i32) -> Result<(), String> {
@@ -188,7 +233,10 @@ fn point_at(hwnd: HWND, x: i32, y: i32) -> Result<(), String> {
     unsafe {
         let under = GetAncestor(WindowFromPoint(p), GA_ROOT);
         if under != hwnd {
-            return Err(format!("another window covers the terminal at ({x}, {y}); leave it on top"));
+            let mut class = [0u16; 128];
+            let n = GetClassNameW(under, &mut class).max(0) as usize;
+            let class = String::from_utf16_lossy(&class[..n]);
+            return Err(format!("another window ({class}) covers the terminal at ({x}, {y}); leave it on top"));
         }
         SetCursorPos(p.x, p.y).map_err(|e| format!("SetCursorPos: {e}"))
     }
@@ -207,6 +255,28 @@ fn click_with(down: MOUSE_EVENT_FLAGS, up: MOUSE_EVENT_FLAGS) {
     mouse(down);
     std::thread::sleep(Duration::from_millis(30));
     mouse(up);
+}
+
+/// Moves the cursor from `x0` to `x1` at height `y` in steps, with the
+/// button held or not.
+fn drag_to(hwnd: HWND, x0: i32, x1: i32, y: i32) -> Result<(), String> {
+    for k in 1..=12 {
+        point_at(hwnd, x0 + (x1 - x0) * k / 12, y)?;
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    Ok(())
+}
+
+/// `n` notches of the vertical wheel at the cursor, up (away from the user)
+/// when positive.
+fn wheel(n: i32) {
+    for _ in 0..n.abs() {
+        let data = if n > 0 { 120i32 } else { -120 };
+        let mi = MOUSEINPUT { dwFlags: MOUSEEVENTF_WHEEL, mouseData: data as u32, ..Default::default() };
+        let input = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi } };
+        unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// A left click at the cursor.
@@ -264,6 +334,22 @@ fn capture_check(
     state: &str,
     checks: &[(i32, i32, Rgba, &str)],
 ) -> Result<bool, String> {
+    capture_regions(hwnd, dir, theme, scale, state, checks, &[])
+}
+
+/// A region of client px, `x0..x1` × `y0..y1`, that must be all one color.
+type Region<'a> = (i32, i32, i32, i32, Rgba, &'a str);
+
+/// `capture_check`, and every pixel of each region.
+fn capture_regions(
+    hwnd: HWND,
+    dir: &Path,
+    theme: &str,
+    scale: u32,
+    state: &str,
+    checks: &[(i32, i32, Rgba, &str)],
+    regions: &[Region],
+) -> Result<bool, String> {
     let (w, _, px) = capture(hwnd)?;
     let name = format!("chrome-{theme}-{scale}-{state}.bmp");
     write_bmp(&dir.join(&name), w, px.len() as u32 / 4 / w, &px)?;
@@ -285,11 +371,25 @@ fn capture_check(
             verdict(pass)
         );
     }
+    for &(x0, x1, y0, y1, want, what) in regions {
+        let h = px.len() as i32 / 4 / w as i32;
+        let off = (x0.max(0)..x1.min(w as i32))
+            .flat_map(|x| (y0.max(0)..y1.min(h)).map(move |y| (x, y)))
+            .filter(|&(x, y)| {
+                let i = (y as usize * w as usize + x as usize) * 4;
+                (px[i + 2], px[i + 1], px[i]) != rgb(want)
+            })
+            .count();
+        ok &= off == 0;
+        let (r, g, b) = rgb(want);
+        println!("    {what}, ({x0}, {y0})-({x1}, {y1}): {off} px off #{r:02x}{g:02x}{b:02x}  {}", verdict(off == 0));
+    }
     Ok(ok)
 }
 
 pub fn chrome_check(args: &[String]) -> Result<bool, String> {
     let mut themes = vec!["dark", "light"];
+    let mut verbose = false;
     let mut opts = Opts { build: true, settle: 0, exe: None, budget: None, scenario: Scenario::Idle, lines: 0 };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -299,6 +399,9 @@ pub fn chrome_check(args: &[String]) -> Result<bool, String> {
                 themes = vec![t.ok_or("--theme needs dark or light")?];
             }
             "--no-build" => opts.build = false,
+            // Every line the terminal logged, `bench` ones too (the order of
+            // `alloc-count` lines among the steps).
+            "--verbose" => verbose = true,
             "--exe" => opts.exe = Some(it.next().ok_or("--exe needs a path")?.into()),
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -310,7 +413,7 @@ pub fn chrome_check(args: &[String]) -> Result<bool, String> {
     let _ = unsafe { GetCursorPos(&mut cursor) };
     let mut ok = true;
     for theme in themes {
-        let r = check_theme(&exe, theme);
+        let r = check_theme(&exe, theme, verbose);
         let _ = unsafe { SetCursorPos(cursor.x, cursor.y) };
         ok &= r?;
     }
@@ -337,7 +440,7 @@ fn tab_new(t: &mut Launched, cmds: &mut Commands) -> Result<Layout, String> {
     Ok(l)
 }
 
-fn check_theme(exe: &Path, theme: &str) -> Result<bool, String> {
+fn check_theme(exe: &Path, theme: &str, verbose: bool) -> Result<bool, String> {
     let t_theme: &Theme = theme_named(theme).unwrap();
     let dir = workspace_root().join("target").join("chrome-check");
     let shots = workspace_root().join("target").join("screenshots");
@@ -347,10 +450,23 @@ fn check_theme(exe: &Path, theme: &str) -> Result<bool, String> {
     write_config(&dir, theme)?;
 
     let mut t = Launched::spawn(exe, &[("APPDATA", &dir)])?;
-    wait_layout(&mut t)?;
-    let mut cmds = Commands { dir: dir.clone(), next: 0 };
-    tab_new(&mut t, &mut cmds)?;
-    let mut l = tab_new(&mut t, &mut cmds)?;
+    t.log_matched = verbose;
+    // The log is printed also when a step fails midway.
+    let r = drive(&mut t, &dir, &shots, theme, t_theme);
+    let (_, log) = t.finish();
+    if verbose {
+        log.iter().for_each(|l| println!("  log: {l}"));
+    } else {
+        crate::print_log(&log);
+    }
+    r
+}
+
+fn drive(t: &mut Launched, dir: &Path, shots: &Path, theme: &str, t_theme: &Theme) -> Result<bool, String> {
+    wait_layout(t)?;
+    let mut cmds = Commands { dir: dir.to_path_buf(), next: 0 };
+    tab_new(t, &mut cmds)?;
+    let mut l = tab_new(t, &mut cmds)?;
     let t0 = Instant::now();
     let hwnd = loop {
         match window_of(t.pid) {
@@ -359,11 +475,7 @@ fn check_theme(exe: &Path, theme: &str) -> Result<bool, String> {
             _ => std::thread::sleep(Duration::from_millis(50)),
         }
     };
-    // A window launched from the background may open behind others: raise
-    // it, so the cursor and the clicks reach it.
-    for after in [HWND_TOPMOST, HWND_NOTOPMOST] {
-        let _ = unsafe { SetWindowPos(hwnd, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE) };
-    }
+    raise(hwnd);
     let scale = unsafe { GetDpiForWindow(hwnd) } * 100 / 96;
     std::thread::sleep(SETTLE);
     let (w, h) = client_size(hwnd);
@@ -423,7 +535,7 @@ fn check_theme(exe: &Path, theme: &str) -> Result<bool, String> {
     let (ax, ay) = l.tab_fill(2);
     let (ix, iy) = l.tab_fill(0);
     let active_px = (ax, ay, t_theme.tab_active, "active tab");
-    ok &= capture_check(hwnd, &shots, theme, scale, "idle", &[
+    ok &= capture_check(hwnd, shots, theme, scale, "idle", &[
         bar_px,
         active_px,
         (ix, iy, titlebar, "inactive tab"),
@@ -431,42 +543,44 @@ fn check_theme(exe: &Path, theme: &str) -> Result<bool, String> {
     for (i, name) in [(1, "max"), (2, "close")] {
         let (x, y) = l.button(i);
         point_at(hwnd, x, y)?;
-        ok &= ack(&mut t, &format!("bench op=chrome hover={name} "), &format!("hover {name}"))?;
-        std::thread::sleep(SETTLE);
+        ok &= ack(t, &format!("bench op=chrome hover={name} "), &format!("hover {name}"))?;
+        // Shorter than `SETTLE`: Snap Layouts opens over a maximize button
+        // hovered for the mouse hover time (400 ms) and takes its hover.
+        std::thread::sleep(Duration::from_millis(150));
         // A corner of the button, away from the icon.
         let corner = (l.buttons + i * l.button_w + 2, l.bar - 2);
         let fill = if i == 2 { t_theme.close_hover } else { t_theme.button_hover.over(titlebar) };
-        ok &= capture_check(hwnd, &shots, theme, scale, &format!("hover-{name}"), &[
+        ok &= capture_check(hwnd, shots, theme, scale, &format!("hover-{name}"), &[
             (corner.0, corner.1, fill, "hovered button"),
             bar_px,
         ])?;
     }
     point_at(hwnd, w / 2, (l.bar + h) / 2)?;
-    ok &= ack(&mut t, "bench op=chrome hover=none ", "hover leaves")?;
+    ok &= ack(t, "bench op=chrome hover=none ", "hover leaves")?;
 
     // Hover on the strip: a tab, its ✕, the new-tab button.
     point_at(hwnd, tx, ty)?;
-    ok &= ack(&mut t, "bench op=tab-hover tab=0 close=false new=false", "hover tab 0")?;
+    ok &= ack(t, "bench op=tab-hover tab=0 close=false new=false", "hover tab 0")?;
     std::thread::sleep(SETTLE);
-    ok &= capture_check(hwnd, &shots, theme, scale, "hover-tab", &[
+    ok &= capture_check(hwnd, shots, theme, scale, "hover-tab", &[
         (ix, iy, t_theme.tab_hover, "hovered tab"),
         active_px,
     ])?;
     let (kx, ky) = l.close(0);
     point_at(hwnd, kx, ky)?;
-    ok &= ack(&mut t, "bench op=tab-hover tab=0 close=true new=false", "hover tab 0's ✕")?;
+    ok &= ack(t, "bench op=tab-hover tab=0 close=true new=false", "hover tab 0's ✕")?;
     std::thread::sleep(SETTLE);
     // Inside the circle, off the ✕'s strokes.
     let circle = t_theme.button_hover.over(t_theme.tab_hover);
-    ok &= capture_check(hwnd, &shots, theme, scale, "hover-tab-close", &[
+    ok &= capture_check(hwnd, shots, theme, scale, "hover-tab-close", &[
         (kx, ky - l.close_w * 3 / 10, circle, "hovered ✕"),
         (ix, iy, t_theme.tab_hover, "its tab"),
     ])?;
     point_at(hwnd, nx, ny)?;
-    ok &= ack(&mut t, "bench op=tab-hover tab=none close=false new=true", "hover new-tab button")?;
+    ok &= ack(t, "bench op=tab-hover tab=none close=false new=true", "hover new-tab button")?;
     std::thread::sleep(SETTLE);
     let new_px = (l.new_tab + 3, (l.bar - l.new_w + 1) / 2 + l.new_w / 2);
-    ok &= capture_check(hwnd, &shots, theme, scale, "hover-new-tab", &[(
+    ok &= capture_check(hwnd, shots, theme, scale, "hover-new-tab", &[(
         new_px.0,
         new_px.1,
         t_theme.button_hover.over(titlebar),
@@ -474,50 +588,97 @@ fn check_theme(exe: &Path, theme: &str) -> Result<bool, String> {
     )])?;
     // Onto the drag area (`HTCAPTION`): the client area's leave clears it.
     point_at(hwnd, cx, cy)?;
-    ok &= ack(&mut t, "bench op=tab-hover tab=none close=false new=false", "hover leaves for the drag area")?;
+    ok &= ack(t, "bench op=tab-hover tab=none close=false new=false", "hover leaves for the drag area")?;
 
     // Inactive.
     unsafe { SendMessageW(hwnd, WM_NCACTIVATE, Some(WPARAM(0)), None) };
     let inactive = t.wait_line("bench op=focus focused=false", TIMEOUT)?.is_some();
     std::thread::sleep(SETTLE);
-    ok &= inactive && capture_check(hwnd, &shots, theme, scale, "inactive", &[bar_px, active_px])?;
+    ok &= inactive && capture_check(hwnd, shots, theme, scale, "inactive", &[bar_px, active_px])?;
     unsafe { SendMessageW(hwnd, WM_NCACTIVATE, Some(WPARAM(1)), None) };
     let active = t.wait_line("bench op=focus focused=true", TIMEOUT)?.is_some();
     ok &= active;
     println!("  inactive and back: {}", verdict(inactive && active));
 
+    // Drag tab 0 to the third slot with the real mouse: down, steps, up.
+    // Panes 0 (the driver's), 1 and 2 become 1, 2, 0.
+    point_at(hwnd, tx, ty)?;
+    ok &= ack(t, "bench op=tab-hover tab=0 close=false", "hover tab 0")?;
+    mouse(MOUSEEVENTF_LEFTDOWN);
+    ok &= ack(t, "bench op=tab-active active=0 tabs=3", "a press on tab 0 activates it")?;
+    drag_to(hwnd, tx, tx + 2 * l.tab_pitch, ty)?;
+    ok &= ack(t, "bench op=tab-drag state=move tab=0 slot=2", "tab 0 dragged to slot 2")?;
+    std::thread::sleep(SETTLE);
+    let (sx, sy) = l.tab_fill(2);
+    ok &= capture_check(hwnd, shots, theme, scale, "drag", &[
+        (sx, sy, t_theme.tab_active, "the dragged tab at slot 2"),
+        (ix, iy, titlebar, "tab 1, shifted to slot 0"),
+    ])?;
+    mouse(MOUSEEVENTF_LEFTUP);
+    ok &= ack(t, "bench op=tabs order=1,2,0 active=2", "the release moves it (order acked)")?;
+    // A cancelled drag: tab 1 (pane 2) toward slot 0, then Esc.
+    let (t1x, _) = l.tab(1);
+    point_at(hwnd, t1x, ty)?;
+    ok &= ack(t, "bench op=tab-hover tab=1 close=false", "hover tab 1")?;
+    mouse(MOUSEEVENTF_LEFTDOWN);
+    ok &= ack(t, "bench op=tab-active active=1 tabs=3", "a press on tab 1 activates it")?;
+    // Not back onto tab 0's point: winit sends no `CursorMoved` for the
+    // position it saw last, and the next step points there.
+    drag_to(hwnd, t1x, t1x - l.tab_pitch + 7, ty)?;
+    ok &= ack(t, "bench op=tab-drag state=move tab=1 slot=0", "tab 1 dragged to slot 0")?;
+    let seen = t.log.len();
+    key(VK_ESCAPE);
+    ok &= ack(t, "bench op=tab-drag state=cancel tab=1", "Esc cancels the drag")?;
+    mouse(MOUSEEVENTF_LEFTUP);
+    std::thread::sleep(SETTLE);
+    let (fx, fy) = l.tab_fill(1);
+    ok &= capture_check(hwnd, shots, theme, scale, "drag-cancelled", &[
+        (fx, fy, t_theme.tab_active, "tab 1, back in its slot"),
+        (ix, iy, t_theme.tab_hover, "tab 0, under the pointer"),
+    ])?;
+    point_at(hwnd, cx, cy)?;
+    ok &= ack(t, "bench op=tab-hover tab=none close=false new=false", "hover leaves for the drag area")?;
+    let moved = t.log[seen..].iter().any(|l| l.starts_with("bench op=tabs "));
+    ok &= !moved;
+    println!("  the cancelled drag kept the order: {}", verdict(!moved));
+
     // Tabs with the real mouse. Each click waits for the hover ack: winit
     // gives buttons no position, so the app must have seen the pointer
     // arrive (`SetCursorPos` and an immediate `SendInput` can race).
     point_at(hwnd, tx, ty)?;
-    ok &= ack(&mut t, "bench op=tab-hover tab=0 close=false", "hover tab 0")?;
+    ok &= ack(t, "bench op=tab-hover tab=0 close=false", "hover tab 0")?;
     click();
-    ok &= ack(&mut t, "bench op=tab-active active=0 tabs=3", "click on tab 0 activates it")?;
+    ok &= ack(t, "bench op=tab-active active=0 tabs=3", "click on tab 0 activates it")?;
     point_at(hwnd, nx, ny)?;
-    ok &= ack(&mut t, "bench op=tab-hover tab=none close=false new=true", "hover new-tab button")?;
+    ok &= ack(t, "bench op=tab-hover tab=none close=false new=true", "hover new-tab button")?;
     click();
-    l = wait_layout(&mut t)?;
-    ok &= ack(&mut t, "bench op=tab-new ", "click on the new-tab button opens a tab")?;
-    ok &= ack(&mut t, "bench op=tab-active active=3 tabs=4", "the new tab is active")?;
+    l = wait_layout(t)?;
+    ok &= ack(t, "bench op=tab-new ", "click on the new-tab button opens a tab")?;
+    ok &= ack(t, "bench op=tab-active active=3 tabs=4", "the new tab is active")?;
     // Tab 1's ✕ shows under the pointer.
     let (kx, ky) = l.close(1);
     point_at(hwnd, kx, ky)?;
-    ok &= ack(&mut t, "bench op=tab-hover tab=1 close=true", "hover tab 1's ✕")?;
+    ok &= ack(t, "bench op=tab-hover tab=1 close=true", "hover tab 1's ✕")?;
     click();
-    l = wait_layout(&mut t)?;
-    ok &= ack(&mut t, "bench op=close ", "click on tab 1's ✕ closes it")?;
+    l = wait_layout(t)?;
+    ok &= ack(t, "bench op=close ", "click on tab 1's ✕ closes it")?;
     let (mx, my) = l.tab(0);
     point_at(hwnd, mx, my)?;
-    ok &= ack(&mut t, "bench op=tab-hover tab=0 close=false", "hover tab 0")?;
+    ok &= ack(t, "bench op=tab-hover tab=0 close=false", "hover tab 0")?;
     click_with(MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP);
-    l = wait_layout(&mut t)?;
-    ok &= ack(&mut t, "bench op=close ", "middle click on tab 0 closes it")?;
+    l = wait_layout(t)?;
+    ok &= ack(t, "bench op=close ", "middle click on tab 0 closes it")?;
     ok &= l.tabs == 2;
     std::thread::sleep(SETTLE);
-    ok &= capture_check(hwnd, &shots, theme, scale, "two-tabs", &[bar_px])?;
-    // The system menu from the drag area, closed with Esc.
+    ok &= capture_check(hwnd, shots, theme, scale, "two-tabs", &[bar_px])?;
+    // The system menu from the drag area, closed with Esc. Leaving the strip
+    // lays out the tabs that the ✕ and the middle click froze.
     let (cx, cy) = l.caption();
     point_at(hwnd, cx, cy)?;
+    let lu = wait_layout_until(t, "frozen=0", |l| l.frozen == 0)?;
+    ok &= lu.tabs == 2;
+    println!("  leaving the strip lays the frozen tabs out again: {}", verdict(lu.tabs == 2));
+    l = lu;
     click_with(MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP);
     let opened = wait_for(menu_open);
     key(VK_ESCAPE);
@@ -525,11 +686,130 @@ fn check_theme(exe: &Path, theme: &str) -> Result<bool, String> {
     ok &= opened && closed;
     println!("  right click on the drag area opens the system menu, Esc closes it: {}", verdict(opened && closed));
 
+
+    // Overflow: 20 tabs, the last one active and whole at the strip's end,
+    // and nothing of a tab drawn outside the strip. Panes 0 and 3 are open;
+    // these are 4..=21.
+    point_at(hwnd, w / 2, (l.bar + h) / 2)?;
+    for _ in 0..18 {
+        cmds.send(&format!("title tab-new#{}", cmds.next))?;
+        t.wait_line("bench op=tab-new ", TIMEOUT)?.ok_or("no ack for bench:tab-new")?;
+    }
+    let lo = wait_layout_until(t, "20 tabs scrolled to the end", |l| l.tabs == 20 && l.scroll == l.max_scroll)?;
+    let overflows = lo.max_scroll > 0;
+    ok &= overflows;
+    let (sw, s, max) = (lo.strip_w, lo.scroll, lo.max_scroll);
+    println!("  20 tabs overflow: strip {sw} px, scroll {s} of {max}  {}", verdict(overflows));
+    let pill = (lo.pill, lo.bar - lo.pill);
+    std::thread::sleep(SETTLE);
+    let (ax, ay) = lo.tab_fill(19);
+    let last = [(ax, ay, t_theme.tab_active, "the last tab, active")];
+    ok &= capture_regions(hwnd, shots, theme, scale, "overflow", &last, &[
+        (0, lo.tab_x0, pill.0, pill.1, titlebar, "left of the strip"),
+        (lo.strip_end(), lo.new_tab, pill.0, pill.1, titlebar, "between the strip and the new-tab button"),
+    ])?;
+    // Wheel notches over a tab of the strip: one tab each.
+    let i = (lo.strip_w / 2 + lo.scroll) / lo.tab_pitch;
+    let (hx, hy) = lo.tab(i);
+    point_at(hwnd, hx, hy)?;
+    ok &= ack(t, &format!("bench op=tab-hover tab={i} close=false"), "hover a tab of the strip")?;
+    for (notches, want, what) in [
+        (1, lo.max_scroll - lo.tab_pitch, "a notch up scrolls one tab back"),
+        (40, 0, "more notches up stop at the start"),
+        (-1, lo.tab_pitch.min(lo.max_scroll), "a notch down scrolls one tab on"),
+        (1, 0, "and a notch up back"),
+    ] {
+        wheel(notches);
+        let got = wait_layout_until(t, &format!("scroll={want}"), |l| l.scroll == want).is_ok();
+        ok &= got;
+        println!("  {what} (scroll {want}): {}", verdict(got));
+    }
+    let l0 = Layout { scroll: 0, ..lo };
+    // The tab cut at the strip's end, hovered: its pill stops at the end.
+    let k = l0.strip_w / l0.tab_pitch;
+    let vis = l0.strip_end() - l0.tab_x(k);
+    if vis > 0 && vis < l0.tab_w {
+        point_at(hwnd, l0.tab_x(k) + (vis / 2).min(l0.close_dx / 2), l0.mid_y())?;
+        ok &= ack(t, &format!("bench op=tab-hover tab={k} close=false"), "hover the tab cut at the end")?;
+        std::thread::sleep(SETTLE);
+        let end = l0.strip_end();
+        let cut = [(end - 1, pill.0 + 2, t_theme.tab_hover, "the cut tab, hovered, at the strip's end")];
+        ok &= capture_regions(hwnd, shots, theme, scale, "overflow-cut", &cut, &[
+            (end, l0.new_tab, pill.0, pill.1, titlebar, "past the strip's end"),
+            (0, l0.tab_x0, pill.0, pill.1, titlebar, "left of the strip"),
+        ])?;
+    } else {
+        println!("  no tab is cut at the strip's end at this width");
+    }
+    // A drag to the end of the overflowing strip, which scrolls it there,
+    // and back to its start. Tab 1 is pane 3.
+    let mut ids: Vec<u32> = [0, 3].into_iter().chain(4..=21).collect();
+    let order = |ids: &[u32]| ids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+    let (dx, dy) = l0.tab(1);
+    point_at(hwnd, dx, dy)?;
+    ok &= ack(t, "bench op=tab-hover tab=1 close=false", "hover tab 1")?;
+    mouse(MOUSEEVENTF_LEFTDOWN);
+    ok &= ack(t, "bench op=tab-active active=1 tabs=20", "a press on tab 1 activates it")?;
+    drag_to(hwnd, dx, l0.new_tab + l0.new_w / 2, dy)?;
+    let end = t.wait_line("bench op=tab-drag state=move tab=1 slot=19", Duration::from_secs(30))?.is_some();
+    ok &= end;
+    println!("  held at the strip's end, it scrolls to the last slot: {}", verdict(end));
+    mouse(MOUSEEVENTF_LEFTUP);
+    let v = ids.remove(1);
+    ids.push(v);
+    ok &= ack(t, &format!("bench op=tabs order={} active=19", order(&ids)), "dropped at the end")?;
+    let (ex, ey) = lo.tab(19);
+    point_at(hwnd, ex, ey)?;
+    ok &= ack(t, "bench op=tab-hover tab=19 close=false", "hover tab 19")?;
+    mouse(MOUSEEVENTF_LEFTDOWN);
+    drag_to(hwnd, ex, 1, ey)?;
+    let start = t.wait_line("bench op=tab-drag state=move tab=19 slot=0", Duration::from_secs(30))?.is_some();
+    ok &= start;
+    println!("  held at the strip's start, it scrolls to the first slot: {}", verdict(start));
+    mouse(MOUSEEVENTF_LEFTUP);
+    let v = ids.pop().unwrap();
+    ids.insert(0, v);
+    ok &= ack(t, &format!("bench op=tabs order={} active=0", order(&ids)), "dropped at the start")?;
+
+    // Down to 6 tabs (the newest go), then a row of tabs closed with repeated
+    // clicks on one spot: the widths stay frozen, so the next ✕ comes under
+    // the pointer each time.
+    let mut l6 = lo;
+    for _ in 0..14 {
+        cmds.send(&format!("title close#{}", cmds.next))?;
+        l6 = wait_layout(t)?;
+        t.wait_line("bench op=close ", TIMEOUT)?.ok_or("no ack for bench:close")?;
+    }
+    ok &= l6.tabs == 6;
+    let (kx, ky) = l6.close(2);
+    point_at(hwnd, kx, ky)?;
+    ok &= ack(t, "bench op=tab-hover tab=2 close=true", "hover tab 2's ✕")?;
+    for n in 0..3 {
+        click();
+        let lc = wait_layout(t)?;
+        let line = t.wait_line("bench op=close ", TIMEOUT)?.unwrap_or_default();
+        let same = field(&line, "tab") == Some(2) && lc.frozen == 1 && lc.tab_w == l6.tab_w && lc.close(2) == (kx, ky);
+        ok &= same;
+        let (n, w) = (n + 1, lc.tab_w);
+        println!("  click {n} on the same spot closes tab 2, widths frozen at {w} px: {}", verdict(same));
+        ok &= ack(t, "bench op=tab-hover tab=2 close=true", "the next ✕ is under the pointer")?;
+        l6 = lc;
+    }
+    std::thread::sleep(SETTLE);
+    let past = [(l6.strip_end() + 1, pill.0 + 2, titlebar, "past the frozen strip")];
+    ok &= capture_check(hwnd, shots, theme, scale, "frozen", &past)?;
+    point_at(hwnd, w / 2, (l.bar + h) / 2)?;
+    let lu = wait_layout_until(t, "frozen=0", |l| l.frozen == 0)?;
+    let wider = lu.tab_w > l6.tab_w && lu.tabs == 3;
+    ok &= wider;
+    println!("  leaving the strip lays the tabs out again ({} px): {}", lu.tab_w, verdict(wider));
+    l = lu;
+
     // Maximize with the button.
     let (x, y) = l.button(1);
     point_at(hwnd, x, y)?;
     click();
-    let lm = wait_layout(&mut t)?;
+    let lm = wait_layout(t)?;
     std::thread::sleep(SETTLE);
     let (client, work) = client_and_work_area(hwnd);
     let fits = client == work;
@@ -552,12 +832,12 @@ fn check_theme(exe: &Path, theme: &str) -> Result<bool, String> {
     let top_tab = hit_at(hwnd, lm.tab(0).0, 0);
     ok &= top_tab == HTCLIENT;
     println!("  maximized, top row over a tab: {}, expected HTCLIENT  {}", hit_name(top_tab), verdict(top_tab == HTCLIENT));
-    ok &= capture_check(hwnd, &shots, theme, scale, "maximized", &[(lm.caption().0, 0, titlebar, "top row")])?;
+    ok &= capture_check(hwnd, shots, theme, scale, "maximized", &[(lm.caption().0, 0, titlebar, "top row")])?;
     // Restore with the same button.
     let (x, y) = lm.button(1);
     point_at(hwnd, x, y)?;
     click();
-    let lr = wait_layout(&mut t)?;
+    let lr = wait_layout(t)?;
     ok &= lr == l;
     println!("  restored by the button: {}", verdict(lr == l));
     // A double click on the drag area maximizes and restores.
@@ -568,7 +848,7 @@ fn check_theme(exe: &Path, theme: &str) -> Result<bool, String> {
         click();
         std::thread::sleep(Duration::from_millis(60));
         click();
-        let got = wait_layout(&mut t)?;
+        let got = wait_layout(t)?;
         ok &= got == want;
         println!("  double click on the drag area {what}: {}", verdict(got == want));
     }
@@ -582,6 +862,8 @@ fn check_theme(exe: &Path, theme: &str) -> Result<bool, String> {
     println!("  minimized by the button: {}", verdict(minimized));
     show(hwnd, SW_RESTORE);
     let restored = t.wait_line("bench op=restored ", TIMEOUT)?.is_some();
+    // Restored is not on top: another window may cover the close button.
+    raise(hwnd);
     ok &= restored;
     println!("  restored: {}", verdict(restored));
     // Close with the button: the terminal exits, both tabs with it.
@@ -600,7 +882,5 @@ fn check_theme(exe: &Path, theme: &str) -> Result<bool, String> {
     let closed = exited.is_some_and(|s| s.success());
     ok &= closed;
     println!("  closed by the button: {exited:?}  {}", verdict(closed));
-    let (_, log) = t.finish();
-    crate::print_log(&log);
     Ok(ok)
 }

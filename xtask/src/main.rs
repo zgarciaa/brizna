@@ -96,10 +96,11 @@ tasks:
       Capture a sample in each theme (default: both, switched live through
       config.toml, plus a switch while minimized) into
       target\\screenshots\\[glyphs-|ui-]<theme>[-lh<x>]-<scale>.bmp.
-  chrome-check [--theme dark|light] [--no-build] [--exe <path>]
+  chrome-check [--theme dark|light] [--no-build] [--exe <path>] [--verbose]
       Drive the title bar with three tabs (hit tests, hover with the real
       cursor, the inactive state, clicks on tabs, the new-tab button, a ✕,
-      a middle click, every caption button and the drag area) and check it;
+      a middle click, tab drags, a 20-tab overflow, every caption button
+      and the drag area) and check it;
       captures go to target\\screenshots\\chrome-<theme>-<scale>-<state>.bmp.
       Moves the mouse: leave the machine alone while it runs.
   theme-sample, glyph-sample, ui-sample
@@ -316,6 +317,9 @@ struct Launched {
     pid: u32,
     rx: Receiver<String>,
     log: Vec<String>,
+    /// Also log the lines `wait_line` returns, marked `=> ` (`chrome-check
+    /// --verbose`).
+    log_matched: bool,
 }
 
 impl Launched {
@@ -334,7 +338,7 @@ impl Launched {
                 let _ = tx.send(line);
             }
         });
-        Ok(Self { child, pid, rx, log: Vec::new() })
+        Ok(Self { child, pid, rx, log: Vec::new(), log_matched: false })
     }
 
     /// Waits for a stderr line starting with `prefix` and returns the rest.
@@ -344,7 +348,13 @@ impl Launched {
         while t0.elapsed() < timeout {
             match self.rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(line) => match line.strip_prefix(prefix) {
-                    Some(rest) => return Ok(Some(rest.to_string())),
+                    Some(rest) => {
+                        let rest = rest.to_string();
+                        if self.log_matched {
+                            self.log.push(format!("=> {line}"));
+                        }
+                        return Ok(Some(rest));
+                    }
                     None => self.log.push(line),
                 },
                 Err(mpsc::RecvTimeoutError::Timeout) => {
