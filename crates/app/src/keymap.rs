@@ -21,9 +21,16 @@ pub enum Action {
     GoToTab(usize),
     /// Ctrl+9.
     LastTab,
+    /// Esc, only while a tab is dragged.
+    CancelDrag,
 }
 
-pub fn action(logical: &Key, physical: PhysicalKey, mods: Mods) -> Option<Action> {
+/// The action of a key press. `dragging`: a tab drag is active, so Esc
+/// cancels it instead of reaching the shell.
+pub fn action(logical: &Key, physical: PhysicalKey, mods: Mods, dragging: bool) -> Option<Action> {
+    if dragging && *logical == Key::Named(NamedKey::Escape) {
+        return Some(Action::CancelDrag);
+    }
     if !mods.ctrl || mods.alt {
         return None;
     }
@@ -88,7 +95,7 @@ mod tests {
             (ch("9"), code(KeyCode::Digit9), CTRL, Action::LastTab),
         ];
         for (logical, physical, mods, want) in rows {
-            assert_eq!(action(&logical, physical, mods), Some(want), "{logical:?} {mods:?}");
+            assert_eq!(action(&logical, physical, mods, false), Some(want), "{logical:?} {mods:?}");
         }
     }
 
@@ -96,20 +103,20 @@ mod tests {
     fn letters_follow_the_layout() {
         // Dvorak: the key labeled T on QWERTY types "y"; the one typing "t"
         // is physically K.
-        assert_eq!(action(&ch("t"), code(KeyCode::KeyK), CTRL_SHIFT), Some(Action::NewTab));
-        assert_eq!(action(&ch("y"), code(KeyCode::KeyT), CTRL_SHIFT), None);
+        assert_eq!(action(&ch("t"), code(KeyCode::KeyK), CTRL_SHIFT, false), Some(Action::NewTab));
+        assert_eq!(action(&ch("y"), code(KeyCode::KeyT), CTRL_SHIFT, false), None);
     }
 
     #[test]
     fn digits_follow_the_physical_key() {
         // Spanish: the digit row types digits.
-        assert_eq!(action(&ch("2"), code(KeyCode::Digit2), CTRL), Some(Action::GoToTab(1)));
+        assert_eq!(action(&ch("2"), code(KeyCode::Digit2), CTRL, false), Some(Action::GoToTab(1)));
         // AZERTY: the digit row types & é " ' ( without Shift.
-        assert_eq!(action(&ch("&"), code(KeyCode::Digit1), CTRL), Some(Action::GoToTab(0)));
-        assert_eq!(action(&ch("é"), code(KeyCode::Digit2), CTRL), Some(Action::GoToTab(1)));
-        assert_eq!(action(&ch("ç"), code(KeyCode::Digit9), CTRL), Some(Action::LastTab));
+        assert_eq!(action(&ch("&"), code(KeyCode::Digit1), CTRL, false), Some(Action::GoToTab(0)));
+        assert_eq!(action(&ch("é"), code(KeyCode::Digit2), CTRL, false), Some(Action::GoToTab(1)));
+        assert_eq!(action(&ch("ç"), code(KeyCode::Digit9), CTRL, false), Some(Action::LastTab));
         // The numpad is not the digit row.
-        assert_eq!(action(&ch("1"), code(KeyCode::Numpad1), CTRL), None);
+        assert_eq!(action(&ch("1"), code(KeyCode::Numpad1), CTRL, false), None);
     }
 
     #[test]
@@ -133,7 +140,21 @@ mod tests {
             (ch("C"), code(KeyCode::KeyC), CTRL_SHIFT),
         ];
         for (logical, physical, mods) in none {
-            assert_eq!(action(&logical, physical, mods), None, "{logical:?} {mods:?}");
+            assert_eq!(action(&logical, physical, mods, false), None, "{logical:?} {mods:?}");
         }
+    }
+
+    #[test]
+    fn esc_only_while_dragging() {
+        let esc = Key::Named(NamedKey::Escape);
+        let k = code(KeyCode::Escape);
+        assert_eq!(action(&esc, k, Mods::default(), true), Some(Action::CancelDrag));
+        // With modifiers too: any Esc ends the drag.
+        assert_eq!(action(&esc, k, CTRL_SHIFT, true), Some(Action::CancelDrag));
+        // Without a drag it goes to the shell.
+        assert_eq!(action(&esc, k, Mods::default(), false), None);
+        assert_eq!(action(&esc, k, CTRL, false), None);
+        // The other keys still match while dragging.
+        assert_eq!(action(&ch("T"), code(KeyCode::KeyT), CTRL_SHIFT, true), Some(Action::NewTab));
     }
 }

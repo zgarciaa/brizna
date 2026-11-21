@@ -47,6 +47,9 @@ pub enum UserEvent {
     SystemTheme,
     /// The hovered or pressed caption button changed; redraw the bar.
     Chrome,
+    /// The pointer left the tab strip over the bar's non-client part (a
+    /// gap or the drag area) while the tab widths are frozen.
+    StripLeft,
     /// The window was cloaked (`true`, e.g. moved to another virtual
     /// desktop) or uncloaked.
     Cloaked(bool),
@@ -123,6 +126,12 @@ struct Running {
     active: usize,
     /// The tab strip element under the pointer.
     tab_hover: TabHover,
+    /// How far the strip is scrolled (physical px; fractions from
+    /// touchpads), clamped to the layout's range.
+    strip_scroll: f64,
+    /// The tab width kept after a close with the ✕ while the pointer stays
+    /// in the strip, so the next tab's ✕ comes under it.
+    frozen_w: Option<f32>,
     /// `mem-bench` only: sessions opened by `bench:split` titles and never
     /// drawn, so the tabs scenario can measure the non-UI cost of a pane
     /// before splits exist.
@@ -175,9 +184,20 @@ impl Running {
         self.tabs.iter().map(|t| t.panes.len()).sum::<usize>() + self.extra.len()
     }
 
-    /// Lays the bar out again for the current size, scale and tab count.
-    fn layout_chrome(&self, size: PhysicalSize<u32>, bench: bool) -> ChromeLayout {
-        let l = chrome::layout(size.width, self.scale, chrome::frame_px(self.hwnd), self.tabs.len());
+    /// Lays the bar out again for the current size, scale, tab count, scroll
+    /// and frozen width. With `show_active` the strip scrolls so that the
+    /// active tab is whole (the least movement); else the scroll is only
+    /// clamped.
+    fn layout_chrome(&mut self, size: PhysicalSize<u32>, bench: bool, show_active: bool) -> ChromeLayout {
+        let frame = chrome::frame_px(self.hwnd);
+        let mut l = chrome::layout(size.width, self.scale, frame, self.tabs.len(), self.frozen_w)
+            .scrolled(self.strip_scroll as f32);
+        if show_active {
+            l = l.scrolled(l.ensure_visible(self.active));
+            self.strip_scroll = l.scroll as f64;
+        } else {
+            self.strip_scroll = self.strip_scroll.clamp(0.0, l.max_scroll() as f64);
+        }
         if bench && l != self.chrome.layout.get() {
             log_layout(&l);
         }
@@ -307,7 +327,7 @@ fn pane_rect(size: PhysicalSize<u32>, bar: f32) -> Rect {
 fn log_layout(l: &ChromeLayout) {
     eprintln!(
         "bench op=layout bar={} buttons={} button_w={} band={} tab_x0={} tab_w={} tab_pitch={} tabs={} new_tab={} \
-         new_w={} drag_x0={} pill={} close_dx={} close_w={}",
+         new_w={} drag_x0={} pill={} close_dx={} close_w={} strip_w={} scroll={} max_scroll={} frozen={}",
         l.bar,
         l.buttons_x,
         l.button_w,
@@ -320,8 +340,12 @@ fn log_layout(l: &ChromeLayout) {
         l.new_w,
         l.drag_x0,
         l.pill_inset,
-        l.close(0).x - l.tab_x0,
+        l.close_in(l.pill(l.tab_x0)).x - l.tab_x0,
         l.close_slot,
+        l.strip_w,
+        l.scroll,
+        l.max_scroll(),
+        u8::from(l.frozen),
     );
 }
 
@@ -366,6 +390,25 @@ struct Mouse {
     /// A press on the tab strip that acts on its release over the same
     /// element: a ✕ or the new-tab button (left), a tab (middle).
     bar_press: Option<(MouseButton, TabHit)>,
+    /// A left press on a tab, held: a drag to reorder it once active.
+    tab_drag: Option<TabDrag>,
+}
+
+/// A left press on a tab (the active one since the press). It becomes a
+/// drag once the pointer moves more than `ChromeLayout::drag_start` across
+/// with the button held; winit captures the pointer meanwhile, so motion
+/// outside the window keeps arriving.
+#[derive(Clone, Copy, Debug)]
+struct TabDrag {
+    index: usize,
+    /// Pointer x at the press.
+    press_x: f32,
+    /// Pointer x minus the tab's left edge at the press: the dragged tab is
+    /// drawn at `pointer_x − grab_dx`.
+    grab_dx: f32,
+    active: bool,
+    /// The slot it goes to if released now.
+    slot: usize,
 }
 
 impl Mouse {
@@ -532,7 +575,7 @@ impl App {
         mark("chrome installed");
         let scale = window.scale_factor();
         let size = window.inner_size();
-        let layout = chrome::layout(size.width, scale, chrome::frame_px(hwnd), 1);
+        let layout = chrome::layout(size.width, scale, chrome::frame_px(hwnd), 1, None);
         chrome.layout.set(layout);
         let rect = pane_rect(size, layout.bar);
         let px = self.font_px(scale);
@@ -576,6 +619,8 @@ impl App {
             tabs: vec![Tab::new(pane)],
             active: 0,
             tab_hover: TabHover::default(),
+            strip_scroll: 0.0,
+            frozen_w: None,
             extra: Vec::new(),
             bench_opened: Vec::new(),
             bench_ops: Vec::new(),
@@ -624,6 +669,8 @@ impl App {
         }
         self.frames += 1;
         run.scene.reset(run.pane().frame.default_bg, self.theme.text_contrast);
+        let layout = run.chrome.layout.get();
+        let pointer_x = self.mouse.pos.x as f32;
         let bar = chrome::Bar {
             focused: self.focused,
             maximized: chrome::is_maximized(run.hwnd),
@@ -631,9 +678,9 @@ impl App {
             pressed: run.chrome.pressed.get(),
             active: run.active,
             tab_hover: run.tab_hover,
+            drag: self.mouse.tab_drag.filter(|d| d.active).map(|d| (d.index, layout.drag_x(pointer_x, d.grab_dx))),
         };
         let um = run.gpu.ui_metrics();
-        let layout = run.chrome.layout.get();
         chrome::build(&mut run.scene, &layout, self.theme, um, run.scale, &bar, run.tabs.iter().map(Tab::title));
         if run.ui_sample {
             let (m, um) = (run.gpu.cell_metrics(), run.gpu.ui_metrics());
@@ -880,7 +927,9 @@ impl App {
         if let Err(e) = run.gpu.resize(&mut run.surface, size.width, size.height) {
             eprintln!("resize: {e}");
         }
-        let layout = run.layout_chrome(size, self.bench);
+        // Widths frozen by a ✕ do not outlive a resize.
+        run.frozen_w = None;
+        let layout = run.layout_chrome(size, self.bench, true);
         let rect = pane_rect(size, layout.bar);
         let pad = (self.cfg.window.padding as f64 * run.scale).round() as f32;
         let (cols, rows) = grid_size(rect, run.gpu.cell_metrics(), pad);
@@ -1019,8 +1068,10 @@ impl App {
         };
         let frame = Frame { padding, rect, ..Default::default() };
         run.tabs.push(Tab::new(Pane { id, session, frame, cols, rows, title: String::new(), program }));
+        // A new tab lays the strip out again (`activate` scrolls to it).
+        run.frozen_w = None;
         let size = run.window.inner_size();
-        run.layout_chrome(size, self.bench);
+        run.layout_chrome(size, self.bench, false);
         if self.bench {
             eprintln!("bench op=tab-new panes={} spawn_ms={spawn_ms}", run.pane_count());
         }
@@ -1055,7 +1106,11 @@ impl App {
     /// The active tab changed (a switch or a close): repaint it, report the
     /// focus to it and show its title on the taskbar.
     fn show_active(&mut self) {
+        // A tab drag never continues past a switch (its index may change).
+        self.mouse.tab_drag = None;
         let Some(run) = self.run.as_mut() else { return };
+        let size = run.window.inner_size();
+        run.layout_chrome(size, self.bench, true);
         run.mark_drawn_dirty();
         let tab = &run.tabs[run.active];
         if self.focused {
@@ -1088,20 +1143,26 @@ impl App {
         // Indices moved.
         run.tab_hover = TabHover::default();
         self.mouse.bar_press = None;
+        self.mouse.tab_drag = None;
+        // With frozen widths (a close with the ✕) the strip only keeps its
+        // scroll in range, so the next tab's ✕ stays under the pointer.
         let size = run.window.inner_size();
-        run.layout_chrome(size, self.bench);
+        let show = run.frozen_w.is_none();
+        run.layout_chrome(size, self.bench, show);
         // Closes the pseudoconsole; the pane's threads exit on their own.
         let t0 = Instant::now();
         drop(tab);
         let ms = t0.elapsed().as_millis();
         if self.bench {
-            eprintln!("bench op=close panes={} ms={ms}", run.pane_count());
+            eprintln!("bench op=close panes={} ms={ms} tab={t}", run.pane_count());
         }
         if was_active {
             self.show_active();
         } else {
             run.window.request_redraw();
         }
+        // What is under the pointer now: the next tab slid under it.
+        self.hover_at_pointer();
     }
 
     /// Closes tab `i` (its every pane).
@@ -1128,6 +1189,7 @@ impl App {
             KeyAction::PrevTab => self.activate((active + n - 1) % n),
             KeyAction::GoToTab(i) => self.activate(i),
             KeyAction::LastTab => self.activate(n - 1),
+            KeyAction::CancelDrag => self.end_tab_drag(false),
         }
     }
 
@@ -1259,7 +1321,8 @@ impl App {
             self.swallow = None;
             return;
         }
-        if pressed && let Some(a) = keymap::action(key, event.physical_key, mods) {
+        let dragging = self.mouse.tab_drag.is_some_and(|d| d.active);
+        if pressed && let Some(a) = keymap::action(key, event.physical_key, mods, dragging) {
             self.swallow = Some(event.physical_key);
             self.key_action(a);
             return;
@@ -1377,6 +1440,149 @@ impl App {
         chrome::tab_hit(&run.chrome.layout.get(), self.mouse.pos.x as f32, self.mouse.pos.y as f32)
     }
 
+    /// The hover for the last pointer position, after the strip moved under
+    /// it (a close, a scroll, the end of a drag).
+    fn hover_at_pointer(&mut self) {
+        // The last client position is stale once the cursor left (a shell
+        // that exits while the pointer is elsewhere closes its tab).
+        let over = self.run.as_ref().is_some_and(|r| chrome::cursor_in_bar(r.hwnd, &r.chrome.layout.get()));
+        let hover = if over && self.in_bar() { TabHover::from_hit(self.strip_hit()) } else { TabHover::default() };
+        self.set_tab_hover(hover);
+    }
+
+    /// Keeps the tab width while the strip closes a tab with the ✕ (or a
+    /// middle click), until the pointer leaves the strip.
+    fn freeze_tabs(&mut self) {
+        if let Some(run) = self.run.as_mut() {
+            run.frozen_w = Some(run.chrome.layout.get().tab_w);
+        }
+    }
+
+    /// The pointer left the strip: frozen tabs are laid out again.
+    fn unfreeze_tabs(&mut self) {
+        let Some(run) = self.run.as_mut() else { return };
+        if run.frozen_w.take().is_none() {
+            return;
+        }
+        let size = run.window.inner_size();
+        run.layout_chrome(size, self.bench, false);
+        if run.visibility == Visibility::Visible {
+            run.window.request_redraw();
+        }
+    }
+
+    /// The pointer moved, or the strip scrolled under it, during a press on
+    /// a tab: past `drag_start` the drag becomes active; while active the
+    /// tab follows the pointer and its slot is tracked.
+    fn tab_drag_moved(&mut self) {
+        let Some(run) = self.run.as_ref() else { return };
+        let Some(d) = self.mouse.tab_drag.as_mut() else { return };
+        let l = run.chrome.layout.get();
+        let x = self.mouse.pos.x as f32;
+        let started = !d.active && (x - d.press_x).abs() > l.drag_start;
+        if !d.active && !started {
+            return;
+        }
+        d.active = true;
+        let slot = l.drag_slot(l.drag_x(x, d.grab_dx));
+        let moved = started || slot != d.slot;
+        d.slot = slot;
+        if self.bench && moved {
+            let state = if started { "active" } else { "move" };
+            eprintln!("bench op=tab-drag state={state} tab={} slot={slot}", d.index);
+        }
+        if run.visibility == Visibility::Visible {
+            run.window.request_redraw();
+        }
+        // The dragged tab is drawn as the active one; no other is hovered.
+        if started {
+            self.set_tab_hover(TabHover::default());
+        }
+    }
+
+    /// Ends a press on a tab: an active drag moves the tab to its slot
+    /// (`commit`) or puts it back (Esc, a right press, a focus loss).
+    fn end_tab_drag(&mut self, commit: bool) {
+        let Some(d) = self.mouse.tab_drag.take() else { return };
+        self.mouse.next_autoscroll = None;
+        let Some(run) = self.run.as_mut() else { return };
+        if !d.active {
+            return;
+        }
+        if commit {
+            let l = run.chrome.layout.get();
+            let to = l.drag_slot(l.drag_x(self.mouse.pos.x as f32, d.grab_dx));
+            tabs::move_tab(&mut run.tabs, d.index, to);
+            run.active = if run.active == d.index { to } else { chrome::shifted_slot(run.active, d.index, to) };
+            let size = run.window.inner_size();
+            run.layout_chrome(size, self.bench, true);
+            if self.bench {
+                use std::io::Write;
+                let mut e = std::io::stderr().lock();
+                let _ = write!(e, "bench op=tabs order=");
+                for (i, t) in run.tabs.iter().enumerate() {
+                    let _ = write!(e, "{}{}", if i == 0 { "" } else { "," }, t.focused().id.0);
+                }
+                let _ = writeln!(e, " active={}", run.active);
+            }
+        } else if self.bench {
+            eprintln!("bench op=tab-drag state=cancel tab={}", d.index);
+        }
+        if run.visibility == Visibility::Visible {
+            run.window.request_redraw();
+        }
+        self.hover_at_pointer();
+    }
+
+    /// While a dragged tab is near an end of the visible strip, scrolls the
+    /// strip one step toward it every `AUTOSCROLL_EVERY`. Returns when the
+    /// next step is due, if it is scrolling.
+    fn strip_autoscroll(&mut self) -> Option<Instant> {
+        let d = self.mouse.tab_drag.filter(|d| d.active)?;
+        let run = self.run.as_mut()?;
+        let l = run.chrome.layout.get();
+        let dir = l.drag_scroll(l.drag_x(self.mouse.pos.x as f32, d.grab_dx));
+        if dir == 0.0 {
+            self.mouse.next_autoscroll = None;
+            return None;
+        }
+        let now = Instant::now();
+        let due = *self.mouse.next_autoscroll.get_or_insert(now);
+        if now >= due {
+            run.strip_scroll = l.scroll as f64 + (dir * l.scroll_step) as f64;
+            let size = run.window.inner_size();
+            run.layout_chrome(size, self.bench, false);
+            self.mouse.next_autoscroll = Some(now + AUTOSCROLL_EVERY);
+            self.tab_drag_moved();
+        }
+        self.mouse.next_autoscroll
+    }
+
+    /// The wheel over the strip scrolls it: a notch by one tab pitch (winit
+    /// gives both wheels, and touchpads, in notches), pixel deltas by their
+    /// px. Down and right show the tabs to the right.
+    fn scroll_strip(&mut self, delta: MouseScrollDelta) {
+        let Some(run) = self.run.as_mut() else { return };
+        let l = run.chrome.layout.get();
+        let px = match delta {
+            MouseScrollDelta::LineDelta(x, y) => -f64::from(x + y) * f64::from(l.tab_pitch),
+            MouseScrollDelta::PixelDelta(p) => -(p.x + p.y),
+        };
+        run.strip_scroll = (run.strip_scroll + px).clamp(0.0, l.max_scroll() as f64);
+        let size = run.window.inner_size();
+        if run.layout_chrome(size, self.bench, false).scroll == l.scroll {
+            return;
+        }
+        if run.visibility == Visibility::Visible {
+            run.window.request_redraw();
+        }
+        if self.mouse.tab_drag.is_some() {
+            self.tab_drag_moved();
+        } else {
+            self.hover_at_pointer();
+        }
+    }
+
     fn set_tab_hover(&mut self, h: TabHover) {
         let Some(run) = self.run.as_mut() else { return };
         if run.tab_hover == h {
@@ -1399,7 +1605,14 @@ impl App {
         let hit = self.strip_hit();
         match state {
             ElementState::Pressed => match (button, hit) {
-                (MouseButton::Left, Some(TabHit::Tab(i))) => self.activate(i),
+                (MouseButton::Left, Some(TabHit::Tab(i))) => {
+                    self.activate(i);
+                    let Some(run) = self.run.as_ref() else { return };
+                    // After `activate`, which may have scrolled the tab whole.
+                    let x = self.mouse.pos.x as f32;
+                    let grab_dx = x - run.chrome.layout.get().tab(i).x;
+                    self.mouse.tab_drag = Some(TabDrag { index: i, press_x: x, grab_dx, active: false, slot: i });
+                }
                 (MouseButton::Left, Some(h @ (TabHit::Close(_) | TabHit::NewTab))) => {
                     self.mouse.bar_press = Some((button, h));
                 }
@@ -1412,11 +1625,15 @@ impl App {
                 let Some((b, pressed)) = self.mouse.bar_press.take_if(|(b, _)| *b == button) else { return };
                 let over = if self.in_bar() { hit } else { None };
                 match (b, pressed, over) {
-                    (MouseButton::Left, TabHit::Close(i), Some(TabHit::Close(j))) if i == j => self.close_tab(i),
+                    (MouseButton::Left, TabHit::Close(i), Some(TabHit::Close(j))) if i == j => {
+                        self.freeze_tabs();
+                        self.close_tab(i);
+                    }
                     (MouseButton::Left, TabHit::NewTab, Some(TabHit::NewTab)) => {
                         self.open_tab();
                     }
                     (MouseButton::Middle, TabHit::Tab(i), Some(TabHit::Tab(j) | TabHit::Close(j))) if i == j => {
+                        self.freeze_tabs();
                         self.close_tab(i);
                     }
                     _ => {}
@@ -1426,6 +1643,15 @@ impl App {
     }
 
     fn on_mouse_button(&mut self, state: ElementState, button: MouseButton) {
+        // A press on a tab holds every button until the left one is released.
+        if self.mouse.tab_drag.is_some() {
+            match (state, button) {
+                (ElementState::Released, MouseButton::Left) => self.end_tab_drag(true),
+                (ElementState::Pressed, MouseButton::Right) => self.end_tab_drag(false),
+                _ => {}
+            }
+            return;
+        }
         if !self.mouse.dragging()
             && ((state == ElementState::Pressed && self.in_bar())
                 || (state == ElementState::Released && self.mouse.bar_press.is_some()))
@@ -1495,7 +1721,14 @@ impl App {
 
     fn on_cursor_moved(&mut self, pos: PhysicalPosition<f64>) {
         self.mouse.pos = pos;
+        if self.mouse.tab_drag.is_some() {
+            self.tab_drag_moved();
+            return;
+        }
         if !self.mouse.dragging() {
+            if self.run.as_ref().is_some_and(|r| !r.chrome.layout.get().in_strip(pos.x as f32, pos.y as f32)) {
+                self.unfreeze_tabs();
+            }
             // The bar's hover; the pane sees nothing of the pointer there.
             let in_bar = self.in_bar();
             let hover = if in_bar { TabHover::from_hit(self.strip_hit()) } else { TabHover::default() };
@@ -1549,8 +1782,12 @@ impl App {
     }
 
     fn on_wheel(&mut self, delta: MouseScrollDelta) {
-        // Nothing scrolls the tab strip until it overflows (milestone 9).
-        if !self.mouse.dragging() && self.in_bar() {
+        // Over the bar the wheel scrolls the strip (nothing when it fits).
+        // Its gaps and drag area are non-client, so the last client position
+        // may be stale: ask where the cursor is.
+        let over_bar = self.run.as_ref().is_some_and(|r| chrome::cursor_in_bar(r.hwnd, &r.chrome.layout.get()));
+        if self.mouse.tab_drag.is_some() || (!self.mouse.dragging() && over_bar) {
+            self.scroll_strip(delta);
             return;
         }
         let Some(run) = self.run.as_ref() else { return };
@@ -1652,6 +1889,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.mouse.selecting = false;
                     self.mouse.reported = 0;
                     self.mouse.bar_press = None;
+                    self.end_tab_drag(false);
                 }
                 if let Some(run) = self.run.as_ref() {
                     // The window's focus is the active tab's focused pane's.
@@ -1668,7 +1906,14 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CursorMoved { position, .. } => self.on_cursor_moved(position),
             // Also when the pointer moves from a tab onto the drag area
             // (`HTCAPTION` is outside the client area for `TrackMouseEvent`).
-            WindowEvent::CursorLeft { .. } => self.set_tab_hover(TabHover::default()),
+            WindowEvent::CursorLeft { .. } => {
+                self.set_tab_hover(TabHover::default());
+                // Onto a gap of the strip keeps frozen widths (the subclass
+                // sees the pointer leave from there).
+                if self.run.as_ref().is_some_and(|r| !chrome::cursor_in_strip(r.hwnd, &r.chrome.layout.get())) {
+                    self.unfreeze_tabs();
+                }
+            }
             _ => {}
         }
     }
@@ -1680,7 +1925,8 @@ impl ApplicationHandler<UserEvent> for App {
             el.exit();
             return;
         }
-        let deadline = match (self.autoscroll(), self.hidden_deadline()) {
+        let drag = self.autoscroll().or_else(|| self.strip_autoscroll());
+        let deadline = match (drag, self.hidden_deadline()) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
@@ -1718,6 +1964,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Cloaked(c) => self.set_cloaked(c),
+            UserEvent::StripLeft => self.unfreeze_tabs(),
             UserEvent::Chrome => {
                 let Some(run) = self.run.as_ref() else { return };
                 if self.bench {

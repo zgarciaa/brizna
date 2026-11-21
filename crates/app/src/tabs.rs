@@ -75,9 +75,39 @@ pub fn next_active(active: usize, closed: usize, len: usize) -> usize {
     }
 }
 
+/// Moves the element at `from` to index `to`, shifting the ones between
+/// (a tab drag's commit). Reuses the `Vec`.
+pub fn move_tab<T>(v: &mut Vec<T>, from: usize, to: usize) {
+    if from != to && from < v.len() && to < v.len() {
+        let t = v.remove(from);
+        v.insert(to, t);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn move_a_tab() {
+        let moved = |from, to| {
+            let mut ids = vec![10, 11, 12, 13];
+            move_tab(&mut ids, from, to);
+            ids
+        };
+        // To the right, to the left, to both ends, back to its own slot.
+        assert_eq!(moved(0, 2), [11, 12, 10, 13]);
+        assert_eq!(moved(3, 1), [10, 13, 11, 12]);
+        assert_eq!(moved(0, 3), [11, 12, 13, 10]);
+        assert_eq!(moved(3, 0), [13, 10, 11, 12]);
+        assert_eq!(moved(2, 2), [10, 11, 12, 13]);
+        // Out of range: nothing moves.
+        assert_eq!(moved(4, 0), [10, 11, 12, 13]);
+        let mut v = Vec::with_capacity(4);
+        v.extend([1, 2, 3]);
+        move_tab(&mut v, 0, 2);
+        assert_eq!((v.as_slice(), v.capacity()), ([2, 3, 1].as_slice(), 4));
+    }
 
     #[test]
     fn closing_the_active_tab() {
