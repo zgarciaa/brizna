@@ -270,6 +270,16 @@ Checklist:
   the focus goes to its sibling. No D, E, W or arrow record reached any
   shell, press or release; the modifiers' records did, as in milestone
   8. Ctrl+Alt+arrows reach brizna on this machine: **pass**.
+- Every key of the table (milestones 8 and 10) in one run, each acked by
+  its `bench op=` line, with the terminal checked to be the foreground
+  window before each key: two Ctrl+Shift+T, Ctrl+Tab and Ctrl+Shift+Tab
+  wrapping, Ctrl+1, Ctrl+9, Ctrl+2, Ctrl+8 with 3 tabs doing nothing;
+  Ctrl+Shift+D and E; Ctrl+Alt+arrows in all four directions, and doing
+  nothing at the tab's edges; Ctrl+Shift+W closing two split panes (the
+  focus to the sibling each time), then a tab's last pane, then the last
+  tab (exit code 0); Esc without a drag reaching the shell. Each pane's
+  shell got exactly its plain key and no record of any keymap key:
+  **pass**.
 - Focus reports: each pane got `FOCUS` off and on as the focus moved by
   split, by key and by close, and its buffer size record on every
   split and close: **pass**. A new pane gets its first focus report only
