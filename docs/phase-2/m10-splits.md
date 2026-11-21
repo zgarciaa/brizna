@@ -1,6 +1,6 @@
 # Phase 2, milestone 10 — Splits
 
-[Phase 2](README.md) · Proposed
+[Phase 2](README.md) · Implemented 2026-11-21, checklist pending
 
 ## Goal
 
@@ -216,3 +216,77 @@ Alt.
   panes, a double click on a divider to even it out, a split starting in
   the focused pane's cwd (OSC 7, Phase 3), asking before closing a tab
   with several panes.
+
+## Results
+
+Release build, Intel UHD, Windows 11 (build 26300), one 1920×1080 monitor
+at 125 %; 1400×800 logical windows (1750×1000 physical, 1750×955 px of
+tab area, 132×35 cells of 13×26 px, padding 15 px, 1 px dividers).
+
+| Done when | Result |
+|---|---|
+| `panes.rs` and `keymap.rs` tests | **Pass**: the 125 % sizes (65 \| 64 × 35 … 31 × 8 / 8, the first divider at x = 875); tiling and snapping at 100, 125 and 150 % in three window sizes with 1–5 panes; closes at every depth, node reuse, a split put back; nested minimums and clamps (10 \| 119, 119 \| 10); a window at `MIN_SIZE`; a dragged ratio kept across resizes; directional focus with both tie rules; hit zones (8 px at 125 %), the junction, `pane_at`; the new keys, and Ctrl+D, Ctrl+E, Ctrl+Alt+E (AltGr €) and other arrow chords not matching |
+| `--scenario tabs` | **Pass**: 0.24 MB per tab, 0.21 MB per real split pane, 0.3 MB above idle after closing, the `tab-next` round (one tab with 5 panes) 0.08 MB, the hidden tab under output 0 frames, 14 ticks, 0 ms of UI thread CPU, `pty-*` threads 2 → 18 → 2; spawns 8–11 ms, closes 0 ms |
+| `chrome-check` with the split state | **Pass** in both themes in one run: the `divider` color on both dividers, the dimmed block (`pane_dim` over `foreground`, `#8a8c92` dark, `#8e9094` light), `IDC_SIZEWE` and `IDC_SIZENS` over the hit zones and the arrow over a pane (`GetCursorInfo`), the drag 5 columns left (65 → 60, the right side 64 → 69) with the divider in `accent` mid-drag, the click that focuses the driver's pane (its block back to `foreground`) |
+| Captures reviewed | Below |
+| 0 allocations per frame | **Pass** (below) |
+| Idle | **9.2 MB** in three runs, first frame 128–159 ms |
+| Checklist | **Partly done** (below) |
+
+The other scenarios: `scrollback` +9.3 MB, 0.4 MB after `clear`;
+`minimized` passes (0 frames minimized and cloaked, restore 2 ms).
+
+Capture review (`target\screenshots\chrome-<theme>-125-split*.bmp`):
+
+- `split`: the driver's pane left, two panes stacked on the right; 1 px
+  dividers in `divider`; the unfocused panes' text and cursors dimmed,
+  their cursors hollow; the focused pane's bar cursor solid. The tab's
+  title is the focused pane's.
+- `split-drag`: the divider 65 px left of where it was, in `accent`; the
+  right panes wider.
+- `split-focus`: the driver's pane undimmed with its block in
+  `foreground`, the right panes dimmed; the tab's title is now the
+  driver's.
+
+Allocations, with `--features alloc-count`:
+
+- 3 tabs, 2 splits in the active one, every pane's shell (pwsh) printing
+  the time every 20 ms, two of them in hidden tabs: about 1,540
+  consecutive frames with no allocation, three pane focus changes with
+  Ctrl+Alt+arrows among them. The frames that allocated were each new
+  tab's and each new pane's first few (glyphs, the frame, the shell's
+  first titles).
+- `chrome-check --verbose`: of the five frames of the divider drag that
+  changed the grids, one allocated once (the right panes' frames growing
+  past their capacity); maximizing and restoring the window brought the
+  divider back to x = 810 (the dropped ratio).
+
+Checklist:
+
+- Keys, with the real keyboard and a shell that logs every console input
+  record in each pane: Ctrl+Shift+D and E split, Ctrl+Alt+Left and Right
+  move the focus (from the left pane to the right, the lower pane, which
+  has the larger overlap), Ctrl+Shift+W closes only the focused pane and
+  the focus goes to its sibling. No D, E, W or arrow record reached any
+  shell, press or release; the modifiers' records did, as in milestone
+  8. Ctrl+Alt+arrows reach brizna on this machine: **pass**.
+- Focus reports: each pane got `FOCUS` off and on as the focus moved by
+  split, by key and by close, and its buffer size record on every
+  split and close: **pass**. A new pane gets its first focus report only
+  if its terminal has focus events on by then; ConPTY turns them on
+  shortly after the start, so one of two new panes got none.
+- Still to do by hand: a TUI (vim; htop is not installed in WSL) in a
+  pane following a divider drag and a window resize, the wheel over an
+  unfocused pane, a selection drag that stays in its pane, a shell
+  exiting in a split, the ✕ of a split tab. A scripted run was stopped:
+  without `chrome-check`'s guard another window covered the terminal and
+  took the input.
+
+Implementation notes, beyond *Design*:
+
+- `bench op=panes` also logs `cell=<w>x<h> pad=<px>`; drags and the
+  cursor log `bench op=divider state=<press|release>` and `bench
+  op=cursor icon=<css name>`; a pane close adds `pane=` to `bench
+  op=close`.
+- `chrome-check` waits for the cursor ack before a click in a pane, for
+  the same race between `SetCursorPos` and `SendInput` as on the strip.
