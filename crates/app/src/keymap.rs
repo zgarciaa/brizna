@@ -4,10 +4,12 @@
 //!
 //! Letters match the logical key, as the clipboard keys do, so they follow
 //! the keyboard layout. Digits match the physical key, so Ctrl+1 … Ctrl+9
-//! work on layouts whose digit row needs Shift (AZERTY). Ctrl+Alt never
-//! matches: AltGr layouts type characters with it.
+//! work on layouts whose digit row needs Shift (AZERTY). Ctrl+Alt matches
+//! only the arrows (pane focus): AltGr layouts type characters with Ctrl+Alt,
+//! and no layout types one with an arrow.
 
 use crate::input::Mods;
+use crate::panes::Toward;
 use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +25,12 @@ pub enum Action {
     LastTab,
     /// Esc, only while a tab is dragged.
     CancelDrag,
+    /// Ctrl+Shift+D: the focused pane splits, the new one to its right.
+    SplitRight,
+    /// Ctrl+Shift+E: the new pane below.
+    SplitDown,
+    /// Ctrl+Alt+arrows.
+    FocusPane(Toward),
 }
 
 /// The action of a key press. `dragging`: a tab drag is active, so Esc
@@ -30,6 +38,15 @@ pub enum Action {
 pub fn action(logical: &Key, physical: PhysicalKey, mods: Mods, dragging: bool) -> Option<Action> {
     if dragging && *logical == Key::Named(NamedKey::Escape) {
         return Some(Action::CancelDrag);
+    }
+    if mods.ctrl && mods.alt && !mods.shift {
+        return match logical {
+            Key::Named(NamedKey::ArrowLeft) => Some(Action::FocusPane(Toward::Left)),
+            Key::Named(NamedKey::ArrowRight) => Some(Action::FocusPane(Toward::Right)),
+            Key::Named(NamedKey::ArrowUp) => Some(Action::FocusPane(Toward::Up)),
+            Key::Named(NamedKey::ArrowDown) => Some(Action::FocusPane(Toward::Down)),
+            _ => None,
+        };
     }
     if !mods.ctrl || mods.alt {
         return None;
@@ -42,6 +59,12 @@ pub fn action(logical: &Key, physical: PhysicalKey, mods: Mods, dragging: bool) 
             }
             if s.eq_ignore_ascii_case("w") {
                 return Some(Action::ClosePane);
+            }
+            if s.eq_ignore_ascii_case("d") {
+                return Some(Action::SplitRight);
+            }
+            if s.eq_ignore_ascii_case("e") {
+                return Some(Action::SplitDown);
             }
         }
         _ => {}
@@ -81,6 +104,10 @@ mod tests {
         PhysicalKey::Code(c)
     }
 
+    fn arrow(k: NamedKey) -> Key {
+        Key::Named(k)
+    }
+
     #[test]
     fn table() {
         let tab = Key::Named(NamedKey::Tab);
@@ -93,6 +120,12 @@ mod tests {
             (ch("1"), code(KeyCode::Digit1), CTRL, Action::GoToTab(0)),
             (ch("8"), code(KeyCode::Digit8), CTRL, Action::GoToTab(7)),
             (ch("9"), code(KeyCode::Digit9), CTRL, Action::LastTab),
+            (ch("D"), code(KeyCode::KeyD), CTRL_SHIFT, Action::SplitRight),
+            (ch("e"), code(KeyCode::KeyE), CTRL_SHIFT, Action::SplitDown),
+            (arrow(NamedKey::ArrowLeft), code(KeyCode::ArrowLeft), CTRL_ALT, Action::FocusPane(Toward::Left)),
+            (arrow(NamedKey::ArrowRight), code(KeyCode::ArrowRight), CTRL_ALT, Action::FocusPane(Toward::Right)),
+            (arrow(NamedKey::ArrowUp), code(KeyCode::ArrowUp), CTRL_ALT, Action::FocusPane(Toward::Up)),
+            (arrow(NamedKey::ArrowDown), code(KeyCode::ArrowDown), CTRL_ALT, Action::FocusPane(Toward::Down)),
         ];
         for (logical, physical, mods, want) in rows {
             assert_eq!(action(&logical, physical, mods, false), Some(want), "{logical:?} {mods:?}");
@@ -138,6 +171,16 @@ mod tests {
             (ch("!"), code(KeyCode::Digit1), CTRL_SHIFT),
             // Other Ctrl+Shift letters (the clipboard keys are elsewhere).
             (ch("C"), code(KeyCode::KeyC), CTRL_SHIFT),
+            // Ctrl+D is EOF, Ctrl+E end of line.
+            (ch("d"), code(KeyCode::KeyD), CTRL),
+            (ch("e"), code(KeyCode::KeyE), CTRL),
+            // Ctrl+Alt+letters (AltGr+E is € on Spanish and German layouts).
+            (ch("€"), code(KeyCode::KeyE), CTRL_ALT),
+            (ch("e"), code(KeyCode::KeyE), CTRL_ALT),
+            // Arrows with other modifiers stay with the shell (word moves).
+            (arrow(NamedKey::ArrowLeft), code(KeyCode::ArrowLeft), CTRL),
+            (arrow(NamedKey::ArrowLeft), code(KeyCode::ArrowLeft), Mods { shift: true, ctrl: true, alt: true }),
+            (arrow(NamedKey::ArrowUp), code(KeyCode::ArrowUp), Mods { shift: false, ctrl: false, alt: true }),
         ];
         for (logical, physical, mods) in none {
             assert_eq!(action(&logical, physical, mods, false), None, "{logical:?} {mods:?}");

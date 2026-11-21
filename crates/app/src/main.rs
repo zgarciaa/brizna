@@ -12,6 +12,7 @@ mod config_watch;
 mod input;
 mod keymap;
 mod mouse;
+mod panes;
 mod session;
 mod snapshot;
 mod system_theme;

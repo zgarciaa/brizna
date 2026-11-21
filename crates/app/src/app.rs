@@ -8,6 +8,7 @@ use crate::config_watch;
 use crate::input::{Mods, encode_key, encode_paste, encode_win32, is_modifier};
 use crate::keymap::{self, Action as KeyAction};
 use crate::mouse::{self, Action, Button};
+use crate::panes::{self, Dir, Metrics, NodeIdx};
 use crate::session::Session;
 use crate::snapshot;
 use crate::system_theme;
@@ -16,7 +17,7 @@ use crate::ui_sample;
 use crate::win32key::{self, LastKeyMsg};
 use brizna_config::{Config, GpuPreference as CfgGpu, ThemeChoice};
 use brizna_render::{
-    CellMetrics, D3D11Gpu, D3D11Surface, Frame, GpuPreference, Presented, Rect, RenderError, Renderer, Scene,
+    D3D11Gpu, D3D11Surface, Frame, GpuPreference, Presented, Prim, Rect, RenderError, Renderer, Scene,
 };
 use brizna_term::{MouseMode, SelectionKind, Side, Term};
 use brizna_theme::{DARK, LIGHT, Theme};
@@ -33,7 +34,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::platform::windows::{Color, EventLoopBuilderExtWindows, WindowExtWindows};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use winit::window::{Window, WindowId};
+use winit::window::{CursorIcon, Window, WindowId};
 
 #[derive(Debug)]
 pub enum UserEvent {
@@ -103,11 +104,12 @@ impl BenchOp {
     }
 }
 
-/// What a bench op opened, so `bench:close` closes the newest one.
+/// What a bench op opened, so `bench:close` closes the newest one: the tab
+/// holding this pane, or this pane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Opened {
     Tab(PaneId),
-    Headless,
+    Pane(PaneId),
 }
 
 struct Running {
@@ -132,10 +134,8 @@ struct Running {
     /// The tab width kept after a close with the ✕ while the pointer stays
     /// in the strip, so the next tab's ✕ comes under it.
     frozen_w: Option<f32>,
-    /// `mem-bench` only: sessions opened by `bench:split` titles and never
-    /// drawn, so the tabs scenario can measure the non-UI cost of a pane
-    /// before splits exist.
-    extra: Vec<Session>,
+    /// The pointer's icon set last (a resize cursor over a divider).
+    cursor: CursorIcon,
     /// `BRIZNA_BENCH` only: what bench ops opened, newest last.
     bench_opened: Vec<Opened>,
     /// `BRIZNA_BENCH` only: ops waiting for the frame or tick to end.
@@ -179,9 +179,53 @@ impl Running {
         self.visibility == Visibility::Visible && t == self.active
     }
 
-    /// Every session the process runs, headless ones included.
+    /// Every session the process runs.
     fn pane_count(&self) -> usize {
-        self.tabs.iter().map(|t| t.panes.len()).sum::<usize>() + self.extra.len()
+        self.tabs.iter().map(|t| t.panes.len()).sum()
+    }
+
+    /// The layout's sizes at the current font, padding and scale.
+    fn metrics(&self, cfg: &Config) -> Metrics {
+        let m = self.gpu.cell_metrics();
+        let pad = (cfg.window.padding as f64 * self.scale).round() as f32;
+        Metrics::new(m.width as f32, m.height as f32, pad, self.scale)
+    }
+
+    /// The area below the title bar, which each tab's panes share.
+    fn tab_area(&self) -> Rect {
+        pane_rect(self.window.inner_size(), self.chrome.layout.get().bar)
+    }
+
+    /// Lays tab `t` out again (see `Tab::lay_out`); with `bench` a change is
+    /// logged as `bench op=panes`.
+    fn lay_out_tab(&mut self, t: usize, cfg: &Config, bench: bool) -> bool {
+        let (area, m) = (self.tab_area(), self.metrics(cfg));
+        let changed = self.tabs[t].lay_out(area, &m);
+        if bench && changed {
+            log_panes(t, &self.tabs[t], &m);
+        }
+        changed
+    }
+
+    /// The active tab's pane `id`, else its focused pane.
+    fn pane_or_focused(&self, id: Option<PaneId>) -> &Pane {
+        let tab = &self.tabs[self.active];
+        id.and_then(|id| tab.get(id)).unwrap_or_else(|| tab.focused())
+    }
+
+    /// The active tab's pane under (`x`, `y`), physical px.
+    fn pane_at(&self, x: f64, y: f64) -> Option<PaneId> {
+        panes::pane_at(&self.tabs[self.active].rects, x as f32, y as f32)
+    }
+
+    fn set_cursor_icon(&mut self, icon: CursorIcon, bench: bool) {
+        if icon != self.cursor {
+            self.cursor = icon;
+            self.window.set_cursor(icon);
+            if bench {
+                eprintln!("bench op=cursor icon={}", icon.name());
+            }
+        }
     }
 
     /// Lays the bar out again for the current size, scale, tab count, scroll
@@ -318,7 +362,7 @@ fn apply_layout(run: &mut Running, cfg: &Config, font: bool) {
     }
 }
 
-/// A pane's area: until splits, the client area below the title bar.
+/// A tab's area: the client area below the title bar.
 fn pane_rect(size: PhysicalSize<u32>, bar: f32) -> Rect {
     Rect::new(0.0, bar, size.width as f32, (size.height as f32 - bar).max(0.0))
 }
@@ -347,6 +391,28 @@ fn log_layout(l: &ChromeLayout) {
         l.max_scroll(),
         u8::from(l.frozen),
     );
+}
+
+/// `mem-bench` and `chrome-check` read a tab's panes from this line:
+/// `panes=<id>:<x>,<y>,<w>,<h>,<cols>x<rows>;…` and
+/// `dividers=<x>,<y>,<w>,<h>,<r|d>;…`, physical px.
+fn log_panes(t: usize, tab: &Tab, m: &Metrics) {
+    use std::io::Write;
+    let mut e = std::io::stderr().lock();
+    let _ = write!(e, "bench op=panes tab={t} focus={} cell={}x{} pad={} panes=", tab.focus.0, m.cell_w, m.cell_h, m.pad);
+    for (i, p) in tab.rects.iter().filter_map(|&(id, _)| tab.get(id)).enumerate() {
+        let r = p.frame.rect;
+        let sep = if i == 0 { "" } else { ";" };
+        let _ = write!(e, "{sep}{}:{},{},{},{},{}x{}", p.id.0, r.x, r.y, r.w, r.h, p.cols, p.rows);
+    }
+    let _ = write!(e, " dividers=");
+    for (i, d) in tab.dividers.iter().enumerate() {
+        let r = d.rect;
+        let sep = if i == 0 { "" } else { ";" };
+        let dir = if d.dir == Dir::Right { 'r' } else { 'd' };
+        let _ = write!(e, "{sep}{},{},{},{},{dir}", r.x, r.y, r.w, r.h);
+    }
+    let _ = writeln!(e);
 }
 
 /// The window border takes the theme's `divider` (Windows 11).
@@ -381,10 +447,16 @@ struct Mouse {
     /// Buttons whose press went to the application (`bit`); their drags
     /// and release go there too, whatever the modifiers are by then.
     reported: u8,
-    /// Cell of the last report, so motion is reported once per cell.
-    report_cell: (usize, usize),
-    /// Mouse mode seen last, so motion nothing reports skips the lock.
-    mode: MouseMode,
+    /// Pane and cell of the last report, so motion is reported once per
+    /// cell.
+    report_cell: (Option<PaneId>, usize, usize),
+    /// The pane a press went to: the selection drag, the reported buttons
+    /// and the autoscroll stay with it until the release.
+    pane: Option<PaneId>,
+    /// The pane of the last click, for double and triple clicks.
+    last_pane: Option<PaneId>,
+    /// A left press on a divider, held: the split it resizes.
+    divider: Option<NodeIdx>,
     /// Scroll not applied yet, in lines (fractions from touchpads).
     wheel: f64,
     /// A press on the tab strip that acts on its release over the same
@@ -412,6 +484,17 @@ struct TabDrag {
 }
 
 impl Mouse {
+    /// Ends what the pointer is dragging in a pane (a selection, reported
+    /// buttons, a divider), as when the pane goes away or loses the
+    /// pointer. A held reported button gets no release, as on a focus loss.
+    fn end_pane_drag(&mut self) {
+        self.selecting = false;
+        self.reported = 0;
+        self.next_autoscroll = None;
+        self.pane = None;
+        self.divider = None;
+    }
+
     /// A drag that started in the pane keeps the pointer until its release.
     fn dragging(&self) -> bool {
         self.selecting || self.reported != 0
@@ -430,6 +513,15 @@ fn bit(b: Button) -> u8 {
 /// The held button a drag reports: the lowest one, as xterm does.
 fn held_button(reported: u8) -> Option<Button> {
     [Button::Left, Button::Middle, Button::Right].into_iter().find(|&b| reported & bit(b) != 0)
+}
+
+/// The pointer over a divider of this direction, or none.
+fn cursor_icon(divider: Option<Dir>) -> CursorIcon {
+    match divider {
+        Some(Dir::Right) => CursorIcon::ColResize,
+        Some(Dir::Down) => CursorIcon::RowResize,
+        None => CursorIcon::Default,
+    }
 }
 
 /// Lines one wheel notch scrolls locally; a report is one notch.
@@ -469,11 +561,9 @@ pub struct App {
     config_report: String,
 }
 
-/// View cell of the active pane under `pos`: the row may be outside the
-/// view (negative or past the last row) while dragging; the column is
-/// clamped.
-fn cell_at(run: &Running, pos: PhysicalPosition<f64>) -> (isize, usize, Side) {
-    let pane = run.pane();
+/// View cell of `pane` under `pos`: the row may be outside the view
+/// (negative or past the last row) while dragging; the column is clamped.
+fn cell_at(run: &Running, pane: &Pane, pos: PhysicalPosition<f64>) -> (isize, usize, Side) {
     let m = run.gpu.cell_metrics();
     let px = pane.frame.rect.x + pane.frame.padding[0];
     let py = pane.frame.rect.y + pane.frame.padding[1];
@@ -490,8 +580,8 @@ fn cell_at(run: &Running, pos: PhysicalPosition<f64>) -> (isize, usize, Side) {
     (row, col, side)
 }
 
-fn clamp_row(run: &Running, row: isize) -> usize {
-    row.clamp(0, run.pane().rows as isize - 1) as usize
+fn clamp_row(pane: &Pane, row: isize) -> usize {
+    row.clamp(0, pane.rows as isize - 1) as usize
 }
 
 fn resolve_theme(choice: ThemeChoice) -> &'static Theme {
@@ -514,14 +604,6 @@ fn gpu_pref(g: CfgGpu) -> GpuPreference {
         CfgGpu::HighPerformance => GpuPreference::HighPerformance,
         CfgGpu::System => GpuPreference::System,
     }
-}
-
-/// Grid size that fits in the pane `rect` (physical px) with padding `pad`
-/// on each side.
-fn grid_size(rect: Rect, m: CellMetrics, pad: f32) -> (usize, usize) {
-    let cols = ((rect.w - 2.0 * pad) / m.width as f32).floor().max(1.0) as usize;
-    let rows = ((rect.h - 2.0 * pad) / m.height as f32).floor().max(1.0) as usize;
-    (cols, rows)
 }
 
 fn hwnd_of(window: &Window) -> Option<HWND> {
@@ -581,7 +663,8 @@ impl App {
         let px = self.font_px(scale);
         let line_height = self.cfg.font.line_height;
         let metrics = brizna_render::text::cell_metrics(px, line_height);
-        let (cols, rows) = grid_size(rect, metrics, self.padding_px(scale));
+        let m = Metrics::new(metrics.width as f32, metrics.height as f32, self.padding_px(scale), scale);
+        let (cols, rows) = panes::grid(rect, &m);
 
         // Device creation and the shell spawn are independent and each take
         // tens of ms: overlap them.
@@ -607,7 +690,16 @@ impl App {
             log_layout(&layout);
         }
         window.set_title(&program);
-        let pane = Pane { id, session, frame, cols, rows, title: String::new(), program };
+        let pane = Pane {
+            id,
+            session,
+            frame,
+            cols,
+            rows,
+            title: String::new(),
+            program,
+            mouse_mode: MouseMode::Off,
+        };
         self.run = Some(Running {
             window,
             hwnd,
@@ -621,7 +713,7 @@ impl App {
             tab_hover: TabHover::default(),
             strip_scroll: 0.0,
             frozen_w: None,
-            extra: Vec::new(),
+            cursor: CursorIcon::Default,
             bench_opened: Vec::new(),
             bench_ops: Vec::new(),
             scale,
@@ -657,9 +749,7 @@ impl App {
             pane.session.wakeup_pending.store(false, Ordering::Release);
             let outbox = {
                 let mut term = pane.session.term.lock();
-                if focused {
-                    self.mouse.mode = term.modes().mouse;
-                }
+                pane.mouse_mode = term.modes().mouse;
                 let cursor = self.cfg.cursor.shape;
                 snapshot::update(&mut pane.frame, &mut term, self.theme, cursor, self.focused && focused);
                 term.clear_damage();
@@ -682,6 +772,18 @@ impl App {
         };
         let um = run.gpu.ui_metrics();
         chrome::build(&mut run.scene, &layout, self.theme, um, run.scale, &bar, run.tabs.iter().map(Tab::title));
+        // The splits: dividers (the dragged one in the accent) and a dim
+        // over every pane but the focused one.
+        let tab = &run.tabs[t];
+        for d in &tab.dividers {
+            let color = if self.mouse.divider == Some(d.node) { self.theme.accent } else { self.theme.divider };
+            run.scene.over.push(Prim::Rect { rect: d.rect, color: color.0 });
+        }
+        if tab.panes.len() > 1 {
+            for p in tab.panes.iter().filter(|p| p.id != tab.focus) {
+                run.scene.over.push(Prim::Rect { rect: p.frame.rect, color: self.theme.pane_dim.0 });
+            }
+        }
         if run.ui_sample {
             let (m, um) = (run.gpu.cell_metrics(), run.gpu.ui_metrics());
             let frame = &mut run.tabs[t].focused_mut().frame;
@@ -929,23 +1031,12 @@ impl App {
         }
         // Widths frozen by a ✕ do not outlive a resize.
         run.frozen_w = None;
-        let layout = run.layout_chrome(size, self.bench, true);
-        let rect = pane_rect(size, layout.bar);
-        let pad = (self.cfg.window.padding as f64 * run.scale).round() as f32;
-        let (cols, rows) = grid_size(rect, run.gpu.cell_metrics(), pad);
+        run.layout_chrome(size, self.bench, true);
         // Hidden tabs too: their shells reflow now, not when shown.
-        let active = run.active;
-        for (t, tab) in run.tabs.iter_mut().enumerate() {
-            for pane in &mut tab.panes {
-                pane.frame.rect = rect;
-                if (cols, rows) != (pane.cols, pane.rows) {
-                    (pane.cols, pane.rows) = (cols, rows);
-                    pane.session.resize(cols, rows);
-                } else if t == active {
-                    pane.session.term.lock().mark_all_dirty();
-                }
-            }
+        for t in 0..run.tabs.len() {
+            run.lay_out_tab(t, &self.cfg, self.bench);
         }
+        run.mark_drawn_dirty();
         run.window.request_redraw();
         self.reveal();
     }
@@ -1046,13 +1137,13 @@ impl App {
         }
     }
 
-    /// Opens a tab with a new shell at the active pane's grid size and makes
-    /// it active.
+    /// Opens a tab with a new shell filling the tab area and makes it
+    /// active.
     fn open_tab(&mut self) -> Option<PaneId> {
         let id = self.new_pane_id();
         let run = self.run.as_mut()?;
-        let p = run.pane();
-        let (cols, rows, rect, padding) = (p.cols, p.rows, p.frame.rect, p.frame.padding);
+        let (rect, m) = (run.tab_area(), run.metrics(&self.cfg));
+        let (cols, rows) = panes::grid(rect, &m);
         let t0 = Instant::now();
         let spawned = Session::spawn(&self.cfg, cols, rows, id, self.proxy.clone());
         let spawn_ms = t0.elapsed().as_millis();
@@ -1066,8 +1157,13 @@ impl App {
                 return None;
             }
         };
-        let frame = Frame { padding, rect, ..Default::default() };
-        run.tabs.push(Tab::new(Pane { id, session, frame, cols, rows, title: String::new(), program }));
+        let frame = Frame { padding: [m.pad, m.pad], rect, ..Default::default() };
+        let title = String::new();
+        let mouse_mode = MouseMode::Off;
+        run.tabs.push(Tab::new(Pane { id, session, frame, cols, rows, title, program, mouse_mode }));
+        if self.bench {
+            log_panes(run.tabs.len() - 1, &run.tabs[run.tabs.len() - 1], &m);
+        }
         // A new tab lays the strip out again (`activate` scrolls to it).
         run.frozen_w = None;
         let size = run.window.inner_size();
@@ -1078,6 +1174,86 @@ impl App {
         let last = run.tabs.len() - 1;
         self.activate(last);
         Some(id)
+    }
+
+    /// Splits the active tab's focused pane: a new shell to its right or
+    /// below it, which takes the focus. Refused (logged) when the pane
+    /// cannot give both sides their minimum.
+    fn split(&mut self, dir: Dir) -> Option<PaneId> {
+        let id = self.new_pane_id();
+        let bench = self.bench;
+        let run = self.run.as_mut()?;
+        let t = run.active;
+        let m = run.metrics(&self.cfg);
+        let old = run.tabs[t].focus;
+        let dir_name = if dir == Dir::Right { "right" } else { "down" };
+        let fits = panes::rect_of(&run.tabs[t].rects, old).is_some_and(|r| panes::fits_split(r, dir, &m));
+        if !fits {
+            eprintln!("split {dir_name}: no room for two panes");
+            if bench {
+                eprintln!("bench op=split panes={} dir={dir_name} refused", run.pane_count());
+            }
+            return None;
+        }
+        // The tree's node indices may change under a held divider.
+        self.mouse.divider = None;
+        run.tabs[t].tree.split(old, dir, id);
+        // The old pane shrinks now; the new one gets the rest.
+        run.lay_out_tab(t, &self.cfg, false);
+        let rect = panes::rect_of(&run.tabs[t].rects, id).unwrap_or_default();
+        let (cols, rows) = panes::grid(rect, &m);
+        let t0 = Instant::now();
+        let spawned = Session::spawn(&self.cfg, cols, rows, id, self.proxy.clone());
+        let spawn_ms = t0.elapsed().as_millis();
+        let (session, program) = match spawned {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("split: start shell: {e}");
+                run.tabs[t].tree.remove(id);
+                run.lay_out_tab(t, &self.cfg, false);
+                if bench {
+                    eprintln!("bench op=split panes={} spawn_ms={spawn_ms} dir={dir_name} failed", run.pane_count());
+                }
+                return None;
+            }
+        };
+        let frame = Frame { padding: [m.pad, m.pad], rect, ..Default::default() };
+        let (title, mouse_mode) = (String::new(), MouseMode::Off);
+        run.tabs[t].panes.push(Pane { id, session, frame, cols, rows, title, program, mouse_mode });
+        if bench {
+            log_panes(t, &run.tabs[t], &m);
+            eprintln!("bench op=split panes={} spawn_ms={spawn_ms} dir={dir_name}", run.pane_count());
+        }
+        self.focus_pane(id);
+        Some(id)
+    }
+
+    /// Gives pane `id` its tab's focus: the pane left gets a focus-out
+    /// report and the new one a focus-in (in the active tab of a focused
+    /// window); the tab's title follows.
+    fn focus_pane(&mut self, id: PaneId) {
+        let Some(run) = self.run.as_mut() else { return };
+        let Some((t, _)) = run.find(id) else { return };
+        let tab = &mut run.tabs[t];
+        if tab.focus == id {
+            return;
+        }
+        let old = std::mem::replace(&mut tab.focus, id);
+        if t == run.active {
+            let tab = &run.tabs[t];
+            for p in [old, id].into_iter().filter_map(|i| tab.get(i)) {
+                if self.focused {
+                    report_focus(p, p.id == id);
+                }
+                // The cursor turns hollow or solid.
+                p.session.term.lock().mark_all_dirty();
+            }
+            run.window.set_title(tab.title());
+            run.window.request_redraw();
+        }
+        if self.bench {
+            eprintln!("bench op=pane-focus tab={t} pane={}", id.0);
+        }
     }
 
     /// Switches to tab `i`: the tab left releases its frames and gets a
@@ -1108,6 +1284,8 @@ impl App {
     fn show_active(&mut self) {
         // A tab drag never continues past a switch (its index may change).
         self.mouse.tab_drag = None;
+        // A drag never continues in another pane.
+        self.mouse.end_pane_drag();
         let Some(run) = self.run.as_mut() else { return };
         let size = run.window.inner_size();
         run.layout_chrome(size, self.bench, true);
@@ -1117,26 +1295,89 @@ impl App {
             report_focus(tab.focused(), true);
         }
         run.window.set_title(tab.title());
-        // A drag never continues in another pane.
-        self.mouse.selecting = false;
-        self.mouse.reported = 0;
-        self.mouse.next_autoscroll = None;
         if self.bench {
             eprintln!("bench op=tab-active active={} tabs={}", run.active, run.tabs.len());
         }
         run.window.request_redraw();
     }
 
-    /// Closes pane `id`, and so its tab (one pane per tab until splits).
-    /// The last one closes the window, which ends the process.
+    /// Closes pane `id`: the sibling subtree takes its space, and the focus,
+    /// if it had it, goes to the nearest pane of that subtree. A tab's last
+    /// pane closes the tab.
     fn close_pane(&mut self, id: PaneId) {
         let Some(run) = self.run.as_mut() else { return };
-        let Some((t, _)) = run.find(id) else { return };
-        run.bench_opened.retain(|&o| o != Opened::Tab(id));
+        let Some((t, p)) = run.find(id) else { return };
+        if run.tabs[t].panes.len() == 1 {
+            self.remove_tab(t);
+            return;
+        }
+        run.bench_opened.retain(|&o| o != Opened::Pane(id));
+        let tab = &mut run.tabs[t];
+        let c = panes::rect_of(&tab.rects, id).unwrap_or_default();
+        let holder = tab.tree.remove(id);
+        let pane = tab.panes.remove(p);
+        // A bench tab opened with this pane is still the tab.
+        let other = tab.panes[0].id;
+        for o in &mut run.bench_opened {
+            if *o == Opened::Tab(id) {
+                *o = Opened::Tab(other);
+            }
+        }
+        if t == run.active {
+            // Node indices moved, and the pane dragging may be gone.
+            self.mouse.divider = None;
+            if self.mouse.pane == Some(id) {
+                self.mouse.end_pane_drag();
+            }
+        }
+        run.lay_out_tab(t, &self.cfg, self.bench);
+        let tab = &mut run.tabs[t];
+        if tab.focus == id {
+            let mut leaves = Vec::new();
+            if let Some(h) = holder {
+                tab.tree.leaves_of(h, &mut leaves);
+            }
+            let next = panes::nearest(&tab.rects, &leaves, c.x + c.w / 2.0, c.y + c.h / 2.0).unwrap_or(other);
+            tab.focus = next;
+            if t == run.active {
+                let tab = &run.tabs[t];
+                if let Some(np) = tab.get(next) {
+                    if self.focused {
+                        report_focus(np, true);
+                    }
+                    np.session.term.lock().mark_all_dirty();
+                }
+                run.window.set_title(tab.title());
+            }
+            if self.bench {
+                eprintln!("bench op=pane-focus tab={t} pane={}", next.0);
+            }
+        }
+        // Closes the pseudoconsole; the pane's threads exit on their own.
+        let t0 = Instant::now();
+        drop(pane);
+        let ms = t0.elapsed().as_millis();
+        if self.bench {
+            eprintln!("bench op=close panes={} ms={ms} tab={t} pane={}", run.pane_count(), id.0);
+        }
+        if run.drawn(t) {
+            run.window.request_redraw();
+        }
+    }
+
+    /// Closes tab `t` and every pane in it. The last one closes the window,
+    /// which ends the process.
+    fn remove_tab(&mut self, t: usize) {
+        let Some(run) = self.run.as_mut() else { return };
+        if t >= run.tabs.len() {
+            return;
+        }
         if run.tabs.len() == 1 {
             self.quit = true;
             return;
         }
+        let tab = &run.tabs[t];
+        run.bench_opened.retain(|&(Opened::Tab(id) | Opened::Pane(id))| tab.get(id).is_none());
         let was_active = t == run.active;
         run.active = tabs::next_active(run.active, t, run.tabs.len());
         let tab = run.tabs.remove(t);
@@ -1149,7 +1390,7 @@ impl App {
         let size = run.window.inner_size();
         let show = run.frozen_w.is_none();
         run.layout_chrome(size, self.bench, show);
-        // Closes the pseudoconsole; the pane's threads exit on their own.
+        // Closes the pseudoconsoles; the panes' threads exit on their own.
         let t0 = Instant::now();
         drop(tab);
         let ms = t0.elapsed().as_millis();
@@ -1167,11 +1408,7 @@ impl App {
 
     /// Closes tab `i` (its every pane).
     fn close_tab(&mut self, i: usize) {
-        let Some(run) = self.run.as_ref() else { return };
-        if let Some(tab) = run.tabs.get(i) {
-            let id = tab.focused().id;
-            self.close_pane(id);
-        }
+        self.remove_tab(i);
     }
 
     fn key_action(&mut self, a: KeyAction) {
@@ -1190,6 +1427,18 @@ impl App {
             KeyAction::GoToTab(i) => self.activate(i),
             KeyAction::LastTab => self.activate(n - 1),
             KeyAction::CancelDrag => self.end_tab_drag(false),
+            KeyAction::SplitRight => {
+                self.split(Dir::Right);
+            }
+            KeyAction::SplitDown => {
+                self.split(Dir::Down);
+            }
+            KeyAction::FocusPane(toward) => {
+                let tab = &run.tabs[active];
+                if let Some(id) = panes::neighbor(&tab.rects, tab.focus, toward) {
+                    self.focus_pane(id);
+                }
+            }
         }
     }
 
@@ -1209,13 +1458,15 @@ impl App {
         }
     }
 
-    /// `mem-bench` and `chrome-check`: `tab-new` opens a real tab,
-    /// `split` a headless session at the window's grid size, `close` closes
-    /// the newest of either (never the driver's tab), `tab-next` is
-    /// Ctrl+Tab, `stats` logs counters since startup. Acked with `bench
-    /// op=<op> panes=<n>` (`tab-new` and `close` by `open_tab` and
-    /// `close_pane`). Dropping a `Session` closes its pseudoconsole after
-    /// unregistering the exit wait, so it never sends `ChildExited`.
+    /// `mem-bench` and `chrome-check`: `tab-new` opens a real tab, `split`
+    /// splits the active tab's focused pane (right when the tab has an odd
+    /// number of panes, else down), `close` closes the newest of either
+    /// (never the driver's tab), `tab-next` is Ctrl+Tab, `stats` logs
+    /// counters since startup. Acked with `bench op=<op> panes=<n>`
+    /// (`tab-new`, `split` and `close` by `open_tab`, `split` and
+    /// `close_pane` / `remove_tab`). Dropping a `Session` closes its
+    /// pseudoconsole after unregistering the exit wait, so it never sends
+    /// `ChildExited`.
     fn bench_op(&mut self, op: BenchOp) {
         match op {
             BenchOp::TabNew => {
@@ -1227,28 +1478,26 @@ impl App {
                 return;
             }
             BenchOp::Split => {
-                let id = self.new_pane_id();
-                let Some(run) = self.run.as_mut() else { return };
-                let (cols, rows) = (run.pane().cols, run.pane().rows);
-                match Session::spawn(&self.cfg, cols, rows, id, self.proxy.clone()) {
-                    Ok((s, _)) => {
-                        run.extra.push(s);
-                        run.bench_opened.push(Opened::Headless);
-                    }
-                    Err(e) => eprintln!("bench split: start shell: {e}"),
+                let Some(run) = self.run.as_ref() else { return };
+                let dir = if run.tabs[run.active].panes.len() % 2 == 1 { Dir::Right } else { Dir::Down };
+                if let Some(id) = self.split(dir)
+                    && let Some(run) = self.run.as_mut()
+                {
+                    run.bench_opened.push(Opened::Pane(id));
                 }
+                return;
             }
             BenchOp::Close => {
                 let Some(run) = self.run.as_mut() else { return };
                 match run.bench_opened.pop() {
                     Some(Opened::Tab(id)) => {
-                        self.close_pane(id);
+                        if let Some((t, _)) = run.find(id) {
+                            self.remove_tab(t);
+                        }
                         return;
                     }
-                    Some(Opened::Headless) => {
-                        let t0 = Instant::now();
-                        run.extra.pop();
-                        eprintln!("bench op=close panes={} ms={}", run.pane_count(), t0.elapsed().as_millis());
+                    Some(Opened::Pane(id)) => {
+                        self.close_pane(id);
                         return;
                     }
                     None => {}
@@ -1391,21 +1640,63 @@ impl App {
         }
     }
 
-    /// Sends `count` reports of `action` at the cell under the pointer if
-    /// the application turned a mouse mode on. Returns false when none is
-    /// on, so the event is handled locally.
+    /// The pane pointer input goes to: the one a held button went to, else
+    /// the one under the pointer (none over the bar or a divider).
+    fn pointer_pane(&self) -> Option<PaneId> {
+        let run = self.run.as_ref()?;
+        if self.mouse.pane.is_some() {
+            return self.mouse.pane;
+        }
+        if self.in_bar() { None } else { run.pane_at(self.mouse.pos.x, self.mouse.pos.y) }
+    }
+
+    /// The divider whose hit zone is under the pointer, in the active tab.
+    fn divider_under(&self) -> Option<panes::Divider> {
+        let run = self.run.as_ref()?;
+        if self.in_bar() {
+            return None;
+        }
+        let (x, y) = (self.mouse.pos.x as f32, self.mouse.pos.y as f32);
+        panes::divider_at(&run.tabs[run.active].dividers, x, y).copied()
+    }
+
+    /// The pointer moved while a divider is held: the split takes the ratio
+    /// under it (snapped and clamped by the layout), and keeps the snapped
+    /// one, so a later resize leaves the divider where it was dropped.
+    fn divider_moved(&mut self) {
+        let Some(node) = self.mouse.divider else { return };
+        let (x, y) = (self.mouse.pos.x as f32, self.mouse.pos.y as f32);
+        let Some(run) = self.run.as_mut() else { return };
+        let t = run.active;
+        let tab = &mut run.tabs[t];
+        let Some(d) = tab.dividers.iter().find(|d| d.node == node).copied() else { return };
+        tab.tree.set_ratio(node, d.ratio_at(x, y));
+        let changed = run.lay_out_tab(t, &self.cfg, self.bench);
+        let tab = &mut run.tabs[t];
+        if let Some(d) = tab.dividers.iter().find(|d| d.node == node).copied() {
+            tab.tree.set_ratio(node, d.ratio);
+        }
+        if changed && run.visibility == Visibility::Visible {
+            run.window.request_redraw();
+        }
+    }
+
+    /// Sends `count` reports of `action` to the pane the pointer is on (the
+    /// one a held button went to) if its application turned a mouse mode
+    /// on. Returns false when none is on, so the event is handled locally.
     fn report_mouse(&mut self, button: Option<Button>, action: Action, count: usize) -> bool {
+        let Some(id) = self.pointer_pane() else { return false };
         let Some(run) = self.run.as_ref() else { return false };
-        let (row, col, _) = cell_at(run, self.mouse.pos);
-        let cell = (col, clamp_row(run, row));
+        let pane = run.pane_or_focused(Some(id));
+        let (row, col, _) = cell_at(run, pane, self.mouse.pos);
+        let cell = (Some(pane.id), col, clamp_row(pane, row));
         let mods = Mods::from(self.modifiers);
         let mut buf = Vec::new();
-        let session = &run.pane().session;
+        let session = &pane.session;
         {
             let mut term = session.term.lock();
             let modes = term.modes();
             let (mode, sgr) = (modes.mouse, modes.sgr_mouse);
-            self.mouse.mode = mode;
             if mode == MouseMode::Off {
                 return false;
             }
@@ -1419,7 +1710,7 @@ impl App {
                 run.window.request_redraw();
             }
             for _ in 0..count {
-                mouse::encode(button, action, mods, cell.0, cell.1, sgr, &mut buf);
+                mouse::encode(button, action, mods, cell.1, cell.2, sgr, &mut buf);
             }
         }
         self.mouse.report_cell = cell;
@@ -1652,6 +1943,14 @@ impl App {
             }
             return;
         }
+        // So does a held divider; its ratio is applied as it moves, so there
+        // is nothing to cancel.
+        if self.mouse.divider.is_some() {
+            if (state, button) == (ElementState::Released, MouseButton::Left) {
+                self.end_divider_drag();
+            }
+            return;
+        }
         if !self.mouse.dragging()
             && ((state == ElementState::Pressed && self.in_bar())
                 || (state == ElementState::Released && self.mouse.bar_press.is_some()))
@@ -1659,6 +1958,51 @@ impl App {
             self.on_strip_button(state, button);
             return;
         }
+        if state == ElementState::Pressed && !self.mouse.dragging() {
+            // Dividers take a left press before the panes do.
+            if button == MouseButton::Left
+                && let Some(d) = self.divider_under()
+            {
+                self.mouse.divider = Some(d.node);
+                if self.bench {
+                    eprintln!("bench op=divider state=press dir={}", if d.dir == Dir::Right { 'r' } else { 'd' });
+                }
+                if let Some(run) = self.run.as_ref() {
+                    run.window.request_redraw();
+                }
+                return;
+            }
+            // A press focuses the pane under the pointer, which keeps the
+            // pointer until the release.
+            let Some(id) = self.pointer_pane() else { return };
+            self.focus_pane(id);
+            self.mouse.pane = Some(id);
+        }
+        self.pane_button(state, button);
+        if !self.mouse.dragging() {
+            self.mouse.pane = None;
+        }
+    }
+
+    /// The left button released over a held divider.
+    fn end_divider_drag(&mut self) {
+        self.mouse.divider = None;
+        if self.bench {
+            eprintln!("bench op=divider state=release");
+        }
+        let Some(run) = self.run.as_mut() else { return };
+        if run.visibility == Visibility::Visible {
+            run.window.request_redraw();
+        }
+        // The pointer may have left the hit zone while held.
+        let icon = cursor_icon(self.divider_under().map(|d| d.dir));
+        if let Some(run) = self.run.as_mut() {
+            run.set_cursor_icon(icon, self.bench);
+        }
+    }
+
+    /// A button in pane `mouse.pane` (the one the press went to).
+    fn pane_button(&mut self, state: ElementState, button: MouseButton) {
         let b = match button {
             MouseButton::Left => Some(Button::Left),
             MouseButton::Middle => Some(Button::Middle),
@@ -1686,16 +2030,20 @@ impl App {
         match (button, state) {
             (MouseButton::Left, ElementState::Pressed) => {
                 let Some(run) = self.run.as_ref() else { return };
-                let (row, col, side) = cell_at(run, self.mouse.pos);
+                let pane = run.pane_or_focused(self.mouse.pane);
+                let (row, col, side) = cell_at(run, pane, self.mouse.pos);
                 let now = Instant::now();
                 let m = &mut self.mouse;
-                let repeat = m.last_click.is_some_and(|t| now - t <= self.double_click) && m.last_cell == (row, col);
+                let repeat = m.last_click.is_some_and(|t| now - t <= self.double_click)
+                    && m.last_cell == (row, col)
+                    && m.last_pane == Some(pane.id);
                 m.clicks = if repeat { m.clicks % 3 + 1 } else { 1 };
                 m.last_click = Some(now);
                 m.last_cell = (row, col);
+                m.last_pane = Some(pane.id);
                 m.selecting = true;
-                let row = clamp_row(run, row);
-                let mut term = run.pane().session.term.lock();
+                let row = clamp_row(pane, row);
+                let mut term = pane.session.term.lock();
                 if m.clicks == 1 && self.modifiers.shift_key() && term.has_selection() {
                     term.extend_selection(row, col, side);
                 } else {
@@ -1714,6 +2062,7 @@ impl App {
                 self.mouse.selecting = false;
                 self.mouse.next_autoscroll = None;
             }
+            // The press focused the pane under the pointer.
             (MouseButton::Right, ElementState::Pressed) => self.paste(),
             _ => {}
         }
@@ -1725,6 +2074,10 @@ impl App {
             self.tab_drag_moved();
             return;
         }
+        if self.mouse.divider.is_some() {
+            self.divider_moved();
+            return;
+        }
         if !self.mouse.dragging() {
             if self.run.as_ref().is_some_and(|r| !r.chrome.layout.get().in_strip(pos.x as f32, pos.y as f32)) {
                 self.unfreeze_tabs();
@@ -1733,32 +2086,45 @@ impl App {
             let in_bar = self.in_bar();
             let hover = if in_bar { TabHover::from_hit(self.strip_hit()) } else { TabHover::default() };
             self.set_tab_hover(hover);
+            // A resize cursor over a divider's hit zone.
+            let icon = cursor_icon(self.divider_under().map(|d| d.dir));
+            if let Some(run) = self.run.as_mut() {
+                run.set_cursor_icon(icon, self.bench);
+            }
             if in_bar {
                 return;
             }
         }
         if !self.mouse.selecting {
+            // Motion with no button goes to the pane under the pointer, if
+            // it reports it (mode 1003, checked without the lock).
+            let motion = self
+                .pointer_pane()
+                .and_then(|id| self.run.as_ref()?.tabs[self.run.as_ref()?.active].get(id))
+                .is_some_and(|p| p.mouse_mode == MouseMode::Motion);
             let m = &self.mouse;
-            if m.reported != 0 || (m.mode == MouseMode::Motion && !self.modifiers.shift_key()) {
+            if m.reported != 0 || (motion && !self.modifiers.shift_key()) {
                 self.report_mouse(held_button(m.reported), Action::Motion, 1);
             }
             return;
         }
         let Some(run) = self.run.as_ref() else { return };
-        let (row, col, side) = cell_at(run, pos);
-        if run.pane().session.term.lock().extend_selection(clamp_row(run, row), col, side) {
+        let pane = run.pane_or_focused(self.mouse.pane);
+        let (row, col, side) = cell_at(run, pane, pos);
+        if pane.session.term.lock().extend_selection(clamp_row(pane, row), col, side) {
             run.window.request_redraw();
         }
     }
 
-    /// While a selection is dragged above or below the view, scrolls one
-    /// step (more the farther the pointer is) every `AUTOSCROLL_EVERY` and
-    /// extends the selection to the row that came in.
+    /// While a selection is dragged above or below the view of its pane,
+    /// scrolls one step (more the farther the pointer is) every
+    /// `AUTOSCROLL_EVERY` and extends the selection to the row that came in.
     /// Returns when the next step is due, if a drag is scrolling.
     fn autoscroll(&mut self) -> Option<Instant> {
         let run = self.run.as_ref().filter(|_| self.mouse.selecting)?;
-        let (row, col, side) = cell_at(run, self.mouse.pos);
-        let rows = run.pane().rows as isize;
+        let pane = run.pane_or_focused(self.mouse.pane);
+        let (row, col, side) = cell_at(run, pane, self.mouse.pos);
+        let rows = pane.rows as isize;
         let distance = if row < 0 { -row } else { (row - rows + 1).max(0) };
         if distance == 0 {
             self.mouse.next_autoscroll = None;
@@ -1768,12 +2134,12 @@ impl App {
         let due = *self.mouse.next_autoscroll.get_or_insert(now);
         if now >= due {
             let lines = distance.min(8) * if row < 0 { 1 } else { -1 };
-            let mut term = run.pane().session.term.lock();
+            let mut term = pane.session.term.lock();
             if term.is_alt_screen() {
                 return None;
             }
             term.scroll_display(lines);
-            term.extend_selection(clamp_row(run, row), col, side);
+            term.extend_selection(clamp_row(pane, row), col, side);
             drop(term);
             run.window.request_redraw();
             self.mouse.next_autoscroll = Some(now + AUTOSCROLL_EVERY);
@@ -1790,14 +2156,17 @@ impl App {
             self.scroll_strip(delta);
             return;
         }
+        // The pane under the pointer, focused or not; none over a divider.
+        let Some(id) = self.pointer_pane() else { return };
         let Some(run) = self.run.as_ref() else { return };
+        let pane = run.pane_or_focused(Some(id));
         self.mouse.wheel += match delta {
             MouseScrollDelta::LineDelta(_, y) => y as f64 * LINES_PER_NOTCH,
             MouseScrollDelta::PixelDelta(p) => p.y / run.gpu.cell_metrics().height as f64,
         };
         // With a mouse mode on (and no Shift) each notch is a wheel button
         // press for the application.
-        let report = !self.modifiers.shift_key() && run.pane().session.term.lock().modes().mouse != MouseMode::Off;
+        let report = !self.modifiers.shift_key() && pane.session.term.lock().modes().mouse != MouseMode::Off;
         if report {
             let notches = (self.mouse.wheel / LINES_PER_NOTCH).trunc();
             self.mouse.wheel -= notches * LINES_PER_NOTCH;
@@ -1815,7 +2184,7 @@ impl App {
             return;
         }
         let Some(run) = self.run.as_ref() else { return };
-        let session = &run.pane().session;
+        let session = &run.pane_or_focused(Some(id)).session;
         let mut term = session.term.lock();
         if term.is_alt_screen() {
             // Alternate scroll: TUIs (less, vim) get arrow keys.
@@ -1886,8 +2255,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 if !f {
                     // The button release may never arrive.
-                    self.mouse.selecting = false;
-                    self.mouse.reported = 0;
+                    self.mouse.end_pane_drag();
                     self.mouse.bar_press = None;
                     self.end_tab_drag(false);
                 }
@@ -1908,6 +2276,12 @@ impl ApplicationHandler<UserEvent> for App {
             // (`HTCAPTION` is outside the client area for `TrackMouseEvent`).
             WindowEvent::CursorLeft { .. } => {
                 self.set_tab_hover(TabHover::default());
+                // Not a resize cursor when it comes back over a pane.
+                if self.mouse.divider.is_none()
+                    && let Some(run) = self.run.as_mut()
+                {
+                    run.set_cursor_icon(CursorIcon::Default, self.bench);
+                }
                 // Onto a gap of the strip keeps frozen widths (the subclass
                 // sees the pointer leave from there).
                 if self.run.as_ref().is_some_and(|r| !chrome::cursor_in_strip(r.hwnd, &r.chrome.layout.get())) {

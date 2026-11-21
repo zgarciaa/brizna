@@ -1,8 +1,10 @@
-//! Tabs and their panes. A tab holds exactly one pane until splits
-//! (milestone 10) add a tree over `panes`.
+//! Tabs and their panes: a tab holds its panes and the tree that lays them
+//! out (`panes::PaneTree`).
 
+use crate::panes::{self, Divider, Metrics, PaneTree};
 use crate::session::Session;
-use brizna_render::Frame;
+use brizna_render::{Frame, Rect};
+use brizna_term::MouseMode;
 
 /// Identifies a pane in `UserEvent`s for the life of the process; never
 /// reused, so an event from a closed pane finds nothing.
@@ -21,6 +23,9 @@ pub struct Pane {
     pub title: String,
     /// File stem of the shell (`pwsh`), the title until the shell sets one.
     pub program: String,
+    /// The mouse mode its terminal had at the last frame that drew it, so
+    /// pointer motion nothing reports skips the lock.
+    pub mouse_mode: MouseMode,
 }
 
 impl Pane {
@@ -36,13 +41,45 @@ impl Pane {
 }
 
 pub struct Tab {
+    /// In opening order; the tree says where each one is.
     pub panes: Vec<Pane>,
     pub focus: PaneId,
+    pub tree: PaneTree<PaneId>,
+    /// The last layout, reused: each pane's rect and the dividers.
+    pub rects: Vec<(PaneId, Rect)>,
+    pub dividers: Vec<Divider>,
 }
 
 impl Tab {
     pub fn new(pane: Pane) -> Self {
-        Self { focus: pane.id, panes: vec![pane] }
+        let rects = vec![(pane.id, pane.frame.rect)];
+        Self { focus: pane.id, tree: PaneTree::new(pane.id), rects, dividers: Vec::new(), panes: vec![pane] }
+    }
+
+    pub fn get(&self, id: PaneId) -> Option<&Pane> {
+        self.panes.iter().find(|p| p.id == id)
+    }
+
+    /// Lays the tree out in `area` and gives each pane its rect; a pane
+    /// whose grid changed resizes its terminal and PTY. Returns whether any
+    /// rect or grid changed.
+    pub fn lay_out(&mut self, area: Rect, m: &Metrics) -> bool {
+        self.tree.layout(area, m, &mut self.rects, &mut self.dividers);
+        let mut changed = false;
+        for &(id, rect) in &self.rects {
+            let Some(p) = self.panes.iter_mut().find(|p| p.id == id) else { continue };
+            if p.frame.rect != rect {
+                p.frame.rect = rect;
+                changed = true;
+            }
+            let (cols, rows) = panes::grid(rect, m);
+            if (cols, rows) != (p.cols, p.rows) {
+                (p.cols, p.rows) = (cols, rows);
+                p.session.resize(cols, rows);
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn focused(&self) -> &Pane {
