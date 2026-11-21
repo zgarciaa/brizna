@@ -8,7 +8,9 @@
 //! A frame is one list of 36-byte instances, in order: the scene's `under`
 //! layer, each pane (background runs, glyphs, decorations, cursor), the
 //! `over` layer. Each of those ranges is one instanced draw with its own
-//! scissor: a pane's `rect`, or the whole surface for the two layers.
+//! scissor: a pane's `rect`, or for the two layers the whole surface or
+//! the rect of their last `Prim::Clip`, which closes a range and opens the
+//! next.
 
 use crate::atlas::{self, Alloc, GlyphCache, GlyphEntry};
 use crate::scene::{Prim, Rect, Scene};
@@ -180,8 +182,8 @@ fn create_atlas(device: &ID3D11Device, size: u32) -> Result<(ID3D11Texture2D, ID
     }
 }
 
-/// The scissor of a range: a pane's rect out to whole pixels, within the
-/// target.
+/// The scissor of a range: a pane's rect or a layer's clip out to whole
+/// pixels, within the target.
 fn scissor(clip: Option<Rect>, width: u32, height: u32) -> RECT {
     let (w, h) = (width as i32, height as i32);
     match clip {
@@ -456,19 +458,24 @@ impl D3D11Gpu {
         self.instances.clear();
         self.ranges.clear();
         self.push_prims(scene, &scene.under)?;
-        self.end_range(None);
         for frame in panes {
             self.push_pane(frame, scene.clear)?;
             self.end_range(Some(frame.rect));
         }
         self.push_prims(scene, &scene.over)?;
-        self.end_range(None);
         Ok(())
     }
 
+    /// Pushes a layer and closes its ranges: one per `Prim::Clip`, each
+    /// with the clip in force since it.
     fn push_prims(&mut self, scene: &Scene, prims: &[Prim]) -> std::result::Result<(), Build> {
+        let mut clip = None;
         for p in prims {
             match *p {
+                Prim::Clip(c) => {
+                    self.end_range(clip);
+                    clip = c;
+                }
                 Prim::Rect { rect, color } => self.instances.push(Instance {
                     pos: [rect.x, rect.y],
                     size: [rect.w, rect.h],
@@ -509,6 +516,7 @@ impl D3D11Gpu {
                 }
             }
         }
+        self.end_range(clip);
         Ok(())
     }
 
@@ -1122,5 +1130,50 @@ mod tests {
         assert_eq!(ink(cell4, cell4 + adv, 2, 2 + um.baseline / 2), 0, "the 4th char is an ellipsis");
         // A string that fits is not cut: the 4th W reaches the top.
         assert!(ink(cell4, cell4 + adv, 30, 30 + um.baseline / 2) > 0);
+    }
+
+    #[test]
+    fn clip_cuts_the_primitives_after_it() {
+        let mut gpu = warp();
+        // A rect from x = 8 to 40 clipped to x < 24, then one after the clip
+        // ends, which is drawn whole.
+        let clip = Rect::new(8.0, 0.0, 16.0, 32.0);
+        let over = vec![
+            Prim::Clip(Some(clip)),
+            Prim::Rect { rect: Rect::new(8.0, 4.0, 32.0, 8.0), color: RED },
+            rounded(Rect::new(16.0, 16.0, 32.0, 8.0), 4.0, GREEN, 0, 0.0),
+            Prim::Clip(None),
+            Prim::Rect { rect: Rect::new(8.0, 40.0, 48.0, 8.0), color: WHITE },
+        ];
+        let img = draw(&mut gpu, &scene_with(over), std::iter::empty());
+        assert_eq!(img.at(8, 6), RED);
+        assert_eq!(img.at(23, 6), RED);
+        for x in 24..W {
+            for y in 0..32 {
+                assert_eq!(img.at(x, y), BLACK, "outside the clip ({x}, {y})");
+            }
+        }
+        // The rounded rect is cut at the clip's edge, not at its own corner.
+        assert_eq!(img.at(23, 20), GREEN);
+        assert_eq!(img.at(8, 44), WHITE);
+        assert_eq!(img.at(55, 44), WHITE, "after `Clip(None)` nothing is clipped");
+    }
+
+    #[test]
+    fn clip_is_per_layer() {
+        let mut gpu = warp();
+        // A clip left open in `under` does not reach the panes or `over`.
+        let under = vec![
+            Prim::Clip(Some(Rect::new(0.0, 0.0, 16.0, 64.0))),
+            Prim::Rect { rect: Rect::new(0.0, 0.0, 64.0, 8.0), color: RED },
+        ];
+        let over = vec![Prim::Rect { rect: Rect::new(0.0, 32.0, 64.0, 8.0), color: GREEN }];
+        let scene = Scene { clear: BLACK, under, over, ..Default::default() };
+        let a = pane(Rect::new(32.0, 48.0, 32.0, 16.0), 0, 0, WHITE, WHITE);
+        let img = draw(&mut gpu, &scene, std::iter::once(&a));
+        assert_eq!(img.at(15, 4), RED);
+        assert_eq!(img.at(16, 4), BLACK);
+        assert_eq!(img.at(63, 36), GREEN);
+        assert_eq!(img.at(63, 56), WHITE);
     }
 }
