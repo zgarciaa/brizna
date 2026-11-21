@@ -23,6 +23,11 @@
 //!   the strip (also with a tab cut at its end, hovered); wheel notches
 //!   over it; a drag to each end, which scrolls the strip there; down to 6
 //!   tabs and three of them closed by clicks on one spot (frozen widths).
+//! - Splits on the driver's tab (right, then down): the divider color, the
+//!   dim over the unfocused driver's pane (a block of reverse-video cells
+//!   it prints), the resize cursors over both dividers (`GetCursorInfo`), a
+//!   drag of the vertical divider 5 columns left and a click that focuses
+//!   the driver's pane, with the real mouse.
 //! - The buttons and the caption clicked with the real mouse: maximize (the
 //!   client area must then be the monitor's work area, with no top band),
 //!   restore, a double click on the caption, minimize, and close (the
@@ -53,10 +58,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GA_ROOT, GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, HTBOTTOM, HTCAPTION, HTCLIENT,
     HTCLOSE, HTLEFT, HTMAXBUTTON, HTMINBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST,
-    IsIconic, IsWindowVisible, SW_RESTORE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetCursorPos, SetWindowPos,
-    WM_NCACTIVATE, WM_NCHITTEST, WindowFromPoint,
+    CURSORINFO, GetCursorInfo, IDC_ARROW, IDC_SIZENS, IDC_SIZEWE, IsIconic, IsWindowVisible, LoadCursorW, SW_RESTORE,
+    SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetCursorPos, SetWindowPos, WM_NCACTIVATE, WM_NCHITTEST, WindowFromPoint,
 };
-use windows::core::w;
+use windows::core::{PCWSTR, w};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -805,6 +810,11 @@ fn drive(t: &mut Launched, dir: &Path, shots: &Path, theme: &str, t_theme: &Them
     println!("  leaving the strip lays the tabs out again ({} px): {}", lu.tab_w, verdict(wider));
     l = lu;
 
+    // Splits on the driver's tab: right, then down (`bench:split` alternates).
+    // The driver's pane, unfocused, prints a block of reverse-video cells.
+    let driver = ids.iter().position(|&i| i == 0).unwrap_or(0) as i32;
+    ok &= split_step(t, &mut cmds, hwnd, shots, theme, scale, &l, driver, t_theme)?;
+
     // Maximize with the button.
     let (x, y) = l.button(1);
     point_at(hwnd, x, y)?;
@@ -882,5 +892,221 @@ fn drive(t: &mut Launched, dir: &Path, shots: &Path, theme: &str, t_theme: &Them
     let closed = exited.is_some_and(|s| s.success());
     ok &= closed;
     println!("  closed by the button: {exited:?}  {}", verdict(closed));
+    Ok(ok)
+}
+
+/// A tab's panes, from `bench op=panes tab=<t> focus=<id> cell=<w>x<h>
+/// pad=<p> panes=<id>:<x>,<y>,<w>,<h>,<cols>x<rows>;… dividers=…`.
+#[derive(Clone, Debug, Default)]
+struct Panes {
+    cell: (i32, i32),
+    pad: i32,
+    /// (id, x, y, w, h, cols, rows).
+    panes: Vec<(u32, i32, i32, i32, i32, i32, i32)>,
+    /// (x, y, w, h, vertical).
+    dividers: Vec<(i32, i32, i32, i32, bool)>,
+}
+
+impl Panes {
+    fn parse(line: &str) -> Option<Self> {
+        let value = |k: &str| line.split_whitespace().find_map(|kv| kv.strip_prefix(k)?.strip_prefix('='));
+        let nums = |s: &str| s.split([',', ':', 'x']).map(|n| n.parse::<f32>().ok().map(|v| v as i32)).collect::<Option<Vec<_>>>();
+        let cell = nums(value("cell")?)?;
+        let mut p = Panes { cell: (*cell.first()?, *cell.get(1)?), pad: value("pad")?.parse::<f32>().ok()? as i32, ..Default::default() };
+        for s in value("panes")?.split(';').filter(|s| !s.is_empty()) {
+            let v = nums(s)?;
+            let &[id, x, y, w, h, c, r] = v.as_slice() else { return None };
+            p.panes.push((id as u32, x, y, w, h, c, r));
+        }
+        for s in value("dividers").unwrap_or("").split(';').filter(|s| !s.is_empty()) {
+            let (rect, dir) = s.rsplit_once(',')?;
+            let v = nums(rect)?;
+            let &[x, y, w, h] = v.as_slice() else { return None };
+            p.dividers.push((x, y, w, h, dir == "r"));
+        }
+        Some(p)
+    }
+
+    fn pane(&self, id: u32) -> Option<(u32, i32, i32, i32, i32, i32, i32)> {
+        self.panes.iter().copied().find(|p| p.0 == id)
+    }
+
+    /// The center of cell (`col`, `row`) of pane `id`, client px.
+    fn cell_center(&self, id: u32, col: i32, row: i32) -> Option<(i32, i32)> {
+        let (_, x, y, ..) = self.pane(id)?;
+        Some((x + self.pad + col * self.cell.0 + self.cell.0 / 2, y + self.pad + row * self.cell.1 + self.cell.1 / 2))
+    }
+}
+
+/// Waits for a `bench op=panes` line of tab `tab` that `want` accepts.
+fn wait_panes(t: &mut Launched, tab: i32, what: &str, want: impl Fn(&Panes) -> bool) -> Result<Panes, String> {
+    let t0 = Instant::now();
+    let prefix = format!("bench op=panes tab={tab} ");
+    while let Some(left) = TIMEOUT.checked_sub(t0.elapsed()) {
+        let Some(line) = t.wait_line(&prefix, left)? else { break };
+        let p = Panes::parse(&line).ok_or_else(|| format!("bad panes line: {line}"))?;
+        if want(&p) {
+            return Ok(p);
+        }
+    }
+    Err(format!("no panes line with {what}"))
+}
+
+/// The system cursor shown now is `id` (an `IDC_*`).
+fn cursor_is(id: PCWSTR) -> bool {
+    let mut ci = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
+    let shown = unsafe { GetCursorInfo(&mut ci) }.is_ok();
+    let want = unsafe { LoadCursorW(None, id) }.ok();
+    shown && want.is_some_and(|w| w == ci.hCursor)
+}
+
+/// Captures into `chrome-<theme>-<scale>-<state>.bmp` and checks each
+/// `(x, y, expected, what)` within ±2 per channel (blended colors).
+fn capture_near(
+    hwnd: HWND,
+    dir: &Path,
+    theme: &str,
+    scale: u32,
+    state: &str,
+    checks: &[(i32, i32, Rgba, &str)],
+) -> Result<bool, String> {
+    let (w, _, px) = capture(hwnd)?;
+    let name = format!("chrome-{theme}-{scale}-{state}.bmp");
+    write_bmp(&dir.join(&name), w, px.len() as u32 / 4 / w, &px)?;
+    println!("  {name}");
+    let mut ok = true;
+    for &(x, y, want, what) in checks {
+        let i = (y as usize * w as usize + x as usize) * 4;
+        let got = (px[i + 2], px[i + 1], px[i]);
+        let near = |a: u8, b: u8| a.abs_diff(b) <= 2;
+        let pass = near(got.0, want.r()) && near(got.1, want.g()) && near(got.2, want.b());
+        ok &= pass;
+        println!(
+            "    {what} at ({x}, {y}): #{:02x}{:02x}{:02x}, expected #{:02x}{:02x}{:02x} ±2  {}",
+            got.0,
+            got.1,
+            got.2,
+            want.r(),
+            want.g(),
+            want.b(),
+            verdict(pass)
+        );
+    }
+    Ok(ok)
+}
+
+/// Prints the driver's block and waits until the terminal has parsed it
+/// (a title after it is seen).
+fn print_block(t: &mut Launched, cmds: &mut Commands) -> Result<(), String> {
+    cmds.send("block")?;
+    let sync = format!("sync#{}", cmds.next + 1);
+    cmds.send(&format!("title {sync}"))?;
+    t.wait_line(&format!("bench title=bench:{sync} "), TIMEOUT)?.ok_or("the block was not printed")?;
+    std::thread::sleep(SETTLE);
+    Ok(())
+}
+
+/// The split state, on the driver's tab (tab `driver`, pane 0): two
+/// splits, the divider and dim colors, the resize cursors, a divider drag
+/// and a click to focus with the real mouse.
+#[allow(clippy::too_many_arguments)]
+fn split_step(
+    t: &mut Launched,
+    cmds: &mut Commands,
+    hwnd: HWND,
+    shots: &Path,
+    theme: &str,
+    scale: u32,
+    l: &Layout,
+    driver: i32,
+    t_theme: &Theme,
+) -> Result<bool, String> {
+    let mut ok = true;
+    let (tx, ty) = l.tab(driver);
+    point_at(hwnd, tx, ty)?;
+    ok &= ack(t, &format!("bench op=tab-hover tab={driver} close=false"), "hover the driver's tab")?;
+    click();
+    ok &= ack(t, &format!("bench op=tab-active active={driver} tabs=3"), "a click activates the driver's tab")?;
+    let mut panes = Panes::default();
+    for (n, dir) in [(2, "right"), (3, "down")] {
+        cmds.send(&format!("title split#{}", cmds.next))?;
+        panes = wait_panes(t, driver, &format!("{n} panes"), |p| p.panes.len() == n)?;
+        ok &= ack(t, "bench op=split panes=", &format!("split {dir}"))?;
+    }
+    let (dw, dh) = (panes.dividers.len(), panes.panes.len());
+    let shape = dh == 3 && dw == 2 && panes.dividers[0].4 && !panes.dividers[1].4;
+    ok &= shape;
+    println!("  two splits: {dh} panes, {dw} dividers (vertical, then horizontal): {}", verdict(shape));
+    if !shape {
+        return Ok(false);
+    }
+    print_block(t, cmds)?;
+    let (vx, vy, _, vh, _) = panes.dividers[0];
+    let (hx, hy, hw, _, _) = panes.dividers[1];
+    let dimmed = t_theme.pane_dim.over(t_theme.foreground);
+    let (bx, by) = panes.cell_center(0, 6, 1).unwrap_or_default();
+    ok &= capture_near(hwnd, shots, theme, scale, "split", &[
+        (vx, vy + vh / 2, t_theme.divider, "the vertical divider"),
+        (hx + hw / 2, hy, t_theme.divider, "the horizontal divider"),
+        (bx, by, dimmed, "the block in the unfocused driver's pane, dimmed"),
+    ])?;
+
+    // The resize cursors over the hit zones, the arrow over a pane.
+    for (x, y, icon, id, what) in [
+        (vx + 1, vy + vh / 4, "col-resize", IDC_SIZEWE, "over the vertical divider"),
+        (hx + hw / 2, hy - 1, "row-resize", IDC_SIZENS, "over the horizontal divider"),
+        (hx + hw / 2, hy + 3 * panes.cell.1, "default", IDC_ARROW, "over a pane"),
+    ] {
+        point_at(hwnd, x, y)?;
+        ok &= ack(t, &format!("bench op=cursor icon={icon}"), &format!("cursor {what}"))?;
+        std::thread::sleep(Duration::from_millis(50));
+        let shown = cursor_is(id);
+        ok &= shown;
+        println!("  the system shows the {icon} cursor {what}: {}", verdict(shown));
+    }
+
+    // Drag the vertical divider 5 columns left with the real mouse.
+    let cols = |p: &Panes, id: u32| p.pane(id).map_or(0, |p| p.5);
+    let before = panes.clone();
+    let right = before.panes.iter().find(|p| p.0 != 0).map_or(0, |p| p.0);
+    let (x, y) = (vx, vy + vh / 2);
+    point_at(hwnd, x, y)?;
+    ok &= ack(t, "bench op=cursor icon=col-resize", "cursor on the divider")?;
+    mouse(MOUSEEVENTF_LEFTDOWN);
+    ok &= ack(t, "bench op=divider state=press dir=r", "a press on the divider holds it")?;
+    let to = x - 5 * panes.cell.0;
+    drag_to(hwnd, x, to, y)?;
+    let want0 = cols(&before, 0) - 5;
+    let after = wait_panes(t, driver, &format!("{want0} columns"), |p| cols(p, 0) == want0);
+    let moved = after.as_ref().is_ok_and(|p| cols(p, right) == cols(&before, right) + 5);
+    ok &= moved;
+    println!(
+        "  dragged 5 columns left: the driver's pane {} → {want0}, the right side {} → {}: {}",
+        cols(&before, 0),
+        cols(&before, right),
+        cols(&before, right) + 5,
+        verdict(moved)
+    );
+    std::thread::sleep(SETTLE);
+    ok &= capture_near(hwnd, shots, theme, scale, "split-drag", &[(to, vy + vh / 2, t_theme.accent, "the dragged divider")])?;
+    mouse(MOUSEEVENTF_LEFTUP);
+    ok &= ack(t, "bench op=divider state=release", "the release drops it")?;
+    let panes = after.unwrap_or(before);
+
+    // A click in the driver's pane focuses it: its block is no longer
+    // dimmed. The shrink may have reflowed it, so it is printed again.
+    print_block(t, cmds)?;
+    let (_, px, py, pw, ph, ..) = panes.pane(0).unwrap_or_default();
+    point_at(hwnd, px + pw / 2, py + ph * 3 / 4)?;
+    // The app must have seen the pointer leave the divider before the
+    // press (`SetCursorPos` and an immediate `SendInput` can race).
+    ok &= ack(t, "bench op=cursor icon=default", "the pointer in the driver's pane")?;
+    click();
+    ok &= ack(t, &format!("bench op=pane-focus tab={driver} pane=0"), "a click focuses the driver's pane")?;
+    std::thread::sleep(SETTLE);
+    let (bx, by) = panes.cell_center(0, 6, 1).unwrap_or_default();
+    ok &= capture_near(hwnd, shots, theme, scale, "split-focus", &[
+        (bx, by, t_theme.foreground, "the block in the focused driver's pane"),
+    ])?;
     Ok(ok)
 }

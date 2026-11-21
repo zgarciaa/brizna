@@ -9,8 +9,8 @@
 //!   clears it. Reports the memory added by the scrollback and whether it is
 //!   returned after the clear.
 //! - `tabs`: the shell is `xtask bench-shell`, driven through command files.
-//!   Opens 4 tabs and 4 split panes with `bench:tab-new` / `bench:split`
-//!   titles, goes once round the tabs with `bench:tab-next`, streams output
+//!   Opens 4 tabs, then splits the newest one into 5 panes, with
+//!   `bench:tab-new` / `bench:split` titles, goes once round the tabs with `bench:tab-next`, streams output
 //!   in the driver's (hidden) tab, then closes them with `bench:close`.
 //!   Reports the cost of each, whether closing returns it and the `pty-*`
 //!   threads, and checks that the hidden tab draws no frames.
@@ -695,6 +695,12 @@ fn bench_shell(args: &[String]) -> Result<(), String> {
                 stream(&mut out, &mut corpus, &mut buf, ms).map_err(io)?;
             }
             _ if cmd == "fill" => fill_screen(&mut out, &mut corpus, &mut buf).map_err(io)?,
+            // Ten reverse-video cells (filled with the foreground) at row 2,
+            // column 3: `chrome-check` reads their color.
+            _ if cmd == "block" => {
+                out.write_all(b"\x1b[2;3H\x1b[7m          \x1b[0m").map_err(io)?;
+                out.flush().map_err(io)?;
+            }
             _ => return Err(format!("bench-shell: unknown command {cmd:?}")),
         }
     }
@@ -837,7 +843,7 @@ fn bench_tabs(o: &Opts) -> Result<bool, String> {
         "  pty-* threads: {threads_idle} idle, {threads_peak} at the peak, {threads_closed} after closing: {}",
         verdict(threads_ok)
     );
-    println!("  spawn ms (tab-new): {spawn_ms:?}; close ms: {close_ms:?}");
+    println!("  spawn ms (tab-new, split): {spawn_ms:?}; close ms: {close_ms:?}");
     Ok(tab_ok && pane_ok && returned && round_ok && frames_ok && ticks_ok && cpu_ok && title_ok && threads_ok)
 }
 
