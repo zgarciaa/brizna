@@ -34,7 +34,7 @@ once done, its results.
 | 7 | [Window and title bar](m07-title-bar.md) | Done 2026-11-19 |
 | 8 | [Tabs](m08-tabs.md) | Done 2026-11-19 |
 | 9 | [Tab drag and overflow](m09-tab-drag.md) | Done 2026-11-20 |
-| 10 | [Splits](m10-splits.md) | Implemented 2026-11-21, checklist pending |
+| 10 | [Splits](m10-splits.md) | Done 2026-11-21 |
 | 11 | [Scrollbar overlay](m11-scrollbar.md) | Proposed |
 | 12 | [Multiple windows](m12-windows.md) | Proposed |
 | 13 | [Font fallback](m13-font-fallback.md) | Proposed |

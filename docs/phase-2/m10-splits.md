@@ -1,6 +1,6 @@
 # Phase 2, milestone 10 — Splits
 
-[Phase 2](README.md) · Implemented 2026-11-21, checklist pending
+[Phase 2](README.md) · Done 2026-11-21
 
 ## Goal
 
@@ -23,7 +23,8 @@ divider drag and a window resize, focus reports reach the right pane, the
 wheel scrolls the pane under the pointer, a selection or reported drag
 stays in the pane it started in, closing panes collapses the layout down
 to the tab, a shell exiting in a split closes its pane only, the ✕ of a
-split tab closes all its panes.
+split tab closes all its panes. **Done 2026-11-21** (see
+*Results*; htop is not installed in WSL, so vim was the TUI).
 
 ## Design
 
@@ -231,7 +232,7 @@ tab area, 132×35 cells of 13×26 px, padding 15 px, 1 px dividers).
 | Captures reviewed | Below |
 | 0 allocations per frame | **Pass** (below) |
 | Idle | **9.2 MB** in three runs, first frame 128–159 ms |
-| Checklist | **Partly done** (below) |
+| Checklist | **Pass** (below) |
 
 The other scenarios: `scrollback` +9.3 MB, 0.4 MB after `clear`;
 `minimized` passes (0 frames minimized and cloaked, restore 2 ms).
@@ -285,12 +286,29 @@ Checklist:
   split and close: **pass**. A new pane gets its first focus report only
   if its terminal has focus events on by then; ConPTY turns them on
   shortly after the start, so one of two new panes got none.
-- Still to do by hand: a TUI (vim; htop is not installed in WSL) in a
-  pane following a divider drag and a window resize, the wheel over an
-  unfocused pane, a selection drag that stays in its pane, a shell
-  exiting in a split, the ✕ of a split tab. A scripted run was stopped:
-  without `chrome-check`'s guard another window covered the terminal and
-  took the input.
+- The mouse, with vim (WSL, `mouse=a`, SGR reports) in every pane, each
+  vim logging its size on every resize and every mouse report it got;
+  before every input the terminal had to be the foreground window and
+  the window under the point (a first scripted run without that guard
+  was stopped: another window covered the terminal and took the input).
+  htop is not installed in WSL, so vim is the TUI:
+  - A split: vim A follows the shrink (65×35) and vim B starts at its
+    pane's size (64×35): **pass**.
+  - Three wheel notches over pane A, unfocused: 3 reports to vim A, none
+    to vim B, no focus change: **pass**.
+  - A reported drag from A into B: the press focuses A, and vim A gets
+    the press, 12 drags and the release; vim B gets nothing: **pass**.
+  - A Shift drag (local selection) from A into B, copied with
+    Ctrl+Shift+C: only A's lines, the selection stopping at A's right
+    edge: **pass**.
+  - The divider dragged 10 columns left: the panes 55 and 74 columns, and
+    both vims report those sizes: **pass**.
+  - A smaller window: the panes 40×26 and 53×26, and both vims report
+    those sizes: **pass**.
+  - vim B quitting (its shell exits): only its pane closes, the focus goes
+    to A and vim A takes the whole tab again (96×26): **pass**.
+  - The ✕ of a tab split in two closes both its panes: **pass**. Then
+    Ctrl+Shift+W on the last pane exits with code 0.
 
 Implementation notes, beyond *Design*:
 
