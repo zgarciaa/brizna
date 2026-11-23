@@ -68,34 +68,34 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-const TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The bar's geometry, from `bench op=layout bar=<px> buttons=<x> ...`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Layout {
-    bar: i32,
-    buttons: i32,
-    button_w: i32,
-    band: i32,
-    tab_x0: i32,
-    tab_w: i32,
-    tab_pitch: i32,
-    tabs: i32,
-    new_tab: i32,
-    new_w: i32,
-    drag_x0: i32,
+pub(crate) struct Layout {
+    pub(crate) bar: i32,
+    pub(crate) buttons: i32,
+    pub(crate) button_w: i32,
+    pub(crate) band: i32,
+    pub(crate) tab_x0: i32,
+    pub(crate) tab_w: i32,
+    pub(crate) tab_pitch: i32,
+    pub(crate) tabs: i32,
+    pub(crate) new_tab: i32,
+    pub(crate) new_w: i32,
+    pub(crate) drag_x0: i32,
     /// The pill's distance to the bar's top and bottom.
-    pill: i32,
+    pub(crate) pill: i32,
     /// The ✕ slot's left edge from its tab's left edge, and its side.
-    close_dx: i32,
-    close_w: i32,
+    pub(crate) close_dx: i32,
+    pub(crate) close_w: i32,
     /// The visible strip's width from `tab_x0`, its scroll and how far it
     /// can scroll.
-    strip_w: i32,
-    scroll: i32,
-    max_scroll: i32,
+    pub(crate) strip_w: i32,
+    pub(crate) scroll: i32,
+    pub(crate) max_scroll: i32,
     /// The tab width is frozen (after a close with the ✕): 0 or 1.
-    frozen: i32,
+    pub(crate) frozen: i32,
 }
 
 impl Layout {
@@ -124,18 +124,18 @@ impl Layout {
     }
 
     /// Below the top band, in the middle of what is left of the bar.
-    fn mid_y(&self) -> i32 {
+    pub(crate) fn mid_y(&self) -> i32 {
         (self.band + self.bar) / 2
     }
 
     /// Center of button `i` (0 minimize, 1 maximize, 2 close), below the
     /// top band.
-    fn button(&self, i: i32) -> (i32, i32) {
+    pub(crate) fn button(&self, i: i32) -> (i32, i32) {
         (self.buttons + i * self.button_w + self.button_w / 2, self.mid_y())
     }
 
     /// A point of the drag area, below the top band.
-    fn caption(&self) -> (i32, i32) {
+    pub(crate) fn caption(&self) -> (i32, i32) {
         ((self.drag_x0 + self.buttons) / 2, self.mid_y())
     }
 
@@ -168,7 +168,7 @@ impl Layout {
     }
 }
 
-fn wait_layout(t: &mut Launched) -> Result<Layout, String> {
+pub(crate) fn wait_layout(t: &mut Launched) -> Result<Layout, String> {
     let line = t.wait_line("bench op=layout ", TIMEOUT)?.ok_or("no `bench op=layout` line")?;
     Layout::parse(&line).ok_or_else(|| format!("bad layout line: {line}"))
 }
@@ -194,14 +194,14 @@ fn ack(t: &mut Launched, prefix: &str, what: &str) -> Result<bool, String> {
     Ok(ok)
 }
 
-fn screen(hwnd: HWND, x: i32, y: i32) -> POINT {
+pub(crate) fn screen(hwnd: HWND, x: i32, y: i32) -> POINT {
     let mut p = POINT { x, y };
     let _ = unsafe { ClientToScreen(hwnd, &mut p) };
     p
 }
 
 /// `WM_NCHITTEST` at a client point.
-fn hit_at(hwnd: HWND, x: i32, y: i32) -> u32 {
+pub(crate) fn hit_at(hwnd: HWND, x: i32, y: i32) -> u32 {
     let p = screen(hwnd, x, y);
     let lp = (p.x as u16 as u32 | (p.y as u16 as u32) << 16) as i32 as isize;
     unsafe { SendMessageW(hwnd, WM_NCHITTEST, None, Some(LPARAM(lp))) }.0 as u32
@@ -224,13 +224,13 @@ fn hit_name(code: u32) -> &'static str {
     }
 }
 
-fn verdict(ok: bool) -> &'static str {
+pub(crate) fn verdict(ok: bool) -> &'static str {
     if ok { "OK" } else { "FAIL" }
 }
 
 /// Brings the window to the top, so the cursor and the clicks reach it (a
 /// window launched from the background, or restored, may be behind others).
-fn raise(hwnd: HWND) {
+pub(crate) fn raise(hwnd: HWND) {
     for after in [HWND_TOPMOST, HWND_NOTOPMOST] {
         let _ = unsafe { SetWindowPos(hwnd, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE) };
     }
@@ -238,7 +238,7 @@ fn raise(hwnd: HWND) {
 
 /// Moves the real cursor to a client point; fails if another window covers
 /// it there.
-fn point_at(hwnd: HWND, x: i32, y: i32) -> Result<(), String> {
+pub(crate) fn point_at(hwnd: HWND, x: i32, y: i32) -> Result<(), String> {
     let p = screen(hwnd, x, y);
     unsafe {
         let under = GetAncestor(WindowFromPoint(p), GA_ROOT);
@@ -252,7 +252,7 @@ fn point_at(hwnd: HWND, x: i32, y: i32) -> Result<(), String> {
     }
 }
 
-fn mouse(flags: MOUSE_EVENT_FLAGS) {
+pub(crate) fn mouse(flags: MOUSE_EVENT_FLAGS) {
     let input = INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: flags, ..Default::default() } },
@@ -290,12 +290,12 @@ fn wheel(n: i32) {
 }
 
 /// A left click at the cursor.
-fn click() {
+pub(crate) fn click() {
     click_with(MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP);
 }
 
 /// A press and release of `vk`.
-fn key(vk: VIRTUAL_KEY) {
+pub(crate) fn key(vk: VIRTUAL_KEY) {
     let input = |flags: KEYBD_EVENT_FLAGS| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: flags, ..Default::default() } },
@@ -304,11 +304,11 @@ fn key(vk: VIRTUAL_KEY) {
 }
 
 /// A popup menu (the system menu) is open.
-fn menu_open() -> bool {
+pub(crate) fn menu_open() -> bool {
     unsafe { FindWindowW(w!("#32768"), None) }.is_ok_and(|h| unsafe { IsWindowVisible(h) }.as_bool())
 }
 
-fn wait_for(cond: impl Fn() -> bool) -> bool {
+pub(crate) fn wait_for(cond: impl Fn() -> bool) -> bool {
     let t0 = Instant::now();
     while t0.elapsed() < TIMEOUT {
         if cond() {
@@ -320,7 +320,7 @@ fn wait_for(cond: impl Fn() -> bool) -> bool {
 }
 
 /// The client area in screen coordinates and the work area of its monitor.
-fn client_and_work_area(hwnd: HWND) -> (RECT, RECT) {
+pub(crate) fn client_and_work_area(hwnd: HWND) -> (RECT, RECT) {
     let mut c = RECT::default();
     let _ = unsafe { GetClientRect(hwnd, &mut c) };
     let tl = screen(hwnd, c.left, c.top);
@@ -330,7 +330,7 @@ fn client_and_work_area(hwnd: HWND) -> (RECT, RECT) {
     (RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y }, mi.rcWork)
 }
 
-fn rgb(c: Rgba) -> (u8, u8, u8) {
+pub(crate) fn rgb(c: Rgba) -> (u8, u8, u8) {
     (c.r(), c.g(), c.b())
 }
 

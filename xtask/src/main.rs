@@ -21,9 +21,15 @@
 //!   at least the back buffers and the restore draws within 50 ms. Then the
 //!   app cloaks itself (`bench:cloak`, as on another virtual desktop):
 //!   nothing is drawn while cloaked under output, and the title follows.
+//! - `windows`: opens 2 windows with `bench:window-new`, minimizes and
+//!   restores the newest (only its surface is trimmed, the restore draws
+//!   within 50 ms), then closes both with `bench:window-close`. Reports the
+//!   cost of each window (Private Bytes, budgeted; GPU memory, recorded),
+//!   whether closing returns it and the `pty-*` threads.
 
 mod chrome;
 mod screenshot;
+mod window_check;
 
 use brizna_term::corpus::Corpus;
 use std::io::{BufRead, BufReader, Write};
@@ -61,6 +67,9 @@ const IDLE_BUDGET_MB: f64 = 35.0;
 const SCROLLBACK_BUDGET_MB: f64 = 15.0;
 const TAB_BUDGET_MB: f64 = 3.0;
 const PANE_BUDGET_MB: f64 = 3.0;
+const WINDOW_BUDGET_MB: f64 = 8.0;
+/// Windows the windows scenario opens besides the first.
+const WINDOWS: usize = 2;
 /// Tabs and split panes the tabs scenario opens.
 const TABS: usize = 4;
 const PANES: usize = 4;
@@ -79,7 +88,7 @@ const USAGE: &str = "\
 usage: cargo xtask <task>
 
 tasks:
-  mem-bench [--scenario idle|scrollback|tabs|minimized] [--lines <n>]
+  mem-bench [--scenario idle|scrollback|tabs|minimized|windows] [--lines <n>]
             [--no-build] [--settle <secs>] [--exe <path>] [--budget <MB>]
       Launch the terminal and check its RAM against the budget.
       idle (default): 1 window, 1 tab, shell idle (< 35 MB).
@@ -91,6 +100,9 @@ tasks:
       minimized: memory and GPU memory while minimized, after output while
       minimized and after restoring; no frames while minimized, restore
       < 50 ms; then no frames while cloaked.
+      windows: 2 extra windows (< 8 MB each, GPU memory recorded), the
+      newest minimized and restored (only its surface trimmed, < 50 ms),
+      and whether closing them gives the memory and the threads back.
   screenshot [--theme dark|light] [--sample themes|glyphs|ui]
              [--line-height <x>] [--no-build] [--exe <path>]
       Capture a sample in each theme (default: both, switched live through
@@ -103,12 +115,19 @@ tasks:
       and the drag area) and check it;
       captures go to target\\screenshots\\chrome-<theme>-<scale>-<state>.bmp.
       Moves the mouse: leave the machine alone while it runs.
+  window-check [--no-build] [--exe <path>]
+      The window checklist on a second window opened with Ctrl+Shift+N:
+      resize from every edge and corner, a drag of the bar, Win+Left,
+      Win+Up and Win+Down, double click on the bar, maximize and restore,
+      Snap Layouts, the system menu, a theme change on both windows,
+      minimize, and Alt+F4, Ctrl+Shift+W and the close button closing only
+      that window. Moves the mouse: leave the machine alone while it runs.
   theme-sample, glyph-sample, ui-sample
       Internal: the shells used by screenshot.
   emit-corpus <dir> <lines>
       Internal: the shell used by the scrollback scenario.
   bench-shell <dir>
-      Internal: the shell used by the tabs and minimized scenarios.
+      Internal: the shell used by the tabs, minimized and windows scenarios.
 ";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -117,6 +136,7 @@ enum Scenario {
     Scrollback,
     Tabs,
     Minimized,
+    Windows,
 }
 
 struct Opts {
@@ -145,7 +165,8 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                     Some("scrollback") => Scenario::Scrollback,
                     Some("tabs") => Scenario::Tabs,
                     Some("minimized") => Scenario::Minimized,
-                    _ => return Err("--scenario needs idle, scrollback, tabs or minimized".into()),
+                    Some("windows") => Scenario::Windows,
+                    _ => return Err("--scenario needs idle, scrollback, tabs, minimized or windows".into()),
                 }
             }
             other => return Err(format!("unknown argument: {other}")),
@@ -659,7 +680,7 @@ impl Commands {
     }
 }
 
-/// The shell of the tabs and minimized scenarios. Every tab and pane runs
+/// The shell of the tabs, minimized and windows scenarios. Every tab and pane runs
 /// it, so the first instance to create `<dir>/driver` is the driver; the
 /// others print one line and stay idle. The driver warms the renderer,
 /// then runs `<dir>/cmd.0`, `cmd.1`, ... in order: `title <name>` sets the
@@ -1136,6 +1157,144 @@ fn bench_minimized(o: &Opts) -> Result<bool, String> {
     Ok(gpu_ok && private_ok && title_ok && restore_ok && cloak_ok)
 }
 
+/// GPU memory difference `b − a` in MB, if both were read.
+fn gpu_delta(a: Option<Gpu>, b: Option<Gpu>) -> Option<f64> {
+    Some((b?.total() as f64 - a?.total() as f64) / (1024.0 * 1024.0))
+}
+
+fn bench_windows(o: &Opts) -> Result<bool, String> {
+    let exe = terminal_exe(o)?;
+    let dir = bench_setup("windows", "bench-shell", &[], "")?;
+    let mut cmds = Commands { dir: dir.clone(), next: 0 };
+    let mut t = Launched::spawn(&exe, &[("APPDATA", &dir)])?;
+    let first_frame = t.first_frame_ms()?;
+    std::thread::sleep(Duration::from_secs(o.settle));
+    let idle = sample(t.pid);
+    let idle_gpu = gpu_memory(t.pid);
+    let threads_idle = named_threads(t.pid, "pty-");
+
+    let mut steps = Vec::new();
+    let mut open_ms = Vec::new();
+    let mut newest = None;
+    for _ in 0..WINDOWS {
+        let ack = bench_step(&mut t, &mut cmds, "window-new")?;
+        if ack.contains("failed") {
+            return Err(format!("bench:window-new failed: {ack}"));
+        }
+        open_ms.extend(field(&ack, "ms"));
+        newest = field(&ack, "hwnd");
+        steps.push((sample_stable(t.pid, Duration::from_secs(30)), gpu_memory(t.pid)));
+    }
+    let threads_peak = named_threads(t.pid, "pty-");
+    let newest = HWND(newest.ok_or("no hwnd in the window-new ack")? as isize as *mut _);
+    let (w, h) = client_size(newest);
+
+    // Minimizing the newest window trims its surface only: the first one
+    // is still visible, so the shared GPU state stays.
+    show(newest, SW_MINIMIZE);
+    let minimized = t.wait_line("bench op=minimized ", Duration::from_secs(10))?;
+    let minimized_mem = sample_stable(t.pid, Duration::from_secs(30));
+    let minimized_gpu = gpu_memory(t.pid);
+    show(newest, SW_RESTORE);
+    let restore = t.wait_line("bench op=restored ", Duration::from_secs(10))?;
+    let restored = sample_stable(t.pid, Duration::from_secs(30));
+    let restored_gpu = gpu_memory(t.pid);
+
+    let mut close_ms = Vec::new();
+    for _ in 0..WINDOWS {
+        let ack = bench_step(&mut t, &mut cmds, "window-close")?;
+        close_ms.extend(field(&ack, "ms"));
+    }
+    let closed = sample_stable(t.pid, Duration::from_secs(30));
+    let closed_gpu = gpu_memory(t.pid);
+    let threads_closed = named_threads_settle(t.pid, "pty-", threads_idle, Duration::from_secs(10));
+    let (kids, log) = t.finish();
+
+    let name = exe_name(&exe);
+    println!("mem-bench: windows, {WINDOWS} extra windows, the newest minimized, then closed (settle {} s)", o.settle);
+    print_header();
+    print_mem(&format!("{name} idle"), idle, "");
+    let mut prev = idle;
+    for (i, (m, _)) in steps.iter().enumerate() {
+        let delta = mb(m.private) - mb(prev.private);
+        print_mem(&format!("{name} window-new {}", i + 1), *m, &format!("   {delta:+.2} MB"));
+        prev = *m;
+    }
+    print_mem(&format!("{name} newest minimized"), minimized_mem, "");
+    print_mem(&format!("{name} restored"), restored, "");
+    print_mem(&format!("{name} all closed"), closed, "");
+    print_children(&kids);
+    print_gpu("GPU idle", idle_gpu);
+    for (i, (_, g)) in steps.iter().enumerate() {
+        print_gpu(&format!("GPU window-new {}", i + 1), *g);
+    }
+    print_gpu("GPU newest minimized", minimized_gpu);
+    print_gpu("GPU restored", restored_gpu);
+    print_gpu("GPU all closed", closed_gpu);
+    print_first_frame(first_frame);
+    print_log(&log);
+    let verdict = |ok: bool| if ok { "PASS" } else { "FAIL" };
+
+    let after = steps[WINDOWS - 1];
+    let per_window = mb(after.0.private.saturating_sub(idle.private)) / WINDOWS as f64;
+    let window_ok = per_window < WINDOW_BUDGET_MB;
+    println!("  per window {per_window:.2} MB, budget {WINDOW_BUDGET_MB:.0} MB: {}", verdict(window_ok));
+    match gpu_delta(idle_gpu, after.1) {
+        Some(d) => println!("  GPU memory per window: {:.1} MB (recorded, not budgeted)", d / WINDOWS as f64),
+        None => println!("  GPU memory per window: not measured"),
+    }
+    let left = mb(closed.private.saturating_sub(idle.private));
+    let returned = left < RETURNED_SLACK_MB;
+    println!("  after closing: {left:.2} MB above idle, memory returned: {}", if returned { "yes" } else { "NO" });
+    if let Some(d) = gpu_delta(idle_gpu, closed_gpu) {
+        println!("  GPU after closing: {d:+.1} MB from idle");
+    }
+
+    let minimize_ok = match &minimized {
+        Some(line) => {
+            let ok = field(line, "gpu_trim") == Some(0);
+            println!("  newest minimized, the shared GPU state kept: {line}: {}", verdict(ok));
+            ok
+        }
+        None => {
+            println!("  minimize: no `bench op=minimized` line: FAIL");
+            false
+        }
+    };
+    let back_buffers = 2 * 4 * u64::from(w) * u64::from(h);
+    match gpu_delta(minimized_gpu, after.1) {
+        Some(d) => println!(
+            "  GPU freed by the minimize: {d:.1} MB (its back buffers {w}x{h}: {:.1} MB)",
+            mb(back_buffers as usize)
+        ),
+        None => println!("  GPU freed by the minimize: not measured"),
+    }
+    let restore_ok = match &restore {
+        Some(line) => {
+            let get = |k| field(line, k).unwrap_or(u64::MAX);
+            let (frame_ms, frames) = (get("frame_ms"), get("frames_hidden"));
+            let ok = frame_ms < RESTORE_BUDGET_MS && frames == 0;
+            println!(
+                "  restore to first frame: {frame_ms} ms (budget {RESTORE_BUDGET_MS} ms), {frames} frames while minimized: {}",
+                verdict(ok)
+            );
+            ok
+        }
+        None => {
+            println!("  restore: no `bench op=restored` line: FAIL");
+            false
+        }
+    };
+
+    let threads_ok = threads_idle == 2 && threads_peak == 2 + 2 * WINDOWS && threads_closed == threads_idle;
+    println!(
+        "  pty-* threads: {threads_idle} idle, {threads_peak} at the peak, {threads_closed} after closing: {}",
+        verdict(threads_ok)
+    );
+    println!("  window-new ms: {open_ms:?}; window-close ms: {close_ms:?}");
+    Ok(window_ok && returned && minimize_ok && restore_ok && threads_ok)
+}
+
 /// The shell of the scrollback scenario: draws and erases one screen of
 /// corpus text (warming the renderer for the idle sample), waits for
 /// `<dir>/start`, prints
@@ -1181,11 +1340,13 @@ fn main() -> ExitCode {
             Scenario::Scrollback => bench_scrollback(&o),
             Scenario::Tabs => bench_tabs(&o),
             Scenario::Minimized => bench_minimized(&o),
+            Scenario::Windows => bench_windows(&o),
         }),
         Some("emit-corpus") => emit_corpus(&args[1..]).map(|()| true),
         Some("bench-shell") => bench_shell(&args[1..]).map(|()| true),
         Some("screenshot") => screenshot::screenshot(&args[1..]),
         Some("chrome-check") => chrome::chrome_check(&args[1..]),
+        Some("window-check") => window_check::window_check(&args[1..]),
         Some("theme-sample") => screenshot::theme_sample().map(|()| true),
         Some("glyph-sample") => screenshot::glyph_sample().map(|()| true),
         Some("ui-sample") => screenshot::ui_sample().map(|()| true),
