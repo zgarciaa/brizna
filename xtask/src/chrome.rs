@@ -28,6 +28,11 @@
 //!   it prints), the resize cursors over both dividers (`GetCursorInfo`), a
 //!   drag of the vertical divider 5 columns left and a click that focuses
 //!   the driver's pane, with the real mouse.
+//! - The scrollbar in the driver's pane: a few screens printed,
+//!   `bench:scroll-page` shows the thumb (its color over the background);
+//!   with the real mouse, the thumb dragged to the top and a press on the
+//!   track below it; `bench:scroll-end`, the thumb gone about 1 s later,
+//!   and no frames while nothing changes.
 //! - The buttons and the caption clicked with the real mouse: maximize (the
 //!   client area must then be the monitor's work area, with no top band),
 //!   restore, a double click on the caption, minimize, and close (the
@@ -813,7 +818,11 @@ fn drive(t: &mut Launched, dir: &Path, shots: &Path, theme: &str, t_theme: &Them
     // Splits on the driver's tab: right, then down (`bench:split` alternates).
     // The driver's pane, unfocused, prints a block of reverse-video cells.
     let driver = ids.iter().position(|&i| i == 0).unwrap_or(0) as i32;
-    ok &= split_step(t, &mut cmds, hwnd, shots, theme, scale, &l, driver, t_theme)?;
+    let (split_ok, panes) = split_step(t, &mut cmds, hwnd, shots, theme, scale, &l, driver, t_theme)?;
+    ok &= split_ok;
+
+    // The scrollbar in the driver's pane, now focused.
+    ok &= scrollbar_step(t, &mut cmds, hwnd, shots, theme, scale, driver, &panes, t_theme)?;
 
     // Maximize with the button.
     let (x, y) = l.button(1);
@@ -1008,7 +1017,8 @@ fn print_block(t: &mut Launched, cmds: &mut Commands) -> Result<(), String> {
 
 /// The split state, on the driver's tab (tab `driver`, pane 0): two
 /// splits, the divider and dim colors, the resize cursors, a divider drag
-/// and a click to focus with the real mouse.
+/// and a click to focus with the real mouse. Returns the tab's panes after
+/// the drag.
 #[allow(clippy::too_many_arguments)]
 fn split_step(
     t: &mut Launched,
@@ -1020,7 +1030,7 @@ fn split_step(
     l: &Layout,
     driver: i32,
     t_theme: &Theme,
-) -> Result<bool, String> {
+) -> Result<(bool, Panes), String> {
     let mut ok = true;
     let (tx, ty) = l.tab(driver);
     point_at(hwnd, tx, ty)?;
@@ -1038,7 +1048,7 @@ fn split_step(
     ok &= shape;
     println!("  two splits: {dh} panes, {dw} dividers (vertical, then horizontal): {}", verdict(shape));
     if !shape {
-        return Ok(false);
+        return Ok((false, panes));
     }
     print_block(t, cmds)?;
     let (vx, vy, _, vh, _) = panes.dividers[0];
@@ -1108,5 +1118,158 @@ fn split_step(
     ok &= capture_near(hwnd, shots, theme, scale, "split-focus", &[
         (bx, by, t_theme.foreground, "the block in the focused driver's pane"),
     ])?;
+    Ok((ok, panes))
+}
+
+/// A pane's thumb, from `bench op=scrollbar tab=<t> pane=<id> offset=<n>
+/// len=<n> thumb=<x>,<y>,<w>,<h>|none`.
+#[derive(Clone, Copy, Debug)]
+struct Thumb {
+    offset: u64,
+    len: u64,
+    rect: Option<(i32, i32, i32, i32)>,
+}
+
+impl Thumb {
+    fn parse(line: &str) -> Option<Self> {
+        let rect = line.split_whitespace().find_map(|kv| kv.strip_prefix("thumb="))?;
+        let rect = match rect {
+            "none" => None,
+            r => {
+                let v = r.split(',').map(|n| n.parse::<f32>().ok().map(|v| v as i32)).collect::<Option<Vec<_>>>()?;
+                let &[x, y, w, h] = v.as_slice() else { return None };
+                Some((x, y, w, h))
+            }
+        };
+        Some(Self { offset: field(line, "offset")?, len: field(line, "len")?, rect })
+    }
+
+    fn center(&self) -> (i32, i32) {
+        self.rect.map_or((0, 0), |(x, y, w, h)| (x + w / 2, y + h / 2))
+    }
+}
+
+/// Waits for a `bench op=scrollbar` line of pane `pane` in tab `tab` that
+/// `want` accepts.
+fn wait_thumb(t: &mut Launched, tab: i32, pane: u32, what: &str, want: impl Fn(&Thumb) -> bool) -> Result<Thumb, String> {
+    let t0 = Instant::now();
+    let prefix = format!("bench op=scrollbar tab={tab} pane={pane} ");
+    while let Some(left) = TIMEOUT.checked_sub(t0.elapsed()) {
+        let Some(line) = t.wait_line(&prefix, left)? else { break };
+        let th = Thumb::parse(&line).ok_or_else(|| format!("bad scrollbar line: {line}"))?;
+        if want(&th) {
+            return Ok(th);
+        }
+    }
+    Err(format!("no scrollbar line with {what}"))
+}
+
+/// Moves the cursor from `y0` to `y1` at `x` in steps.
+fn drag_y(hwnd: HWND, x: i32, y0: i32, y1: i32) -> Result<(), String> {
+    for k in 1..=12 {
+        point_at(hwnd, x, y0 + (y1 - y0) * k / 12)?;
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    Ok(())
+}
+
+/// The scrollbar in the driver's pane (pane 0 of tab `driver`, focused):
+/// a few screens printed, `bench:scroll-page` shows the thumb (its color
+/// over the background); with the real mouse, a drag of the thumb to the
+/// top and a press on the track below it (a page on); `bench:scroll-end`,
+/// and 1.5 s later the thumb gone, and no frames while nothing changes.
+#[allow(clippy::too_many_arguments)]
+fn scrollbar_step(
+    t: &mut Launched,
+    cmds: &mut Commands,
+    hwnd: HWND,
+    shots: &Path,
+    theme: &str,
+    scale: u32,
+    driver: i32,
+    panes: &Panes,
+    t_theme: &Theme,
+) -> Result<bool, String> {
+    let mut ok = true;
+    let thumb_color = t_theme.scrollbar.over(t_theme.background);
+    let (_, px, py, pw, ph, ..) = panes.pane(0).unwrap_or_default();
+    let away = (px + pw / 2, py + ph / 2);
+    for _ in 0..5 {
+        cmds.send("fill")?;
+    }
+    let sync = format!("sync#{}", cmds.next + 1);
+    cmds.send(&format!("title {sync}"))?;
+    t.wait_line(&format!("bench title=bench:{sync} "), TIMEOUT)?.ok_or("the screens were not printed")?;
+
+    // One page back: the thumb shows, one page above the bottom.
+    cmds.send(&format!("title scroll-page#{}", cmds.next))?;
+    let line = t.wait_line("bench op=scroll-page ", TIMEOUT)?.ok_or("no ack for bench:scroll-page")?;
+    let (offset, len, rows) = (field(&line, "offset"), field(&line, "len"), field(&line, "rows"));
+    let paged = offset.is_some() && offset == rows.map(|r| r - 1) && len.is_some_and(|l| l > 2 * rows.unwrap_or(0));
+    ok &= paged;
+    println!("  bench:scroll-page: {line}  {}", verdict(paged));
+    let len = len.unwrap_or(0);
+    let rows = rows.unwrap_or(1);
+    let shown = wait_thumb(t, driver, 0, "a thumb", |th| th.rect.is_some())?;
+    std::thread::sleep(SETTLE);
+    let (cx, cy) = shown.center();
+    ok &= capture_near(hwnd, shots, theme, scale, "scrollbar", &[(cx, cy, thumb_color, "the thumb")])?;
+
+    // Drag the thumb to the top with the real mouse: the oldest line.
+    point_at(hwnd, cx, cy)?;
+    ok &= ack(t, "bench op=scrollbar-hover pane=0", "the pointer in the hit zone")?;
+    mouse(MOUSEEVENTF_LEFTDOWN);
+    ok &= ack(t, "bench op=thumb state=press pane=0", "a press on the thumb holds it")?;
+    let (_, ty, _, th) = shown.rect.unwrap_or_default();
+    drag_y(hwnd, cx, cy, cy - (ty - py) - 20)?;
+    let top = wait_thumb(t, driver, 0, &format!("offset={len}"), |th| th.offset == th.len && th.len == len);
+    let at_top = top.as_ref().is_ok_and(|th| th.rect.is_some_and(|r| r.1 < ty));
+    ok &= at_top;
+    println!("  the thumb dragged to the top: offset {len} of {len}: {}", verdict(at_top));
+    std::thread::sleep(SETTLE);
+    let top = top.ok().and_then(|th| th.rect).unwrap_or_default();
+    ok &= capture_near(hwnd, shots, theme, scale, "scrollbar-drag", &[(cx, top.1 + th / 2, thumb_color, "the thumb at the top")])?;
+    mouse(MOUSEEVENTF_LEFTUP);
+    ok &= ack(t, "bench op=thumb state=release", "the release drops it")?;
+
+    // A press on the track below the thumb: one page on.
+    point_at(hwnd, away.0, away.1)?;
+    ok &= ack(t, "bench op=scrollbar-hover pane=none", "the pointer out of the hit zone")?;
+    // Halfway down: a 1000 px client area can run under the taskbar.
+    point_at(hwnd, cx, (top.1 + th + py + ph) / 2)?;
+    ok &= ack(t, "bench op=scrollbar-hover pane=0", "the pointer on the track below the thumb")?;
+    click();
+    let want = len - (rows - 1);
+    let paged = wait_thumb(t, driver, 0, &format!("offset={want}"), |th| th.offset == want).is_ok();
+    ok &= paged;
+    println!("  a press below the thumb pages on: offset {want}: {}", verdict(paged));
+
+    // Back to the bottom with the pointer away: the thumb stays 1 s, then
+    // goes with no input.
+    point_at(hwnd, away.0, away.1)?;
+    ok &= ack(t, "bench op=scrollbar-hover pane=none", "the pointer out of the hit zone")?;
+    cmds.send(&format!("title scroll-end#{}", cmds.next))?;
+    let line = t.wait_line("bench op=scroll-end ", TIMEOUT)?.ok_or("no ack for bench:scroll-end")?;
+    let t0 = Instant::now();
+    let bottom = field(&line, "offset") == Some(0);
+    ok &= bottom;
+    println!("  bench:scroll-end: {line}  {}", verdict(bottom));
+    let last = wait_thumb(t, driver, 0, "the thumb at the bottom", |th| th.offset == 0 && th.rect.is_some())?;
+    let gone = wait_thumb(t, driver, 0, "no thumb", |th| th.rect.is_none()).is_ok();
+    let ms = t0.elapsed().as_millis();
+    let timely = gone && (900..1400).contains(&ms);
+    ok &= timely;
+    println!("  the thumb goes {ms} ms after the scroll (1 s): {}", verdict(timely));
+    std::thread::sleep(Duration::from_millis(1500).saturating_sub(t0.elapsed()));
+    let (lx, ly) = last.center();
+    ok &= capture_near(hwnd, shots, theme, scale, "scrollbar-hidden", &[(lx, ly, t_theme.background, "where the thumb was")])?;
+
+    // Nothing changes: no frames but each `bench:stats` title's own.
+    let a = crate::bench_stats(t, cmds)?;
+    std::thread::sleep(Duration::from_secs(1));
+    let b = crate::bench_stats(t, cmds)?;
+    let still = b.frames - a.frames <= 1;
+    ok &= still;
+    println!("  hidden and nothing changes: {} frame(s) in {} ms (the title's)  {}", b.frames - a.frames, (b.at - a.at).as_millis(), verdict(still));
     Ok(ok)
 }
