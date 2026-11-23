@@ -36,7 +36,7 @@ once done, its results.
 | 9 | [Tab drag and overflow](m09-tab-drag.md) | Done 2026-11-20 |
 | 10 | [Splits](m10-splits.md) | Done 2026-11-21 |
 | 11 | [Scrollbar overlay](m11-scrollbar.md) | Done 2026-11-23 |
-| 12 | [Multiple windows](m12-windows.md) | Proposed |
+| 12 | [Multiple windows](m12-windows.md) | Done 2026-11-23 |
 | 13 | [Font fallback](m13-font-fallback.md) | Proposed |
 | 14 | [Gate round](m14-gate.md) | Proposed |
 
@@ -64,7 +64,7 @@ The roadmap budget stays. Proposed additions:
 | Scenario | Target |
 |---|---|
 | Each extra split pane | < 3 MB (as a tab) |
-| Each extra window | < 8 MB (swapchain and surface; confirmed when measured) |
+| Each extra window | < 8 MB (measured 0.4 MB private; its surface, ~18 MB of GPU memory, is outside Private Bytes) |
 | First use of font fallback | < 2 MB private |
 
 ## Gate criteria

@@ -14,7 +14,7 @@ and each tab's shell are reported separately (every Windows terminal needs them)
 | 1 window, 1 tab, idle | **< 35 MB** | Windows Terminal: ~60–90 MB |
 | Each extra tab (empty scrollback) | **< 3 MB** | |
 | Each extra split pane (proposed, Phase 2) | **< 3 MB** | |
-| Each extra window (proposed, Phase 2) | **< 8 MB** | confirmed when measured |
+| Each extra window (Phase 2) | **< 8 MB** | measured 0.4 MB private (+18 MB of GPU memory, outside Private Bytes) |
 | 100k scrollback lines × 120 cols (typical text) | **< 15 MB** | `alacritty_terminal` would use ~290 MB (24 B/cell) |
 | After closing tabs or `clear` | memory **is returned** | |
 

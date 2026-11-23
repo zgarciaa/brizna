@@ -19,9 +19,10 @@ cargo xtask mem-bench --scenario scrollback            # 100k-line scrollback bu
 cargo xtask mem-bench --scenario scrollback --lines 20000
 cargo xtask mem-bench --scenario tabs                  # per tab / per pane, returned on close
 cargo xtask mem-bench --scenario minimized             # visible vs minimized vs restored
+cargo xtask mem-bench --scenario windows               # per window, returned on close
 ```
 
-The `tabs` and `minimized` scenarios use `xtask bench-shell` as the shell
+The `tabs`, `minimized` and `windows` scenarios use `xtask bench-shell` as the shell
 (config under `target\mem-bench\<scenario>`) and drive it through command
 files. `tabs` opens 4 tabs and 4 panes with `bench:tab-new#n` /
 `bench:split#n` titles (unique: ConPTY drops a repeated title), waits for the
@@ -33,6 +34,11 @@ Bytes it samples the GPU memory of the process (PDH `GPU Process Memory`),
 and it checks: 0 frames while minimized, UI thread CPU < 1 %, the title
 reaches the window, the GPU memory drops by at least the back buffers and
 the restore draws within 50 ms. Design: `docs/phase-2/m02-measurement.md`.
+`windows` opens 2 windows with `bench:window-new#n` (a sample and the GPU
+memory after each), minimizes and restores the newest (`gpu_trim=0`: the
+first window is still visible, so only that surface is trimmed; restore
+< 50 ms), then closes both with `bench:window-close#n`. Design:
+`docs/phase-2/m12-windows.md`.
 
 The `scrollback` scenario points `APPDATA` at `target\mem-bench\scrollback`,
 whose `config.toml` makes `xtask emit-corpus` the shell. It measures idle
@@ -58,6 +64,8 @@ budget was exceeded.
 | Each extra tab | < 3 MB |
 | Each extra split pane | < 3 MB |
 | After closing tabs and panes | within 1 MB of idle |
+| Each extra window | < 8 MB (GPU memory per window recorded, not budgeted) |
+| After closing windows | within 1 MB of idle, `pty-*` threads back to 2 |
 | 100k scrollback lines × 120 cols | < 15 MB |
 
 - Only the terminal process counts against the budget; children are reported
@@ -72,7 +80,8 @@ budget was exceeded.
 For `scrollback`, also give the delta over idle, B/line, the line count the
 terminal reports (expect `lines - (rows - 1)`) and whether a clear returned
 the memory. For `tabs`, give the per-step deltas, per tab, per pane and the
-residue after closing. For `minimized`, give all four samples (Private, WS and GPU), the drop and
+residue after closing. For `windows`, give per window (Private and GPU),
+the residue after closing (both), the minimize line and the restore ms. For `minimized`, give all four samples (Private, WS and GPU), the drop and
 each check (frames, ticks, UI CPU, title, GPU freed vs back buffers, restore
 ms). A "restored before the scenario restored it" error means something
 else restored the window: run it again.
