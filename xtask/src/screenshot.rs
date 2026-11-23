@@ -160,9 +160,29 @@ fn sample(s: &mut String) {
     s.push_str("PS C:\\Users\\dev> git st\x1b[97;2;3matus --short\x1b[0m\x1b[12D");
 }
 
-/// Box drawing, block elements, Powerline, DEC special graphics and the
-/// underline styles, laid out to show how neighboring cells join. Fits 29
-/// rows of 128 columns (the screenshot window at line height 1.5).
+/// The family `screenshot` and `--scenario fallback` configure in
+/// `font.fallback`, for the Nerd Font icons.
+pub(crate) const NERD_FONT: &str = "Symbols Nerd Font Mono";
+
+/// Chars Hack lacks, on three lines: ♦, the vttest menu 3 control
+/// pictures (DEC special graphics `` ` `` and `b`–`e`, `h`, `i`: ◆ ␉ ␌ ␍
+/// ␊ ␤ ␋), symbols, Japanese, Chinese and Korean text, an emoji, and Nerd
+/// Font icons (Private Use Area: only a configured family has them). The
+/// glyph sample puts them beside the DEC graphics; `bench-shell`'s
+/// `fallback` prints them.
+pub(crate) const FALLBACK: [&str; 3] = [
+    "fallback  ♦  \x1b(0`bcdehi\x1b(B  ✓ ✗ ★ → ⏎",
+    "日本語のテキスト 中文文本 한국어 텍스트 😀",
+    "nerd font  \u{e0a0} \u{f115} \u{e7a8} \u{f07b}",
+];
+
+/// A CJK tab title (the glyph sample's and the fallback scenario's).
+pub(crate) const FALLBACK_TITLE: &str = "漢字タブ";
+
+/// Box drawing, block elements, Powerline, DEC special graphics, the
+/// fallback block and the underline styles, laid out to show how
+/// neighboring cells join. Fits 29 rows of 128 columns (the screenshot
+/// window at line height 1.5).
 fn glyphs(s: &mut String) {
     use std::fmt::Write;
     s.push_str("\x1b[H\x1b[2J\x1b[1mbrizna glyph sample\x1b[0m\r\n");
@@ -211,10 +231,16 @@ fn glyphs(s: &mut String) {
          \x1b[35m\u{e0b2}\x1b[30;45m 12:00 \u{e0b3} ok \x1b[36;45m\u{e0b2}\x1b[30;46m pwsh \x1b[0m   \
          \x1b[32m\u{e0b6}\x1b[30;42m round \x1b[0;32m\u{e0b4}\x1b[0m  \u{e0b7} thin \u{e0b5}\r\n",
     );
-    // DEC special graphics, with the scan lines o p q r s.
-    s.push_str("  \x1b(0lqqqqqqk   oooo pppp qqqq rrrr ssss   opqrsrqpo\x1b(B\r\n");
-    s.push_str("  \x1b(0x\x1b(B scan \x1b(0x\x1b(B   ⎺⎺⎺⎺ ⎻⎻⎻⎻ ──── ⎼⎼⎼⎼ ⎽⎽⎽⎽\r\n");
-    s.push_str("  \x1b(0mqqqqqqj\x1b(B\r\n");
+    // DEC special graphics, with the scan lines o p q r s; the fallback
+    // block beside them, from column 60.
+    let dec = [
+        "  \x1b(0lqqqqqqk   oooo pppp qqqq rrrr ssss   opqrsrqpo\x1b(B",
+        "  \x1b(0x\x1b(B scan \x1b(0x\x1b(B   ⎺⎺⎺⎺ ⎻⎻⎻⎻ ──── ⎼⎼⎼⎼ ⎽⎽⎽⎽",
+        "  \x1b(0mqqqqqqj\x1b(B",
+    ];
+    for (d, f) in dec.iter().zip(FALLBACK) {
+        let _ = write!(s, "{d}\x1b[60G{f}\r\n");
+    }
     // Underline styles: default color, indexed, RGB, inverted, dimmed, on
     // a wide char. SGR 58 goes in the colon form: conhost forwards
     // `58:5:n` and `58:2::r:g:b`, but splits `58;5;n` into other SGRs.
@@ -229,7 +255,8 @@ fn glyphs(s: &mut String) {
     ] {
         let _ = write!(s, "  {label:<9}\x1b[{sgr}m{styles}\x1b[0m  \x1b[{sgr};4:3m漢字\x1b[0m\r\n");
     }
-    s.push_str("\x1b]0;bench:sample\x07");
+    // A CJK title, for the tab.
+    let _ = write!(s, "\x1b]0;bench:sample {FALLBACK_TITLE}\x07");
     // A block cursor on a curly underline.
     s.push_str("  PS> git \x1b[4:3;58:5:1mstauts\x1b[0m\x1b[4D\x1b[2 q");
 }
@@ -250,6 +277,8 @@ pub(crate) struct Shot {
     pub prefix: &'static str,
     /// `font.line_height`, when not the default.
     pub line_height: Option<f32>,
+    /// The `font.fallback` family (`NERD_FONT` unless `--fallback`).
+    pub fallback: String,
     /// The terminal's log line that says the sample is on screen.
     pub ready: &'static str,
 }
@@ -265,7 +294,8 @@ impl Shot {
 /// do, so the terminal never reads half a file.
 pub(crate) fn write_config(dir: &Path, theme: &str, shot: &Shot) -> Result<(), String> {
     let me = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
-    let font = shot.line_height.map(|l| format!("[font]\nline_height = {l}\n\n")).unwrap_or_default();
+    let line_height = shot.line_height.map(|l| format!("line_height = {l}\n")).unwrap_or_default();
+    let font = format!("[font]\n{line_height}fallback = ['{}']\n\n", shot.fallback);
     // `theme` is a top-level key, so it goes before any table.
     let config = format!(
         "theme = '{theme}'\n\n{font}[window]\nwidth = 1400\nheight = 800\n\n[shell]\nprogram = '{}'\nargs = ['{}']\n",
@@ -280,7 +310,8 @@ pub(crate) fn write_config(dir: &Path, theme: &str, shot: &Shot) -> Result<(), S
 pub fn screenshot(args: &[String]) -> Result<bool, String> {
     let mut themes = vec!["dark", "light"];
     const SAMPLE_TITLE: &str = "bench title=bench:sample";
-    let mut shot = Shot { shell: "theme-sample", prefix: "", line_height: None, ready: SAMPLE_TITLE };
+    let mut shot =
+        Shot { shell: "theme-sample", prefix: "", line_height: None, fallback: NERD_FONT.into(), ready: SAMPLE_TITLE };
     let mut opts =
         Opts { build: true, settle: 0, exe: None, budget: None, scenario: Scenario::Idle, lines: 0 };
     let mut it = args.iter();
@@ -296,6 +327,7 @@ pub fn screenshot(args: &[String]) -> Result<bool, String> {
                 Some("ui") => (shot.shell, shot.prefix, shot.ready) = ("ui-sample", "ui-", "bench op=ui-sample"),
                 _ => return Err("--sample needs themes, glyphs or ui".into()),
             },
+            "--fallback" => shot.fallback = it.next().ok_or("--fallback needs a font family")?.clone(),
             "--line-height" => {
                 let l = it.next().and_then(|l| l.parse::<f32>().ok()).filter(|l| (1.0..=2.5).contains(l));
                 shot.line_height = Some(l.ok_or("--line-height needs a number from 1 to 2.5")?);

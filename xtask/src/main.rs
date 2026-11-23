@@ -26,6 +26,10 @@
 //!   within 50 ms), then closes both with `bench:window-close`. Reports the
 //!   cost of each window (Private Bytes, budgeted; GPU memory, recorded),
 //!   whether closing returns it and the `pty-*` threads.
+//! - `fallback`: `bench-shell` warms up with ASCII only, so nothing at idle
+//!   needs the font fallback; then its `fallback` command prints chars
+//!   Hack lacks and sets a CJK title. Reports the memory that first use
+//!   adds and checks that DirectWrite was set up only then.
 
 mod chrome;
 mod screenshot;
@@ -68,6 +72,7 @@ const SCROLLBACK_BUDGET_MB: f64 = 15.0;
 const TAB_BUDGET_MB: f64 = 3.0;
 const PANE_BUDGET_MB: f64 = 3.0;
 const WINDOW_BUDGET_MB: f64 = 8.0;
+const FALLBACK_BUDGET_MB: f64 = 2.0;
 /// Windows the windows scenario opens besides the first.
 const WINDOWS: usize = 2;
 /// Tabs and split panes the tabs scenario opens.
@@ -88,8 +93,9 @@ const USAGE: &str = "\
 usage: cargo xtask <task>
 
 tasks:
-  mem-bench [--scenario idle|scrollback|tabs|minimized|windows] [--lines <n>]
-            [--no-build] [--settle <secs>] [--exe <path>] [--budget <MB>]
+  mem-bench [--scenario idle|scrollback|tabs|minimized|windows|fallback]
+            [--lines <n>] [--no-build] [--settle <secs>] [--exe <path>]
+            [--budget <MB>]
       Launch the terminal and check its RAM against the budget.
       idle (default): 1 window, 1 tab, shell idle (< 35 MB).
       scrollback: memory added by <n> lines of scrollback (default 100000,
@@ -103,8 +109,12 @@ tasks:
       windows: 2 extra windows (< 8 MB each, GPU memory recorded), the
       newest minimized and restored (only its surface trimmed, < 50 ms),
       and whether closing them gives the memory and the threads back.
+      fallback: memory added by the first use of the font fallback (a block
+      of chars Hack lacks and a CJK title, < 2 MB), with nothing of it at
+      idle.
   screenshot [--theme dark|light] [--sample themes|glyphs|ui]
-             [--line-height <x>] [--no-build] [--exe <path>]
+             [--line-height <x>] [--fallback <family>] [--no-build]
+             [--exe <path>]
       Capture a sample in each theme (default: both, switched live through
       config.toml, plus a switch while minimized) into
       target\\screenshots\\[glyphs-|ui-]<theme>[-lh<x>]-<scale>.bmp.
@@ -126,8 +136,9 @@ tasks:
       Internal: the shells used by screenshot.
   emit-corpus <dir> <lines>
       Internal: the shell used by the scrollback scenario.
-  bench-shell <dir>
-      Internal: the shell used by the tabs, minimized and windows scenarios.
+  bench-shell <dir> [ascii]
+      Internal: the shell used by the tabs, minimized, windows and fallback
+      scenarios.
 ";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -137,6 +148,7 @@ enum Scenario {
     Tabs,
     Minimized,
     Windows,
+    Fallback,
 }
 
 struct Opts {
@@ -166,7 +178,8 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                     Some("tabs") => Scenario::Tabs,
                     Some("minimized") => Scenario::Minimized,
                     Some("windows") => Scenario::Windows,
-                    _ => return Err("--scenario needs idle, scrollback, tabs, minimized or windows".into()),
+                    Some("fallback") => Scenario::Fallback,
+                    _ => return Err("--scenario needs idle, scrollback, tabs, minimized, windows or fallback".into()),
                 }
             }
             other => return Err(format!("unknown argument: {other}")),
@@ -387,6 +400,13 @@ impl Launched {
             }
         }
         Ok(None)
+    }
+
+    /// Moves the lines received so far into the log.
+    fn drain(&mut self) {
+        while let Ok(line) = self.rx.try_recv() {
+            self.log.push(line);
+        }
     }
 
     fn first_frame_ms(&mut self) -> Result<Option<u64>, String> {
@@ -655,8 +675,21 @@ fn stream(out: &mut std::fs::File, corpus: &mut Corpus, buf: &mut String, ms: u6
 /// text and erases it. The instance buffer and the driver's upload memory
 /// then exist both at idle and after the measured step, so the steps
 /// compare like with like.
-fn warm_up(out: &mut std::fs::File, corpus: &mut Corpus, buf: &mut String) -> std::io::Result<()> {
-    fill_screen(out, corpus, buf)?;
+///
+/// With `ascii` the corpus text loses its non-ASCII chars: its CJK words
+/// would set up the font fallback before the idle sample.
+fn warm_up(out: &mut std::fs::File, corpus: &mut Corpus, buf: &mut String, ascii: bool) -> std::io::Result<()> {
+    if ascii {
+        buf.clear();
+        for _ in 0..console_rows(out) - 1 {
+            corpus.line(buf);
+        }
+        buf.retain(|c| c.is_ascii());
+        out.write_all(buf.as_bytes())?;
+        buf.clear();
+    } else {
+        fill_screen(out, corpus, buf)?;
+    }
     std::thread::sleep(Duration::from_millis(500));
     out.write_all(b"\x1b[H\x1b[2J")?;
     out.flush()
@@ -680,14 +713,20 @@ impl Commands {
     }
 }
 
-/// The shell of the tabs, minimized and windows scenarios. Every tab and pane runs
-/// it, so the first instance to create `<dir>/driver` is the driver; the
-/// others print one line and stay idle. The driver warms the renderer,
-/// then runs `<dir>/cmd.0`, `cmd.1`, ... in order: `title <name>` sets the
-/// title `bench:<name>`, `fill` prints one screen of corpus text,
-/// `stream <ms>` keeps printing screens of it for that long.
+/// The shell of the tabs, minimized, windows and fallback scenarios. Every
+/// tab and pane runs it, so the first instance to create `<dir>/driver` is
+/// the driver; the others print one line and stay idle. The driver warms
+/// the renderer (with ASCII only after `ascii`), then runs `<dir>/cmd.0`,
+/// `cmd.1`, ... in order: `title <name>` sets the title `bench:<name>`,
+/// `fill` prints one screen of corpus text, `stream <ms>` keeps printing
+/// screens of it for that long, `fallback` prints the fallback block and
+/// sets the title `bench:fallback <CJK>`.
 fn bench_shell(args: &[String]) -> Result<(), String> {
-    let [dir] = args else { return Err("bench-shell needs <dir>".into()) };
+    let (dir, ascii) = match args {
+        [dir] => (dir, false),
+        [dir, a] if a == "ascii" => (dir, true),
+        _ => return Err("bench-shell needs <dir> [ascii]".into()),
+    };
     let dir = PathBuf::from(dir);
     let mut out = open_console().map_err(|e| format!("open CONOUT$: {e}"))?;
     let io = |e: std::io::Error| format!("write: {e}");
@@ -701,7 +740,7 @@ fn bench_shell(args: &[String]) -> Result<(), String> {
     }
     let mut corpus = Corpus::new(1);
     let mut buf = String::with_capacity(16 * 1024);
-    warm_up(&mut out, &mut corpus, &mut buf).map_err(io)?;
+    warm_up(&mut out, &mut corpus, &mut buf, ascii).map_err(io)?;
     for i in 0.. {
         let path = dir.join(format!("cmd.{i}"));
         wait_for_file(&path);
@@ -716,6 +755,13 @@ fn bench_shell(args: &[String]) -> Result<(), String> {
                 stream(&mut out, &mut corpus, &mut buf, ms).map_err(io)?;
             }
             _ if cmd == "fill" => fill_screen(&mut out, &mut corpus, &mut buf).map_err(io)?,
+            _ if cmd == "fallback" => {
+                let [a, b, c] = screenshot::FALLBACK;
+                let title = screenshot::FALLBACK_TITLE;
+                out.write_all(format!("\r\n{a}\r\n{b}\r\n{c}\r\n\x1b]0;bench:fallback {title}\x07").as_bytes())
+                    .map_err(io)?;
+                out.flush().map_err(io)?;
+            }
             // Ten reverse-video cells (filled with the foreground) at row 2,
             // column 3: `chrome-check` reads their color.
             _ if cmd == "block" => {
@@ -1295,6 +1341,50 @@ fn bench_windows(o: &Opts) -> Result<bool, String> {
     Ok(window_ok && returned && minimize_ok && restore_ok && threads_ok)
 }
 
+fn bench_fallback(o: &Opts) -> Result<bool, String> {
+    let exe = terminal_exe(o)?;
+    let extra = format!("[font]\nfallback = ['{}']\n\n", screenshot::NERD_FONT);
+    let dir = bench_setup("fallback", "bench-shell", &["ascii".into()], &extra)?;
+    let mut cmds = Commands { dir: dir.clone(), next: 0 };
+    let mut t = Launched::spawn(&exe, &[("APPDATA", &dir)])?;
+    let first_frame = t.first_frame_ms()?;
+    std::thread::sleep(Duration::from_secs(o.settle));
+    let idle = sample(t.pid);
+    t.drain();
+    const READY: &str = "font: fallback ready in ";
+    let early = t.log.iter().any(|l| l.starts_with(READY));
+
+    cmds.send("fallback")?;
+    let seen = t.wait_line("bench title=bench:fallback ", Duration::from_secs(30))?;
+    // Set up when the first frame with the block draws.
+    let ready = if early { None } else { t.wait_line(READY, Duration::from_secs(10))? };
+    let used = sample_stable(t.pid, Duration::from_secs(30));
+    let (kids, log) = t.finish();
+
+    let name = exe_name(&exe);
+    println!("mem-bench: fallback, first use (settle {} s)", o.settle);
+    print_header();
+    print_mem(&format!("{name} idle"), idle, "");
+    print_mem(&format!("{name} after the fallback block"), used, "");
+    print_children(&kids);
+    print_first_frame(first_frame);
+    print_log(&log);
+    let verdict = |ok: bool| if ok { "PASS" } else { "FAIL" };
+    let title_ok = seen.as_deref().is_some_and(|rest| rest.starts_with(screenshot::FALLBACK_TITLE));
+    println!("  CJK title {:?} reached the tab: {}", seen.unwrap_or_default(), verdict(title_ok));
+    let ready_ok = !early && ready.is_some();
+    match (&ready, early) {
+        (_, true) => println!("  DirectWrite was set up before the idle sample: FAIL"),
+        (Some(ms), _) => println!("  DirectWrite set up on first use, in {}: PASS", ms.trim()),
+        (None, _) => println!("  DirectWrite set-up not logged: FAIL"),
+    }
+    let budget = o.budget.unwrap_or(FALLBACK_BUDGET_MB);
+    let added = mb(used.private) - mb(idle.private);
+    let ok = added < budget;
+    println!("  first use private delta {added:+.2} MB, budget {budget:.0} MB: {}", verdict(ok));
+    Ok(ok && ready_ok && title_ok)
+}
+
 /// The shell of the scrollback scenario: draws and erases one screen of
 /// corpus text (warming the renderer for the idle sample), waits for
 /// `<dir>/start`, prints
@@ -1310,7 +1400,7 @@ fn emit_corpus(args: &[String]) -> Result<(), String> {
 
     let mut corpus = Corpus::new(1);
     let mut buf = String::with_capacity(128 * 1024);
-    warm_up(&mut out, &mut corpus, &mut buf).map_err(io)?;
+    warm_up(&mut out, &mut corpus, &mut buf, false).map_err(io)?;
 
     wait_for_file(&dir.join("start"));
     for i in 0..lines {
@@ -1341,6 +1431,7 @@ fn main() -> ExitCode {
             Scenario::Tabs => bench_tabs(&o),
             Scenario::Minimized => bench_minimized(&o),
             Scenario::Windows => bench_windows(&o),
+            Scenario::Fallback => bench_fallback(&o),
         }),
         Some("emit-corpus") => emit_corpus(&args[1..]).map(|()| true),
         Some("bench-shell") => bench_shell(&args[1..]).map(|()| true),
