@@ -38,7 +38,7 @@ once done, its results.
 | 11 | [Scrollbar overlay](m11-scrollbar.md) | Done 2026-11-23 |
 | 12 | [Multiple windows](m12-windows.md) | Done 2026-11-23 |
 | 13 | [Font fallback](m13-font-fallback.md) | Done 2026-11-23 |
-| 14 | [Gate round](m14-gate.md) | Proposed |
+| 14 | [Gate round](m14-gate.md) | In progress |
 
 ## Keybindings
 
