@@ -1,6 +1,6 @@
 # Phase 2 — Window, tabs and themes
 
-Proposal, 2026-11-18. Scope, budget and the other phases are in the
+Done 2026-11-23. Scope, budget and the other phases are in the
 [roadmap](../ROADMAP.md).
 
 Own dark theme (default) and a light one, custom title bar, tabs (drag to
@@ -38,7 +38,7 @@ once done, its results.
 | 11 | [Scrollbar overlay](m11-scrollbar.md) | Done 2026-11-23 |
 | 12 | [Multiple windows](m12-windows.md) | Done 2026-11-23 |
 | 13 | [Font fallback](m13-font-fallback.md) | Done 2026-11-23 |
-| 14 | [Gate round](m14-gate.md) | In progress |
+| 14 | [Gate round](m14-gate.md) | Done 2026-11-23 |
 
 ## Keybindings
 
@@ -59,13 +59,13 @@ Letters match the logical key; digits match the physical key.
 
 ## Budget
 
-The roadmap budget stays. Proposed additions:
+The roadmap budget stays. Additions (now in the roadmap):
 
 | Scenario | Target |
 |---|---|
-| Each extra split pane | < 3 MB (as a tab) |
-| Each extra window | < 8 MB (measured 0.4 MB private; its surface, ~18 MB of GPU memory, is outside Private Bytes) |
-| First use of font fallback | < 2 MB private (measured 0.45 MB) |
+| Each extra split pane | < 3 MB (as a tab; measured 0.20–0.21 MB) |
+| Each extra window | < 8 MB (measured 0.35–0.37 MB private; its surface, ~18 MB of GPU memory, is outside Private Bytes) |
+| First use of font fallback | < 2 MB private (measured 0.46 MB) |
 
 ## Gate criteria
 
@@ -91,4 +91,4 @@ The roadmap budget stays. Proposed additions:
 - `cargo test --workspace` and `cargo clippy --workspace --all-targets`
   clean.
 
-The gate round is [milestone 14](m14-gate.md).
+Results of the gate round: [milestone 14](m14-gate.md).

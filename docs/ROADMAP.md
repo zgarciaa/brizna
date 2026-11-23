@@ -12,9 +12,10 @@ and each tab's shell are reported separately (every Windows terminal needs them)
 | Scenario | Target | Reference |
 |---|---|---|
 | 1 window, 1 tab, idle | **< 35 MB** | Windows Terminal: ~60–90 MB |
-| Each extra tab (empty scrollback) | **< 3 MB** | |
-| Each extra split pane (proposed, Phase 2) | **< 3 MB** | |
-| Each extra window (Phase 2) | **< 8 MB** | measured 0.4 MB private (+18 MB of GPU memory, outside Private Bytes) |
+| Each extra tab (empty scrollback) | **< 3 MB** | measured 0.25–0.28 MB (Phase 2) |
+| Each extra split pane | **< 3 MB** | measured 0.20–0.21 MB (Phase 2) |
+| Each extra window | **< 8 MB** | measured 0.35–0.37 MB private (+18.4 MB of GPU memory, outside Private Bytes) |
+| First use of the font fallback | **< 2 MB** | measured 0.46 MB |
 | 100k scrollback lines × 120 cols (typical text) | **< 15 MB** | `alacritty_terminal` would use ~290 MB (24 B/cell) |
 | After closing tabs or `clear` | memory **is returned** | |
 
@@ -82,7 +83,9 @@ and each tab's shell are reported separately (every Windows terminal needs them)
 - **Phase 2 — Window, tabs and themes:** own dark (default) and light
   themes, custom title bar, tabs with drag-reorder, splits, multiple windows,
   SDF primitives, procedural box drawing, font fallback, scrollbar overlay,
-  freeing hidden-tab and minimized resources. Proposal:
+  freeing hidden-tab and minimized resources. *Gate: idle still < 35 MB
+  with the title bar and tab bar; each extra tab or pane < 3 MB; memory
+  comes back when they close.* Design and results:
   [phase-2/](phase-2/README.md).
 - **Phase 3 — Blocks + input editor:** injected shell integration (pwsh and
   bash/zsh for WSL) emitting OSC 133/OSC 7, `BlockList`, block cards, input
@@ -136,6 +139,24 @@ residue analysis: [phase-1/](phase-1/README.md).
 | Memory after `clear` | **0.4–0.6 MB** above idle — **PASS** |
 | 0 allocations per frame | **PASS** with the `alloc-count` feature |
 
+### Phase 2 — done (2026-11-23)
+
+Design, per-milestone measurements and the gate round:
+[phase-2/](phase-2/README.md) ([milestone 14](phase-2/m14-gate.md)).
+
+| Criterion | Result |
+|---|---|
+| Idle with the title bar and tab bar | **9.3 MB** private — < 35 MB **PASS** |
+| First frame | **101–141 ms** in 20 launches at 125 % — < 150 ms **PASS** |
+| Each extra tab / pane | **0.25–0.28 / 0.20–0.21 MB**, 0.3–0.5 MB above idle after closing, `pty-*` threads back to 2 — < 3 MB **PASS** |
+| Each extra window | **0.35–0.37 MB** private (+18.4 MB of GPU memory), returned on close — < 8 MB **PASS** |
+| First use of the font fallback | **+0.46 MB** — < 2 MB **PASS** |
+| 100k-line scrollback | **+9.4 MB**, 0.6 MB above idle after `clear` — < 15 MB **PASS** |
+| Minimized | 19.6 MB of GPU memory freed, 0 frames while minimized or cloaked — **PASS** |
+| 0 allocations per frame | 3 tabs, 2 splits, hover, thumb drag through cold pages — **PASS** |
+| Hidden tab under output | 0 frames, 0 % UI thread CPU — **PASS** |
+| Window and rendering checklists | **PASS** at 100, 125 and 150 %, both themes, vttest menu 3 |
+
 ### Known risks
 
 - **100k-line scrollback budget (< 15 MB).** That is ~150 B per line, i.e.
@@ -146,4 +167,8 @@ residue analysis: [phase-1/](phase-1/README.md).
   in milestone 6.
 - First-frame time sits at the budget edge; candidates: create the device
   before the window (adapter + device don't need an HWND), defer atlas
-  creation until the first glyph.
+  creation until the first glyph. *Mitigated (2026-11-23):* the device is
+  created on a thread from process start (Phase 2,
+  [milestone 14](phase-2/m14-gate.md)), ~12 ms off the mean; 101–141 ms
+  since. Device creation is still most of the startup and moves with the
+  driver's state.
