@@ -37,7 +37,7 @@ once done, its results.
 | 10 | [Splits](m10-splits.md) | Done 2026-11-21 |
 | 11 | [Scrollbar overlay](m11-scrollbar.md) | Done 2026-11-23 |
 | 12 | [Multiple windows](m12-windows.md) | Done 2026-11-23 |
-| 13 | [Font fallback](m13-font-fallback.md) | Proposed |
+| 13 | [Font fallback](m13-font-fallback.md) | Done 2026-11-23 |
 | 14 | [Gate round](m14-gate.md) | Proposed |
 
 ## Keybindings
@@ -65,7 +65,7 @@ The roadmap budget stays. Proposed additions:
 |---|---|
 | Each extra split pane | < 3 MB (as a tab) |
 | Each extra window | < 8 MB (measured 0.4 MB private; its surface, ~18 MB of GPU memory, is outside Private Bytes) |
-| First use of font fallback | < 2 MB private |
+| First use of font fallback | < 2 MB private (measured 0.45 MB) |
 
 ## Gate criteria
 

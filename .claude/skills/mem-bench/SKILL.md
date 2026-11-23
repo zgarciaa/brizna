@@ -20,6 +20,7 @@ cargo xtask mem-bench --scenario scrollback --lines 20000
 cargo xtask mem-bench --scenario tabs                  # per tab / per pane, returned on close
 cargo xtask mem-bench --scenario minimized             # visible vs minimized vs restored
 cargo xtask mem-bench --scenario windows               # per window, returned on close
+cargo xtask mem-bench --scenario fallback              # first use of the font fallback
 ```
 
 The `tabs`, `minimized` and `windows` scenarios use `xtask bench-shell` as the shell
@@ -39,6 +40,14 @@ memory after each), minimizes and restores the newest (`gpu_trim=0`: the
 first window is still visible, so only that surface is trimmed; restore
 < 50 ms), then closes both with `bench:window-close#n`. Design:
 `docs/phase-2/m12-windows.md`.
+`fallback` runs `bench-shell <dir> ascii` (its warm-up drops the corpus's
+CJK words, which would need the fallback), samples idle, then the shell
+prints chars Hack lacks and sets a CJK title (`bench:fallback 漢字タブ`).
+It checks that the app logs `font: fallback ready` only after the idle
+sample, that the title arrives and that the first use adds < 2 MB. Design:
+`docs/phase-2/m13-font-fallback.md`. Since the corpus has CJK words, the
+`tabs`, `minimized` and `windows` scenarios set the fallback up during
+their warm-up, so it is in their idle sample (not in their deltas).
 
 The `scrollback` scenario points `APPDATA` at `target\mem-bench\scrollback`,
 whose `config.toml` makes `xtask emit-corpus` the shell. It measures idle
@@ -65,6 +74,7 @@ budget was exceeded.
 | Each extra split pane | < 3 MB |
 | After closing tabs and panes | within 1 MB of idle |
 | Each extra window | < 8 MB (GPU memory per window recorded, not budgeted) |
+| First use of the font fallback | < 2 MB, and DirectWrite not set up at idle |
 | After closing windows | within 1 MB of idle, `pty-*` threads back to 2 |
 | 100k scrollback lines × 120 cols | < 15 MB |
 
