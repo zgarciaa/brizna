@@ -7,10 +7,15 @@
 //! The faces are parsed once; each window draws with a font set (`FontId`):
 //! the sizes for its scale and their metrics. Windows at the same scale
 //! share a set.
+//!
+//! A char Hack lacks goes to the fallback faces (`fallback.rs`), and is
+//! fitted into its one or two cells (`fit_scale`, `place`).
 
-use swash::scale::{Render, ScaleContext, Source, image::Image};
-use swash::zeno::{Format, Placement};
+use crate::fallback::Fallback;
 use swash::FontRef;
+use swash::scale::{Render, ScaleContext, Source, image::Image};
+use swash::zeno::Format;
+use unicode_width::UnicodeWidthChar;
 
 static HACK: [&[u8]; 4] = [
     include_bytes!("../../../assets/fonts/Hack-Regular.ttf"),
@@ -37,8 +42,8 @@ pub const ELLIPSIS: char = '\u{2026}';
 pub const MAX_SETS: usize = 4;
 
 /// UI text geometry in physical px. Hack is monospaced, so every char is
-/// one `advance`; a line box is `height` tall with its baseline at
-/// `baseline` from the top.
+/// one `advance` (a wide char two, see `cols`); a line box is `height` tall
+/// with its baseline at `baseline` from the top.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UiMetrics {
     pub advance: u32,
@@ -46,12 +51,76 @@ pub struct UiMetrics {
     pub baseline: u32,
 }
 
+/// Advances a char takes in UI text: 2 for a wide char (by
+/// `unicode-width`, as the terminal's wcwidth), else 1.
+pub fn cols(c: char) -> usize {
+    c.width().unwrap_or(1).clamp(1, 2)
+}
+
 /// How much of `s` fits in `max_cols` advances: `(chars, ellipsis)`. All of
-/// its chars if they fit, else the first `max_cols - 1` and an ellipsis.
-/// Control chars are skipped and do not count.
+/// its chars if they fit, else as many as fit in `max_cols - 1` and an
+/// ellipsis. Wide chars take two advances; control chars are skipped and
+/// do not count.
 pub fn fit(s: &str, max_cols: usize) -> (usize, bool) {
-    let n = s.chars().filter(|c| !c.is_control()).count();
-    if n <= max_cols { (n, false) } else { (max_cols.saturating_sub(1), max_cols > 0) }
+    let chars = || s.chars().filter(|c| !c.is_control());
+    if chars().map(cols).sum::<usize>() <= max_cols {
+        return (chars().count(), false);
+    }
+    if max_cols == 0 {
+        return (0, false);
+    }
+    let mut used = 0;
+    let n = chars().take_while(|&c| {
+        used += cols(c);
+        used < max_cols
+    });
+    (n.count(), true)
+}
+
+/// Where a fallback glyph goes: `width` px across (its cells), `height`
+/// tall, the baseline `baseline` px from the top.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Slot {
+    pub width: u32,
+    pub height: u32,
+    pub baseline: u32,
+}
+
+/// The size factor that fits a glyph into `slot`: 1 when its advance and
+/// its `w`×`h` ink box fit, else the largest ratio by which one is over.
+pub fn fit_scale(advance: f32, w: u32, h: u32, slot: Slot) -> f32 {
+    let (sw, sh) = (slot.width as f32, slot.height as f32);
+    let mut s = 1.0f32;
+    if advance > sw {
+        s = s.min(sw / advance);
+    }
+    if w as f32 > sw {
+        s = s.min(sw / w as f32);
+    }
+    if h as f32 > sh {
+        s = s.min(sh / h as f32);
+    }
+    s
+}
+
+/// Where a `w`×`h` glyph whose ink starts `top` px above the baseline goes
+/// in `slot`: `(left, top)`, `left` from the slot's left edge and `top`
+/// above its baseline. Centered across; on the baseline, moved up or down
+/// only as far as needed to stay inside.
+pub fn place(w: u32, h: u32, top: i32, slot: Slot) -> (i32, i32) {
+    let left = (slot.width as i32 - w as i32).max(0) / 2;
+    let y = (slot.baseline as i32 - top).clamp(0, (slot.height as i32 - h as i32).max(0));
+    (left, slot.baseline as i32 - y)
+}
+
+/// A rasterized glyph: `w`×`h` px, `left` px right of the pen and `top` px
+/// above the baseline. Its mask is `Text::mask`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Raster {
+    pub w: u32,
+    pub h: u32,
+    pub left: i32,
+    pub top: i32,
 }
 
 /// Cell geometry in physical px (all relative to the cell's top-left).
@@ -106,6 +175,8 @@ pub struct Text {
     ctx: ScaleContext,
     image: Image,
     sets: [Option<FontSet>; MAX_SETS],
+    /// For the chars Hack lacks; DirectWrite is set up on the first one.
+    fallback: Fallback,
 }
 
 impl Default for Text {
@@ -117,7 +188,23 @@ impl Default for Text {
 impl Text {
     pub fn new() -> Self {
         let fonts = HACK.map(|data| FontRef::from_index(data, 0).expect("embedded Hack font is valid"));
-        Self { fonts, ctx: ScaleContext::new(), image: Image::new(), sets: [None; MAX_SETS] }
+        Self { fonts, ctx: ScaleContext::new(), image: Image::new(), sets: [None; MAX_SETS], fallback: Fallback::new(&[]) }
+    }
+
+    /// The families asked before the system fallback (`font.fallback`).
+    /// Returns `true` if they changed: the fallback state starts over, and
+    /// the caller must drop the glyphs it cached.
+    pub fn set_fallback(&mut self, families: &[String]) -> bool {
+        if self.fallback.names() == families {
+            return false;
+        }
+        self.fallback = Fallback::new(families);
+        true
+    }
+
+    /// Whether a char has needed the fallback (DirectWrite is loaded).
+    pub fn fallback_active(&self) -> bool {
+        self.fallback.active()
     }
 
     /// The set for these sizes (`px` the terminal font, `ui_px` the UI
@@ -185,29 +272,90 @@ impl Text {
         self.set(id).ui_metrics
     }
 
-    /// Rasterizes `ch` at set `id`'s sizes into an 8-bit alpha mask, at the
-    /// UI size for the `UI_*` ids. Falls back to the regular face if the
-    /// styled one lacks the glyph; uses `.notdef` when no face has it
-    /// (DirectWrite fallback comes later). The returned slice is only valid
-    /// until the next call.
-    pub fn rasterize(&mut self, id: FontId, font: u8, ch: char) -> Option<(Placement, &[u8])> {
-        let style = font as usize & 3;
-        let mut face = self.fonts[style];
+    /// Rasterizes `ch` at set `id`'s sizes into an 8-bit alpha mask
+    /// (`mask`), at the UI size for the `UI_*` ids. The first face with the
+    /// char draws it: the styled Hack face, Hack Regular, then the fallback
+    /// faces, whose glyph is fitted into `span` cells (UI advances); none
+    /// draws Hack's `.notdef`.
+    pub fn rasterize(&mut self, id: FontId, font: u8, ch: char, span: u32) -> Option<Raster> {
+        let style = font & 3;
+        let ui = (UI_REGULAR..SPRITE).contains(&font);
+        let set = *self.set(id);
+        let px = if ui { set.ui_px } else { set.px };
+        let mut face = self.fonts[style as usize];
         let mut gid = face.charmap().map(ch);
-        if gid == 0 && style != REGULAR as usize {
+        if gid == 0 && style != REGULAR {
             face = self.fonts[0];
             gid = face.charmap().map(ch);
         }
-        let set = self.set(id);
-        let px = if (UI_REGULAR..SPRITE).contains(&font) { set.ui_px } else { set.px };
-        let mut scaler = self.ctx.builder(face).size(px).hint(true).build();
-        self.image.clear();
-        let ok = Render::new(&[Source::Outline]).format(Format::Alpha).render_into(&mut scaler, gid, &mut self.image);
-        if !ok {
-            return None;
+        if gid == 0 {
+            let span = span.clamp(1, 2);
+            let slot = if ui {
+                let m = set.ui_metrics;
+                Slot { width: m.advance * span, height: m.height, baseline: m.baseline }
+            } else {
+                let m = set.metrics;
+                Slot { width: m.width * span, height: m.height, baseline: m.baseline }
+            };
+            let Self { fallback, ctx, image, .. } = self;
+            if let Some(r) = rasterize_fallback(fallback, ctx, image, ch, style, px, slot) {
+                return Some(r);
+            }
         }
-        Some((self.image.placement, &self.image.data))
+        render(&mut self.ctx, &mut self.image, face, gid, px)
     }
+
+    /// The mask of the last `rasterize`: `w * h` bytes, row-major.
+    pub fn mask(&self) -> &[u8] {
+        &self.image.data
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fallback_mut(&mut self) -> &mut Fallback {
+        &mut self.fallback
+    }
+}
+
+fn render(ctx: &mut ScaleContext, image: &mut Image, face: FontRef<'_>, gid: u16, px: f32) -> Option<Raster> {
+    let mut scaler = ctx.builder(face).size(px).hint(true).build();
+    image.clear();
+    let ok = Render::new(&[Source::Outline]).format(Format::Alpha).render_into(&mut scaler, gid, image);
+    let p = image.placement;
+    ok.then_some(Raster { w: p.width, h: p.height, left: p.left, top: p.top })
+}
+
+/// Rasterizes `ch` with the fallback face that has it, at `px` or smaller
+/// so that it fits `slot`, placed in it. `None` if no face has it.
+fn rasterize_fallback(
+    fallback: &mut Fallback,
+    ctx: &mut ScaleContext,
+    image: &mut Image,
+    ch: char,
+    style: u8,
+    px: f32,
+    slot: Slot,
+) -> Option<Raster> {
+    let id = fallback.face_for(ch, style)?;
+    let (data, index) = fallback.data(id)?;
+    let face = FontRef::from_index(data, index as usize)?;
+    let gid = face.charmap().map(ch);
+    if gid == 0 {
+        return None;
+    }
+    let mut size = px;
+    let mut r = render(ctx, image, face, gid, size)?;
+    // Hinting can round the smaller glyph up by a pixel: try again.
+    for _ in 0..4 {
+        let advance = face.glyph_metrics(&[]).scale(size).advance_width(gid);
+        let s = fit_scale(advance, r.w, r.h, slot);
+        if s >= 1.0 {
+            break;
+        }
+        size *= s * 0.98;
+        r = render(ctx, image, face, gid, size)?;
+    }
+    let (left, top) = place(r.w, r.h, r.top, slot);
+    Some(Raster { left, top, ..r })
 }
 
 /// Cell metrics for the embedded font, without creating a renderer (lets
@@ -264,17 +412,157 @@ mod tests {
     }
 
     #[test]
+    fn fit_counts_wide_chars_as_two() {
+        assert_eq!(cols('a'), 1);
+        assert_eq!(cols('漢'), 2);
+        assert_eq!(cols('😀'), 2);
+        // Combining marks still take an advance of their own.
+        assert_eq!(cols('\u{301}'), 1);
+        assert_eq!(fit("漢字", 4), (2, false));
+        assert_eq!(fit("漢字", 3), (1, true));
+        assert_eq!(fit("漢字", 2), (0, true));
+        assert_eq!(fit("a漢字", 4), (2, true));
+        assert_eq!(fit("ab漢", 3), (2, true));
+        assert_eq!(fit("한국어 탭", 9), (5, false));
+    }
+
+    /// The cell sizes of the sprite tests (milestone 5), with a baseline at
+    /// about 4/5 of the height.
+    const SIZES: [(u32, u32); 6] = [(8, 16), (9, 19), (10, 20), (11, 26), (13, 31), (17, 41)];
+
+    fn slot(w: u32, h: u32, span: u32) -> Slot {
+        Slot { width: w * span, height: h, baseline: h * 4 / 5 }
+    }
+
+    /// Asserts that a `w`×`h` glyph at `(left, top)` stays inside `s` and
+    /// is centered across it.
+    fn assert_inside(w: u32, h: u32, (left, top): (i32, i32), s: Slot) {
+        let y = s.baseline as i32 - top;
+        assert!(left >= 0 && left + w as i32 <= s.width as i32, "{w}x{h} at x {left} in {s:?}");
+        assert!(y >= 0 && y + h as i32 <= s.height as i32, "{w}x{h} at y {y} in {s:?}");
+        assert!((2 * left + w as i32 - s.width as i32).abs() <= 1, "{w}x{h} at x {left} not centered in {s:?}");
+    }
+
+    #[test]
+    fn fallback_glyphs_fit_their_cells() {
+        for (w, h) in SIZES {
+            let (one, two) = (slot(w, h, 1), slot(w, h, 2));
+            // A narrow glyph that fits is not scaled, and is centered on
+            // the baseline.
+            let ink = (w - 2, h / 2);
+            assert_eq!(fit_scale(w as f32, ink.0, ink.1, one), 1.0);
+            let at = place(ink.0, ink.1, ink.1 as i32, one);
+            assert_eq!(at.1, ink.1 as i32, "moved off the baseline");
+            assert_inside(ink.0, ink.1, at, one);
+            // A CJK glyph: an advance of 1.7 cells and an ink box of 1.5
+            // fit two cells unscaled, one only scaled down.
+            let (adv, ink_w, ink_h) = (1.7 * w as f32, w * 3 / 2, h * 3 / 4);
+            assert_eq!(fit_scale(adv, ink_w, ink_h, two), 1.0);
+            assert_inside(ink_w, ink_h, place(ink_w, ink_h, ink_h as i32 * 7 / 8, two), two);
+            let s = fit_scale(adv, ink_w, ink_h, one);
+            assert!((s - w as f32 / adv).abs() < 1e-6, "{s}");
+            let (sw, sh) = ((ink_w as f32 * s) as u32, (ink_h as f32 * s) as u32);
+            assert_inside(sw, sh, place(sw, sh, sh as i32, one), one);
+            // Taller than the cell: scaled by the height.
+            let s = fit_scale(w as f32, w, h + h / 2, one);
+            assert!((s - h as f32 / (h + h / 2) as f32).abs() < 1e-6, "{s}");
+            // A glyph that fits but sits too high or too low is moved
+            // inside, never past the cell.
+            for top in [-(h as i32), 0, h as i32 / 2, 2 * h as i32] {
+                assert_inside(w, h / 2, place(w, h / 2, top, one), one);
+            }
+            assert_inside(2 * w, h, place(2 * w, h, h as i32, two), two);
+        }
+    }
+
+    /// Asserts that the last fallback raster is inside its cells (`span` of
+    /// set `id`) and centered across them.
+    fn assert_raster_inside(t: &Text, id: FontId, r: Raster, span: u32) {
+        let m = t.metrics(id);
+        assert!(r.w > 0 && r.h > 0, "empty raster");
+        assert_eq!(t.mask().len(), (r.w * r.h) as usize);
+        assert_inside(r.w, r.h, (r.left, r.top), Slot { width: m.width * span, height: m.height, baseline: m.baseline });
+    }
+
+    #[test]
+    fn fallback_chars_draw_in_their_cells() {
+        let mut t = Text::new();
+        assert!(!t.fallback_active(), "DirectWrite set up before any char needed it");
+        // Hack's own glyphs never reach the fallback.
+        let (f, _) = t.acquire(17.0, 1.2, 13.0);
+        t.rasterize(f, REGULAR, 'A', 1).unwrap();
+        t.rasterize(f, BOLD, '─', 1).unwrap();
+        assert!(!t.fallback_active());
+        for px in [13.0, 15.0, 17.0, 21.25, 25.5, 34.0] {
+            let (id, _) = t.acquire(px, 1.2, 13.0);
+            let m = t.metrics(id);
+            // Hiragana, wide: unscaled, so taller than in one cell.
+            let wide = t.rasterize(id, REGULAR, 'あ', 2).unwrap();
+            assert_raster_inside(&t, id, wide, 2);
+            assert!(wide.h as f32 >= 0.6 * px, "{px} px: あ {wide:?} was scaled");
+            let narrow = t.rasterize(id, REGULAR, 'あ', 1).unwrap();
+            assert_raster_inside(&t, id, narrow, 1);
+            assert!(narrow.h < wide.h && narrow.w <= m.width, "{px} px: {narrow:?} vs {wide:?}");
+            // Korean, the control pictures and an emoji (as a mask).
+            for (ch, span) in [('한', 2), ('\u{2409}', 1), ('\u{2424}', 1), ('😀', 2)] {
+                let r = t.rasterize(id, REGULAR, ch, span).unwrap_or_else(|| panic!("{ch:?} not rasterized"));
+                assert_raster_inside(&t, id, r, span);
+                assert!(t.mask().iter().any(|&a| a > 128), "{px} px: {ch:?} has no ink");
+            }
+            // Bold asks for the bold face; it still fits.
+            let r = t.rasterize(id, BOLD, 'あ', 2).unwrap();
+            assert_raster_inside(&t, id, r, 2);
+            t.release(id);
+        }
+        assert!(t.fallback_active());
+        // UI text: placed in its own advances.
+        let p = t.rasterize(f, UI_REGULAR, '漢', 2).unwrap();
+        let um = t.ui_metrics(f);
+        let s = Slot { width: um.advance * 2, height: um.height, baseline: um.baseline };
+        assert_inside(p.w, p.h, (p.left, p.top), s);
+    }
+
+    #[test]
+    fn changing_the_fallback_families_starts_over() {
+        let (mut t, f) = text();
+        assert!(!t.set_fallback(&[]));
+        t.rasterize(f, REGULAR, 'あ', 2).unwrap();
+        assert!(t.fallback_active());
+        assert!(!t.set_fallback(&[]), "same families");
+        let names = ["No Such Family 1234".to_string()];
+        assert!(t.set_fallback(&names));
+        assert!(!t.fallback_active(), "the new state is created on the next miss");
+        assert!(!t.set_fallback(&names));
+        // A family that is not installed is skipped.
+        t.rasterize(f, REGULAR, 'あ', 2).unwrap();
+        assert!(t.fallback_active());
+    }
+
+    #[test]
+    fn a_char_nobody_has_draws_notdef_and_is_looked_up_once() {
+        let (mut t, f) = text();
+        let a = t.rasterize(f, REGULAR, '\u{f115}', 1).unwrap();
+        let notdef = t.mask().to_vec();
+        let n = t.fallback_mut().lookups();
+        assert_eq!(n, 1);
+        let b = t.rasterize(f, REGULAR, '\u{f115}', 1).unwrap();
+        assert_eq!((a, &notdef[..]), (b, t.mask()));
+        assert_eq!(t.fallback_mut().lookups(), n);
+        assert!(a.w > 0 && a.h > 0, "Hack's .notdef is a box");
+    }
+
+    #[test]
     fn ui_text_has_its_own_size() {
         let (mut t, f) = text();
         let um = t.ui_metrics(f);
         assert!((7..=9).contains(&um.advance), "{um:?}");
         assert!((14..=17).contains(&um.height) && um.baseline < um.height, "{um:?}");
-        let term_h = t.rasterize(f, REGULAR, 'H').unwrap().0.height;
-        let ui_h = t.rasterize(f, UI_REGULAR, 'H').unwrap().0.height;
+        let term_h = t.rasterize(f, REGULAR, 'H', 1).unwrap().h;
+        let ui_h = t.rasterize(f, UI_REGULAR, 'H', 1).unwrap().h;
         assert!(ui_h < term_h, "UI {ui_h} vs terminal {term_h}");
-        let (p, _) = t.rasterize(f, UI_REGULAR, ELLIPSIS).unwrap();
-        assert!(p.width > 0 && p.height > 0, "Hack has no ellipsis");
-        assert!(t.rasterize(f, UI_BOLD, 'a').is_some());
+        let p = t.rasterize(f, UI_REGULAR, ELLIPSIS, 1).unwrap();
+        assert!(p.w > 0 && p.h > 0, "Hack has no ellipsis");
+        assert!(t.rasterize(f, UI_BOLD, 'a', 1).is_some());
     }
 
     #[test]
@@ -289,12 +577,12 @@ mod tests {
     #[test]
     fn rasterizes_ascii_and_box_drawing() {
         let (mut t, f) = text();
-        let (p, data) = t.rasterize(f, REGULAR, 'A').unwrap();
-        assert!(p.width > 0 && p.height > 0);
-        assert_eq!(data.len(), (p.width * p.height) as usize);
-        assert!(t.rasterize(f, BOLD, '─').is_some());
-        let (p, _) = t.rasterize(f, REGULAR, ' ').unwrap();
-        assert_eq!(p.width * p.height, 0);
+        let p = t.rasterize(f, REGULAR, 'A', 1).unwrap();
+        assert!(p.w > 0 && p.h > 0);
+        assert_eq!(t.mask().len(), (p.w * p.h) as usize);
+        assert!(t.rasterize(f, BOLD, '─', 1).is_some());
+        let p = t.rasterize(f, REGULAR, ' ', 1).unwrap();
+        assert_eq!(p.w * p.h, 0);
     }
 
     #[test]
@@ -307,8 +595,8 @@ mod tests {
         assert_ne!(a, b);
         assert!(t.metrics(b).height > t.metrics(a).height);
         assert!(t.ui_metrics(b).advance > t.ui_metrics(a).advance);
-        let ha = t.rasterize(a, REGULAR, 'H').unwrap().0.height;
-        let hb = t.rasterize(b, REGULAR, 'H').unwrap().0.height;
+        let ha = t.rasterize(a, REGULAR, 'H', 1).unwrap().h;
+        let hb = t.rasterize(b, REGULAR, 'H', 1).unwrap().h;
         assert!(hb > ha, "{hb} vs {ha}");
         // A line height of its own is another set.
         assert_eq!(t.acquire(17.0, 1.5, 13.0).1, Acquired::New);

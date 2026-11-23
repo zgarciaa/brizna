@@ -8,6 +8,7 @@
 
 mod atlas;
 pub mod d3d11;
+mod fallback;
 mod scene;
 mod sprite;
 pub mod text;
@@ -152,6 +153,11 @@ pub trait Renderer {
     /// its cached glyphs (their atlas space comes back at the next atlas
     /// reset or `trim`).
     fn release_font(&mut self, id: FontId);
+    /// The font families asked, in order, for a char Hack lacks before the
+    /// system fallback (`font.fallback`). A change drops every cached
+    /// glyph; the same list is a no-op. Nothing is loaded until a char
+    /// needs it.
+    fn set_fallback(&mut self, families: &[String]);
     fn cell_metrics(&self, id: FontId) -> CellMetrics;
     fn ui_metrics(&self, id: FontId) -> UiMetrics;
     /// New backbuffer size in physical px. Zero sizes are ignored.

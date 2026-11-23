@@ -8,13 +8,19 @@ publish.workspace = true
 [dependencies]
 swash.workspace = true
 etagere.workspace = true
+unicode-width.workspace = true
+windows-core.workspace = true
 
 [dependencies.windows]
 workspace = true
 features = [
   "Win32_Foundation",
+  "Win32_Globalization",
   "Win32_Graphics_Direct3D",
   "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_DirectWrite",
   "Win32_Graphics_Dxgi",
   "Win32_Graphics_Dxgi_Common",
+  "Win32_Security",
+  "Win32_System_Memory",
 ]

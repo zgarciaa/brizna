@@ -380,8 +380,9 @@ impl D3D11Gpu {
     }
 
     /// Looks up a glyph of font set `set`, rasterizing (or drawing, for
-    /// `text::SPRITE`) and uploading it on a miss.
-    fn glyph(&mut self, ch: u32, font: u8, set: FontId) -> std::result::Result<GlyphEntry, Build> {
+    /// `text::SPRITE`) and uploading it on a miss. `span` is the cells (UI
+    /// advances) a fallback glyph is fitted into.
+    fn glyph(&mut self, ch: u32, font: u8, set: FontId, span: u32) -> std::result::Result<GlyphEntry, Build> {
         let si = set.index();
         if let Some(e) = self.cache.get(ch, font, si) {
             return Ok(e);
@@ -393,7 +394,7 @@ impl D3D11Gpu {
         let placed = if font == text::SPRITE {
             sprite::draw(ch, &m, &mut self.sprite_buf).map(|s| (s.w, s.h, 0, m.baseline as i32 - s.y as i32))
         } else {
-            self.text.rasterize(set, font, c).map(|(p, _)| (p.width, p.height, p.left, p.top))
+            self.text.rasterize(set, font, c, span).map(|r| (r.w, r.h, r.left, r.top))
         };
         let Some((w, h, left, top)) = placed.filter(|&(w, h, ..)| w > 0 && h > 0) else {
             let empty = GlyphEntry::default();
@@ -410,13 +411,8 @@ impl D3D11Gpu {
                 }
             }
         };
-        // Re-borrow the bitmap: `grow_atlas` doesn't touch `text`, but the
-        // borrow checker can't see through the loop above.
-        let data = if font == text::SPRITE {
-            &self.sprite_buf[..]
-        } else {
-            self.text.rasterize(set, font, c).expect("rasterized above").1
-        };
+        // `grow_atlas` touches neither mask.
+        let data = if font == text::SPRITE { &self.sprite_buf[..] } else { self.text.mask() };
         let dst = D3D11_BOX { left: x as u32, top: y as u32, front: 0, right: x as u32 + w, bottom: y as u32 + h, back: 1 };
         unsafe {
             self.ctx.UpdateSubresource(&self.atlas_tex, 0, Some(&dst), data.as_ptr().cast(), w, 0);
@@ -495,11 +491,15 @@ impl D3D11Gpu {
                     let font = if bold { text::UI_BOLD } else { text::UI_REGULAR };
                     let (x, baseline) = (x.round(), y.round() + um.baseline as f32);
                     let chars = s.chars().filter(|c| !c.is_control()).take(n).chain(ellipsis.then_some(text::ELLIPSIS));
-                    for (i, c) in chars.enumerate() {
-                        let g = self.glyph(c as u32, font, scene.font)?;
+                    let mut col = 0;
+                    for c in chars {
+                        let span = text::cols(c) as u32;
+                        let g = self.glyph(c as u32, font, scene.font, span)?;
+                        let pen = x + (col * um.advance) as f32;
+                        col += span;
                         if g.w > 0 {
                             self.instances.push(Instance {
-                                pos: [x + (i as u32 * um.advance) as f32 + g.left as f32, baseline - g.top as f32],
+                                pos: [pen + g.left as f32, baseline - g.top as f32],
                                 size: [g.w as f32, g.h as f32],
                                 uv: [g.x as f32, g.y as f32],
                                 color,
@@ -590,7 +590,7 @@ impl D3D11Gpu {
                         (false, true) => text::ITALIC,
                         (true, true) => text::BOLD_ITALIC,
                     };
-                    let g = self.glyph(cell.ch, font, set)?;
+                    let g = self.glyph(cell.ch, font, set, span as u32)?;
                     if g.w > 0 {
                         self.instances.push(Instance {
                             pos: [x + g.left as f32, y + m.baseline as f32 - g.top as f32],
@@ -627,7 +627,7 @@ impl D3D11Gpu {
                     _ => Some(sprite::DASHED),
                 };
                 if let Some(code) = styled {
-                    let g = self.glyph(code, text::SPRITE, set)?;
+                    let g = self.glyph(code, text::SPRITE, set, 1)?;
                     // One sprite per cell, so a wide char gets two.
                     for i in 0..span as usize {
                         if g.w > 0 {
@@ -780,6 +780,13 @@ impl Renderer for D3D11Gpu {
     fn release_font(&mut self, id: FontId) {
         if self.text.release(id) {
             self.cache.remove_set(id.index());
+        }
+    }
+
+    fn set_fallback(&mut self, families: &[String]) {
+        if self.text.set_fallback(families) {
+            // Glyphs another family drew must be looked up again.
+            self.cache.clear();
         }
     }
 
@@ -1279,5 +1286,68 @@ mod tests {
         assert!(!gpu.cache.stale());
         let a3 = a.draw(&mut gpu, &scene_a, std::iter::once(&frame));
         assert!(a1.0 == a3.0, "redrawn after the trim");
+    }
+
+    /// Columns with ink (red > 128) in an image.
+    fn ink_cols(img: &Image) -> std::ops::Range<u32> {
+        let has = |x: u32| (0..H).any(|y| img.red(x, y) > 128);
+        let first = (0..W).find(|&x| has(x)).unwrap_or(0);
+        let last = (0..W).rev().find(|&x| has(x)).map_or(0, |x| x + 1);
+        first..last
+    }
+
+    #[test]
+    fn a_wide_fallback_glyph_fills_its_two_cells_and_stays_cached() {
+        let mut gpu = warp();
+        let m = gpu.cell_metrics(FontId::default());
+        let mut frame = pane(Rect::new(0.0, 0.0, W as f32, H as f32), 4, 1, BLACK, BLACK);
+        // 'あ' in cells 1–2, as `brizna-term` stores a wide char.
+        frame.cells[1] = FrameCell { ch: 'あ' as u32, fg: WHITE, bg: BLACK, flags: cell_flags::WIDE, ..Default::default() };
+        frame.cells[2].flags = cell_flags::SPACER;
+        let scene = Scene { clear: BLACK, ..Default::default() };
+        let first = draw(&mut gpu, &scene, std::iter::once(&frame));
+        // Inside its two cells, and wider than one.
+        let ink = ink_cols(&first);
+        assert!(ink.start >= m.width && ink.end <= 3 * m.width, "ink {ink:?}, cells {}..{}", m.width, 3 * m.width);
+        assert!(ink.len() as u32 > m.width, "ink {ink:?} fits one {} px cell", m.width);
+        assert!(ink_rows(&first) as f32 > 0.6 * 17.0);
+        // Its file unmapped: the glyph is in the atlas and draws the same,
+        // with no new lookup and nothing mapped again.
+        let lookups = gpu.text.fallback_mut().lookups();
+        gpu.text.fallback_mut().unmap_all();
+        let again = draw(&mut gpu, &scene, std::iter::once(&frame));
+        assert!(first.0 == again.0, "the frame changed");
+        assert_eq!(gpu.text.fallback_mut().lookups(), lookups);
+        assert_eq!(gpu.text.fallback_mut().mapped(), 0);
+        // A new fallback list drops the cached glyphs; the same list keeps them.
+        gpu.set_fallback(&[]);
+        assert!(gpu.cache.get('あ' as u32, text::REGULAR, 0).is_some());
+        gpu.set_fallback(&["No Such Family 1234".into()]);
+        assert!(gpu.cache.get('あ' as u32, text::REGULAR, 0).is_none());
+        let redrawn = draw(&mut gpu, &scene, std::iter::once(&frame));
+        assert!(first.0 == redrawn.0, "redrawn with the new list");
+    }
+
+    #[test]
+    fn a_wide_ui_char_takes_two_advances() {
+        let mut gpu = warp();
+        let um = gpu.ui_metrics(FontId::default());
+        let mut scene = Scene { clear: BLACK, ..Default::default() };
+        // "漢a": the 'a' starts two advances in.
+        let p = scene.text("漢a", 0.0, 0.0, W as f32, WHITE, false);
+        scene.over.push(p);
+        let img = draw(&mut gpu, &scene, std::iter::empty());
+        let ink = ink_cols(&img);
+        assert!(ink.end > 2 * um.advance && ink.end <= 3 * um.advance + 1, "ink {ink:?}, advance {}", um.advance);
+        // The CJK glyph's ink reaches past the first advance.
+        let a_only = {
+            let mut s = Scene { clear: BLACK, ..Default::default() };
+            let p = s.text("  a", 0.0, 0.0, W as f32, WHITE, false);
+            s.over.push(p);
+            draw(&mut gpu, &s, std::iter::empty())
+        };
+        let a = ink_cols(&a_only);
+        assert_eq!(a.end, ink.end, "the 'a' moved");
+        assert!(ink.start < um.advance && (um.advance..a.start).any(|x| (0..H).any(|y| img.red(x, y) > 128)));
     }
 }
