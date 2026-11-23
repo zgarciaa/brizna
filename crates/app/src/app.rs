@@ -9,6 +9,7 @@ use crate::input::{Mods, encode_key, encode_paste, encode_win32, is_modifier};
 use crate::keymap::{self, Action as KeyAction};
 use crate::mouse::{self, Action, Button};
 use crate::panes::{self, Dir, Metrics, NodeIdx};
+use crate::scrollbar::{self, ScrollInfo};
 use crate::session::Session;
 use crate::snapshot;
 use crate::system_theme;
@@ -69,6 +70,8 @@ enum BenchOp {
     Cloak,
     Uncloak,
     UiSample,
+    ScrollPage,
+    ScrollEnd,
 }
 
 impl BenchOp {
@@ -86,6 +89,8 @@ impl BenchOp {
             "cloak" => Self::Cloak,
             "uncloak" => Self::Uncloak,
             "ui-sample" => Self::UiSample,
+            "scroll-page" => Self::ScrollPage,
+            "scroll-end" => Self::ScrollEnd,
             _ => return None,
         })
     }
@@ -100,6 +105,8 @@ impl BenchOp {
             Self::Cloak => "cloak",
             Self::Uncloak => "uncloak",
             Self::UiSample => "ui-sample",
+            Self::ScrollPage => "scroll-page",
+            Self::ScrollEnd => "scroll-end",
         }
     }
 }
@@ -415,6 +422,17 @@ fn log_panes(t: usize, tab: &Tab, m: &Metrics) {
     let _ = writeln!(e);
 }
 
+/// `chrome-check` reads a pane's thumb from this line, logged when it
+/// appears, moves or goes: `thumb=<x>,<y>,<w>,<h>` (physical px) or
+/// `thumb=none`.
+fn log_thumb(t: usize, id: PaneId, s: ScrollInfo, thumb: Option<Rect>) {
+    let (id, o, l) = (id.0, s.offset, s.len);
+    match thumb {
+        Some(r) => eprintln!("bench op=scrollbar tab={t} pane={id} offset={o} len={l} thumb={},{},{},{}", r.x, r.y, r.w, r.h),
+        None => eprintln!("bench op=scrollbar tab={t} pane={id} offset={o} len={l} thumb=none"),
+    }
+}
+
 /// The window border takes the theme's `divider` (Windows 11).
 fn set_border(window: &Window, t: &Theme) {
     let d = t.divider;
@@ -457,6 +475,11 @@ struct Mouse {
     last_pane: Option<PaneId>,
     /// A left press on a divider, held: the split it resizes.
     divider: Option<NodeIdx>,
+    /// A left press on a scrollbar's thumb, held: its pane and the
+    /// pointer's distance to the thumb's top.
+    thumb: Option<(PaneId, f32)>,
+    /// The pane whose scrollbar hit zone the pointer is in.
+    scrollbar_hover: Option<PaneId>,
     /// Scroll not applied yet, in lines (fractions from touchpads).
     wheel: f64,
     /// A press on the tab strip that acts on its release over the same
@@ -485,14 +508,22 @@ struct TabDrag {
 
 impl Mouse {
     /// Ends what the pointer is dragging in a pane (a selection, reported
-    /// buttons, a divider), as when the pane goes away or loses the
-    /// pointer. A held reported button gets no release, as on a focus loss.
+    /// buttons, a divider, a thumb), as when the pane goes away or loses
+    /// the pointer. A held reported button gets no release, as on a focus
+    /// loss.
     fn end_pane_drag(&mut self) {
         self.selecting = false;
         self.reported = 0;
         self.next_autoscroll = None;
         self.pane = None;
         self.divider = None;
+        self.thumb = None;
+    }
+
+    /// The pointer is on pane `id`'s scrollbar: hovering its zone or
+    /// holding its thumb.
+    fn on_scrollbar(&self, id: PaneId) -> bool {
+        self.scrollbar_hover == Some(id) || self.thumb.is_some_and(|(p, _)| p == id)
     }
 
     /// A drag that started in the pane keeps the pointer until its release.
@@ -690,16 +721,7 @@ impl App {
             log_layout(&layout);
         }
         window.set_title(&program);
-        let pane = Pane {
-            id,
-            session,
-            frame,
-            cols,
-            rows,
-            title: String::new(),
-            program,
-            mouse_mode: MouseMode::Off,
-        };
+        let pane = Pane::new(id, session, frame, (cols, rows), program);
         self.run = Some(Running {
             window,
             hwnd,
@@ -742,6 +764,7 @@ impl App {
     fn draw_frame(&mut self, el: &ActiveEventLoop) {
         let Some(run) = self.run.as_mut() else { return };
         let t = run.active;
+        let now = Instant::now();
         for p in 0..run.tabs[t].panes.len() {
             let tab = &mut run.tabs[t];
             let focused = tab.focus == tab.panes[p].id;
@@ -750,6 +773,13 @@ impl App {
             let outbox = {
                 let mut term = pane.session.term.lock();
                 pane.mouse_mode = term.modes().mouse;
+                let scroll =
+                    ScrollInfo { offset: term.display_offset(), len: term.scrollback_len(), alt: term.is_alt_screen() };
+                // Whatever moved the view, the thumb shows for a while.
+                if scroll.offset != pane.scroll.offset {
+                    pane.scroll_until = Some(now + scrollbar::SHOW_FOR);
+                }
+                pane.scroll = scroll;
                 let cursor = self.cfg.cursor.shape;
                 snapshot::update(&mut pane.frame, &mut term, self.theme, cursor, self.focused && focused);
                 term.clear_damage();
@@ -783,6 +813,20 @@ impl App {
             for p in tab.panes.iter().filter(|p| p.id != tab.focus) {
                 run.scene.over.push(Prim::Rect { rect: p.frame.rect, color: self.theme.pane_dim.0 });
             }
+        }
+        // Scrollbar thumbs, over the dims.
+        let radius = scrollbar::radius(run.scale);
+        for p in &mut run.tabs[t].panes {
+            let shown = scrollbar::shown(p.scroll, p.scroll_until, now, self.mouse.on_scrollbar(p.id));
+            let thumb = shown.then(|| scrollbar::thumb(scrollbar::track(p.frame.rect, run.scale), p.rows, p.scroll, run.scale));
+            if let Some(rect) = thumb {
+                let fill = self.theme.scrollbar.0;
+                run.scene.over.push(Prim::Rounded { rect, radius, fill, border: 0, border_width: 0.0 });
+            }
+            if self.bench && thumb != p.thumb {
+                log_thumb(t, p.id, p.scroll, thumb);
+            }
+            p.thumb = thumb;
         }
         if run.ui_sample {
             let (m, um) = (run.gpu.cell_metrics(), run.gpu.ui_metrics());
@@ -917,6 +961,31 @@ impl App {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
+    }
+
+    /// The thumbs' timeouts in the drawn tab: one that passed is cleared, and
+    /// the frame that removes its thumb requested (unless something else
+    /// keeps it). Returns the next one. A hidden window drops them: it
+    /// repaints everything when shown.
+    fn scrollbar_deadline(&mut self) -> Option<Instant> {
+        let run = self.run.as_mut()?;
+        let visible = run.visibility == Visibility::Visible;
+        let now = Instant::now();
+        let (mut next, mut redraw) = (None::<Instant>, false);
+        let t = run.active;
+        for p in &mut run.tabs[t].panes {
+            let Some(until) = p.scroll_until else { continue };
+            if visible && now < until {
+                next = Some(next.map_or(until, |n| n.min(until)));
+                continue;
+            }
+            p.scroll_until = None;
+            redraw |= visible && p.thumb.is_some() && !scrollbar::shown(p.scroll, None, now, self.mouse.on_scrollbar(p.id));
+        }
+        if redraw {
+            run.window.request_redraw();
+        }
+        next
     }
 
     /// Minimized: frees the frame, the decode cache and the renderer's
@@ -1158,9 +1227,7 @@ impl App {
             }
         };
         let frame = Frame { padding: [m.pad, m.pad], rect, ..Default::default() };
-        let title = String::new();
-        let mouse_mode = MouseMode::Off;
-        run.tabs.push(Tab::new(Pane { id, session, frame, cols, rows, title, program, mouse_mode }));
+        run.tabs.push(Tab::new(Pane::new(id, session, frame, (cols, rows), program)));
         if self.bench {
             log_panes(run.tabs.len() - 1, &run.tabs[run.tabs.len() - 1], &m);
         }
@@ -1218,8 +1285,7 @@ impl App {
             }
         };
         let frame = Frame { padding: [m.pad, m.pad], rect, ..Default::default() };
-        let (title, mouse_mode) = (String::new(), MouseMode::Off);
-        run.tabs[t].panes.push(Pane { id, session, frame, cols, rows, title, program, mouse_mode });
+        run.tabs[t].panes.push(Pane::new(id, session, frame, (cols, rows), program));
         if bench {
             log_panes(t, &run.tabs[t], &m);
             eprintln!("bench op=split panes={} spawn_ms={spawn_ms} dir={dir_name}", run.pane_count());
@@ -1284,8 +1350,9 @@ impl App {
     fn show_active(&mut self) {
         // A tab drag never continues past a switch (its index may change).
         self.mouse.tab_drag = None;
-        // A drag never continues in another pane.
+        // A drag never continues in another pane, nor a hover.
         self.mouse.end_pane_drag();
+        self.mouse.scrollbar_hover = None;
         let Some(run) = self.run.as_mut() else { return };
         let size = run.window.inner_size();
         run.layout_chrome(size, self.bench, true);
@@ -1326,8 +1393,11 @@ impl App {
         if t == run.active {
             // Node indices moved, and the pane dragging may be gone.
             self.mouse.divider = None;
-            if self.mouse.pane == Some(id) {
+            if self.mouse.pane == Some(id) || self.mouse.thumb.is_some_and(|(p, _)| p == id) {
                 self.mouse.end_pane_drag();
+            }
+            if self.mouse.scrollbar_hover == Some(id) {
+                self.mouse.scrollbar_hover = None;
             }
         }
         run.lay_out_tab(t, &self.cfg, self.bench);
@@ -1522,6 +1592,23 @@ impl App {
                 run.ui_sample = true;
                 run.window.request_redraw();
             }
+            // The focused pane one page back (Shift+PageUp), or to the
+            // bottom; acked with the offset.
+            BenchOp::ScrollPage | BenchOp::ScrollEnd => {
+                let Some(run) = self.run.as_ref() else { return };
+                let pane = run.pane();
+                let mut term = pane.session.term.lock();
+                if op == BenchOp::ScrollPage {
+                    term.scroll_display(pane.rows as isize - 1);
+                } else {
+                    term.scroll_to_bottom();
+                }
+                let (offset, len) = (term.display_offset(), term.scrollback_len());
+                drop(term);
+                run.window.request_redraw();
+                eprintln!("bench op={} pane={} offset={offset} len={len} rows={}", op.name(), pane.id.0, pane.rows);
+                return;
+            }
         }
         let Some(run) = self.run.as_ref() else { return };
         eprintln!("bench op={} panes={} active={}", op.name(), run.pane_count(), run.active);
@@ -1677,6 +1764,113 @@ impl App {
             tab.tree.set_ratio(node, d.ratio);
         }
         if changed && run.visibility == Visibility::Visible {
+            run.window.request_redraw();
+        }
+    }
+
+    /// The active tab's pane whose scrollbar hit zone is under the pointer;
+    /// none over the bar or a divider's zone (dividers win).
+    fn scrollbar_zone(&self) -> Option<PaneId> {
+        let run = self.run.as_ref()?;
+        if self.in_bar() || self.divider_under().is_some() {
+            return None;
+        }
+        let (x, y) = (self.mouse.pos.x, self.mouse.pos.y);
+        let pane = run.tabs[run.active].get(run.pane_at(x, y)?)?;
+        scrollbar::in_zone(pane.frame.rect, run.scale, x as f32, y as f32).then_some(pane.id)
+    }
+
+    /// The pointer entered or left a scrollbar's hit zone: a thumb shows or
+    /// goes, if its pane has one to show.
+    fn set_scrollbar_hover(&mut self, h: Option<PaneId>) {
+        if self.mouse.scrollbar_hover == h {
+            return;
+        }
+        let old = std::mem::replace(&mut self.mouse.scrollbar_hover, h);
+        if self.bench {
+            match h {
+                Some(id) => eprintln!("bench op=scrollbar-hover pane={}", id.0),
+                None => eprintln!("bench op=scrollbar-hover pane=none"),
+            }
+        }
+        let Some(run) = self.run.as_ref() else { return };
+        let tab = &run.tabs[run.active];
+        let can_show = [old, h].into_iter().flatten().filter_map(|id| tab.get(id)).any(|p| !p.scroll.alt && p.scroll.len > 0);
+        if can_show && run.visibility == Visibility::Visible {
+            run.window.request_redraw();
+        }
+    }
+
+    /// What a press at the pointer is on, if it is in a scrollbar's hit
+    /// zone and that pane's thumb can show (hovering the zone shows it).
+    fn scrollbar_hit(&self) -> Option<(PaneId, scrollbar::Hit)> {
+        let id = self.scrollbar_zone()?;
+        let run = self.run.as_ref()?;
+        let p = run.tabs[run.active].get(id)?;
+        if p.scroll.alt || p.scroll.len == 0 {
+            return None;
+        }
+        let thumb = scrollbar::thumb(scrollbar::track(p.frame.rect, run.scale), p.rows, p.scroll, run.scale);
+        Some((id, scrollbar::hit(thumb, self.mouse.pos.y as f32)))
+    }
+
+    /// A left press in pane `id`'s scrollbar: the thumb is held, or the view
+    /// moves one page (`rows − 1`, as Shift+PageUp and PageDown) toward the
+    /// press.
+    fn scrollbar_press(&mut self, id: PaneId, hit: scrollbar::Hit) {
+        let Some(run) = self.run.as_ref() else { return };
+        let Some(p) = run.tabs[run.active].get(id) else { return };
+        let page = p.rows as isize - 1;
+        match hit {
+            scrollbar::Hit::Thumb { grab } => {
+                self.mouse.thumb = Some((id, grab));
+                if self.bench {
+                    eprintln!("bench op=thumb state=press pane={}", id.0);
+                }
+            }
+            scrollbar::Hit::Above => p.session.term.lock().scroll_display(page),
+            scrollbar::Hit::Below => p.session.term.lock().scroll_display(-page),
+        }
+        run.window.request_redraw();
+    }
+
+    /// The pointer moved while a thumb is held: the thumb's top follows it
+    /// (the grab kept), converted back into an offset that the view scrolls
+    /// to. `Term` does not change otherwise.
+    fn thumb_moved(&mut self) {
+        let Some((id, grab)) = self.mouse.thumb else { return };
+        let Some(run) = self.run.as_ref() else { return };
+        let Some(p) = run.tabs[run.active].get(id) else {
+            self.mouse.thumb = None;
+            return;
+        };
+        let track = scrollbar::track(p.frame.rect, run.scale);
+        let mut term = p.session.term.lock();
+        let len = term.scrollback_len();
+        let h = scrollbar::thumb_h(track, p.rows, len, run.scale);
+        let Some(to) = scrollbar::offset_at(track, h, self.mouse.pos.y as f32 - grab, len) else { return };
+        let from = term.display_offset();
+        if to != from {
+            term.scroll_display(to as isize - from as isize);
+            drop(term);
+            if run.visibility == Visibility::Visible {
+                run.window.request_redraw();
+            }
+        }
+    }
+
+    /// The left button released over a held thumb.
+    fn end_thumb_drag(&mut self) {
+        self.mouse.thumb = None;
+        if self.bench {
+            eprintln!("bench op=thumb state=release");
+        }
+        // The pointer may have left the zone while held.
+        let zone = self.scrollbar_zone();
+        self.set_scrollbar_hover(zone);
+        if let Some(run) = self.run.as_ref()
+            && run.visibility == Visibility::Visible
+        {
             run.window.request_redraw();
         }
     }
@@ -1944,10 +2138,16 @@ impl App {
             return;
         }
         // So does a held divider; its ratio is applied as it moves, so there
-        // is nothing to cancel.
+        // is nothing to cancel. And a held thumb, for the same reason.
         if self.mouse.divider.is_some() {
             if (state, button) == (ElementState::Released, MouseButton::Left) {
                 self.end_divider_drag();
+            }
+            return;
+        }
+        if self.mouse.thumb.is_some() {
+            if (state, button) == (ElementState::Released, MouseButton::Left) {
+                self.end_thumb_drag();
             }
             return;
         }
@@ -1969,6 +2169,15 @@ impl App {
                 }
                 if let Some(run) = self.run.as_ref() {
                     run.window.request_redraw();
+                }
+                return;
+            }
+            // Then a scrollbar's hit zone, before the selection and the
+            // mouse reports; only the left button acts there, and the focus
+            // stays (as with the wheel).
+            if let Some((id, hit)) = self.scrollbar_hit() {
+                if button == MouseButton::Left {
+                    self.scrollbar_press(id, hit);
                 }
                 return;
             }
@@ -2078,6 +2287,10 @@ impl App {
             self.divider_moved();
             return;
         }
+        if self.mouse.thumb.is_some() {
+            self.thumb_moved();
+            return;
+        }
         if !self.mouse.dragging() {
             if self.run.as_ref().is_some_and(|r| !r.chrome.layout.get().in_strip(pos.x as f32, pos.y as f32)) {
                 self.unfreeze_tabs();
@@ -2091,6 +2304,8 @@ impl App {
             if let Some(run) = self.run.as_mut() {
                 run.set_cursor_icon(icon, self.bench);
             }
+            let zone = self.scrollbar_zone();
+            self.set_scrollbar_hover(zone);
             if in_bar {
                 return;
             }
@@ -2276,6 +2491,7 @@ impl ApplicationHandler<UserEvent> for App {
             // (`HTCAPTION` is outside the client area for `TrackMouseEvent`).
             WindowEvent::CursorLeft { .. } => {
                 self.set_tab_hover(TabHover::default());
+                self.set_scrollbar_hover(None);
                 // Not a resize cursor when it comes back over a pane.
                 if self.mouse.divider.is_none()
                     && let Some(run) = self.run.as_mut()
@@ -2300,10 +2516,7 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
         let drag = self.autoscroll().or_else(|| self.strip_autoscroll());
-        let deadline = match (drag, self.hidden_deadline()) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+        let deadline = [drag, self.hidden_deadline(), self.scrollbar_deadline()].into_iter().flatten().min();
         el.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 

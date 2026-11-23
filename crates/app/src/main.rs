@@ -13,6 +13,7 @@ mod input;
 mod keymap;
 mod mouse;
 mod panes;
+mod scrollbar;
 mod session;
 mod snapshot;
 mod system_theme;

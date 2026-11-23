@@ -2,9 +2,11 @@
 //! out (`panes::PaneTree`).
 
 use crate::panes::{self, Divider, Metrics, PaneTree};
+use crate::scrollbar::ScrollInfo;
 use crate::session::Session;
 use brizna_render::{Frame, Rect};
 use brizna_term::MouseMode;
+use std::time::Instant;
 
 /// Identifies a pane in `UserEvent`s for the life of the process; never
 /// reused, so an event from a closed pane finds nothing.
@@ -26,9 +28,34 @@ pub struct Pane {
     /// The mouse mode its terminal had at the last frame that drew it, so
     /// pointer motion nothing reports skips the lock.
     pub mouse_mode: MouseMode,
+    /// Its terminal's scroll state at the last frame that drew it.
+    pub scroll: ScrollInfo,
+    /// The thumb shows until then: the offset changed less than
+    /// `scrollbar::SHOW_FOR` before.
+    pub scroll_until: Option<Instant>,
+    /// The thumb the last frame drew, if any.
+    pub thumb: Option<Rect>,
 }
 
 impl Pane {
+    /// A pane for a new session, drawn into `frame` at a grid of
+    /// `cols`×`rows`.
+    pub fn new(id: PaneId, session: Session, frame: Frame, (cols, rows): (usize, usize), program: String) -> Self {
+        Self {
+            id,
+            session,
+            frame,
+            cols,
+            rows,
+            title: String::new(),
+            program,
+            mouse_mode: MouseMode::Off,
+            scroll: ScrollInfo::default(),
+            scroll_until: None,
+            thumb: None,
+        }
+    }
+
     /// Releases what a pane that is not drawn does not need: its frame and
     /// the terminal's decode cache. The next snapshot refills every row
     /// (showing the pane marks it dirty).
@@ -36,6 +63,8 @@ impl Pane {
         // `Frame::resize(0, 0)` would keep the capacity.
         self.frame.cells = Vec::new();
         (self.frame.cols, self.frame.rows) = (0, 0);
+        // Not drawn: no thumb to take away later.
+        (self.scroll_until, self.thumb) = (None, None);
         self.session.term.lock().release_caches();
     }
 }
