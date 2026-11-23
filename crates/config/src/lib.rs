@@ -40,6 +40,9 @@ pub struct FontConfig {
     pub size: f32,
     /// Line height relative to the font size.
     pub line_height: f32,
+    /// Font families asked, in order, for a char Hack lacks, before the
+    /// system fallback (e.g. a Nerd Font for its Private Use Area icons).
+    pub fallback: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -97,7 +100,7 @@ pub enum GpuPreference {
 
 impl Default for FontConfig {
     fn default() -> Self {
-        Self { size: 17.0, line_height: 1.2 }
+        Self { size: 17.0, line_height: 1.2, fallback: Vec::new() }
     }
 }
 
@@ -175,6 +178,17 @@ mod tests {
         assert_eq!(c.font.line_height, 1.2);
         assert_eq!(c.shell.program.as_deref(), Some("wsl.exe"));
         assert_eq!(c.shell.args, ["-d", "Ubuntu"]);
+    }
+
+    #[test]
+    fn font_fallback() {
+        assert!(parse("").unwrap().font.fallback.is_empty());
+        let c = parse("[font]\nfallback = [\"Symbols Nerd Font Mono\", \"Segoe UI Symbol\"]\n").unwrap();
+        assert_eq!(c.font.fallback, ["Symbols Nerd Font Mono", "Segoe UI Symbol"]);
+        assert_eq!(c.font.size, 17.0);
+        assert!(parse("[font]\nfallback = []\n").unwrap().font.fallback.is_empty());
+        assert!(parse("[font]\nfallback = \"Symbols Nerd Font Mono\"\n").is_err());
+        assert!(parse("[font]\nfallback = [1, 2]\n").is_err());
     }
 
     #[test]
