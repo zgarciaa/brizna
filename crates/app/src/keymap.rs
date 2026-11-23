@@ -1,4 +1,4 @@
-//! The app's own keys (tabs, later splits and windows), checked before any
+//! The app's own keys (tabs, splits and windows), checked before any
 //! key is encoded for the shell. A fixed table for now; configurable
 //! keybindings come later (see `docs/phase-2/README.md`, *Keybindings*).
 //!
@@ -31,6 +31,8 @@ pub enum Action {
     SplitDown,
     /// Ctrl+Alt+arrows.
     FocusPane(Toward),
+    /// Ctrl+Shift+N: a new window with one tab.
+    NewWindow,
 }
 
 /// The action of a key press. `dragging`: a tab drag is active, so Esc
@@ -65,6 +67,9 @@ pub fn action(logical: &Key, physical: PhysicalKey, mods: Mods, dragging: bool) 
             }
             if s.eq_ignore_ascii_case("e") {
                 return Some(Action::SplitDown);
+            }
+            if s.eq_ignore_ascii_case("n") {
+                return Some(Action::NewWindow);
             }
         }
         _ => {}
@@ -122,6 +127,8 @@ mod tests {
             (ch("9"), code(KeyCode::Digit9), CTRL, Action::LastTab),
             (ch("D"), code(KeyCode::KeyD), CTRL_SHIFT, Action::SplitRight),
             (ch("e"), code(KeyCode::KeyE), CTRL_SHIFT, Action::SplitDown),
+            (ch("N"), code(KeyCode::KeyN), CTRL_SHIFT, Action::NewWindow),
+            (ch("n"), code(KeyCode::KeyN), CTRL_SHIFT, Action::NewWindow),
             (arrow(NamedKey::ArrowLeft), code(KeyCode::ArrowLeft), CTRL_ALT, Action::FocusPane(Toward::Left)),
             (arrow(NamedKey::ArrowRight), code(KeyCode::ArrowRight), CTRL_ALT, Action::FocusPane(Toward::Right)),
             (arrow(NamedKey::ArrowUp), code(KeyCode::ArrowUp), CTRL_ALT, Action::FocusPane(Toward::Up)),
@@ -171,6 +178,8 @@ mod tests {
             (ch("!"), code(KeyCode::Digit1), CTRL_SHIFT),
             // Other Ctrl+Shift letters (the clipboard keys are elsewhere).
             (ch("C"), code(KeyCode::KeyC), CTRL_SHIFT),
+            // Ctrl+N is the next history line in readline.
+            (ch("n"), code(KeyCode::KeyN), CTRL),
             // Ctrl+D is EOF, Ctrl+E end of line.
             (ch("d"), code(KeyCode::KeyD), CTRL),
             (ch("e"), code(KeyCode::KeyE), CTRL),

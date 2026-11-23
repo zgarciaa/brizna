@@ -14,7 +14,7 @@ pub mod text;
 
 pub use d3d11::{D3D11Gpu, D3D11Surface};
 pub use scene::{Prim, Rect, Scene};
-pub use text::{CellMetrics, UiMetrics};
+pub use text::{CellMetrics, FontId, UiMetrics};
 
 /// Per-cell flags in `FrameCell::flags`.
 pub mod cell_flags {
@@ -142,26 +142,36 @@ pub enum Presented {
 /// `D3D11Gpu::create_surface`).
 pub trait Renderer {
     type Surface;
-    fn cell_metrics(&self) -> CellMetrics;
-    fn ui_metrics(&self) -> UiMetrics;
-    /// New font sizes in physical px (e.g. after a DPI change): the
-    /// terminal font with its line height, and the UI text.
-    fn set_font(&mut self, px: f32, line_height: f32, ui_px: f32) -> Result<()>;
+    /// A font set for these sizes in physical px (the terminal font with
+    /// its line height, and the UI text): the existing one for equal sizes,
+    /// else a new one. At most `text::MAX_SETS` exist; past that the set
+    /// nearest in size is shared (logged). Each call takes a reference that
+    /// `release_font` gives back.
+    fn font(&mut self, px: f32, line_height: f32, ui_px: f32) -> Result<FontId>;
+    /// Gives back a reference to set `id`; the last one removes the set and
+    /// its cached glyphs (their atlas space comes back at the next atlas
+    /// reset or `trim`).
+    fn release_font(&mut self, id: FontId);
+    fn cell_metrics(&self, id: FontId) -> CellMetrics;
+    fn ui_metrics(&self, id: FontId) -> UiMetrics;
     /// New backbuffer size in physical px. Zero sizes are ignored.
     fn resize(&mut self, surface: &mut Self::Surface, width: u32, height: u32) -> Result<()>;
     /// Draws `scene.under`, then each pane clipped to its `rect`, then
-    /// `scene.over`, and presents. `panes` is walked again if the atlas
+    /// `scene.over`, all with the font set `scene.font`, and presents. `panes` is walked again if the atlas
     /// has to be reset midway.
     fn render<'f, I>(&mut self, surface: &mut Self::Surface, scene: &Scene, panes: I) -> Result<Presented>
     where
         I: Iterator<Item = &'f Frame> + Clone;
     /// Asks whether a frame would be seen now, without drawing one.
     fn probe(&mut self, surface: &mut Self::Surface) -> Result<Presented>;
+    /// Releases a closing window's surface now: its swapchain is freed
+    /// once nothing is bound to it and the context has flushed.
+    fn drop_surface(&mut self, surface: Self::Surface);
     /// Releases what a minimized window does not need: its back buffers
     /// (the swapchain shrinks to 1×1 until the next `resize`).
     fn trim_surface(&mut self, surface: &mut Self::Surface);
     /// Releases what no window needs while none is visible: the instance
-    /// buffer, an atlas grown past its initial size and the driver's
-    /// transient memory.
+    /// buffer, an atlas grown past its initial size (or holding a removed
+    /// set's glyphs) and the driver's transient memory.
     fn trim(&mut self);
 }

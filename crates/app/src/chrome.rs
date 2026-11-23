@@ -18,7 +18,7 @@
 //! `ChromeState` and draws the bar from it; the subclass writes the hovered
 //! and pressed buttons and asks for a redraw with `UserEvent::Chrome`.
 
-use crate::app::UserEvent;
+use crate::app::{UserEvent, WinKey};
 use brizna_render::{Prim, Rect, Scene, UiMetrics};
 use brizna_theme::{Rgba, Theme};
 use std::cell::Cell;
@@ -438,6 +438,8 @@ pub struct ChromeState {
     /// `TrackMouseEvent` asked for `WM_NCMOUSELEAVE`.
     tracking: Cell<bool>,
     proxy: EventLoopProxy<UserEvent>,
+    /// The window, in the events it sends.
+    key: WinKey,
 }
 
 impl ChromeState {
@@ -445,7 +447,7 @@ impl ChromeState {
         if (hover, pressed) != (self.hover.get(), self.pressed.get()) {
             self.hover.set(hover);
             self.pressed.set(pressed);
-            let _ = self.proxy.send_event(UserEvent::Chrome);
+            let _ = self.proxy.send_event(UserEvent::Chrome(self.key));
         }
     }
 
@@ -499,6 +501,7 @@ pub fn install(hwnd: HWND, proxy: EventLoopProxy<UserEvent>, width: u32, height:
         pressed: Cell::new(None),
         tracking: Cell::new(false),
         proxy,
+        key: WinKey::of(hwnd),
     });
     let data = Rc::into_raw(state.clone());
     // SAFETY: `hwnd` is a live window of this thread; `data` is released in
@@ -605,7 +608,7 @@ unsafe extern "system" fn subclass(
                 let mut p = POINT { x: x_of(lparam), y: y_of(lparam) };
                 let _ = unsafe { ScreenToClient(hwnd, &mut p) };
                 if !st.layout.get().in_strip(p.x as f32, p.y as f32) {
-                    let _ = st.proxy.send_event(UserEvent::StripLeft);
+                    let _ = st.proxy.send_event(UserEvent::StripLeft(st.key));
                 }
             }
             if (b.is_some() || frozen) && !st.tracking.get() {
@@ -629,7 +632,7 @@ unsafe extern "system" fn subclass(
             st.tracking.set(false);
             // Also sent when the pointer enters the client area.
             if st.layout.get().frozen && !cursor_in_strip(hwnd, &st.layout.get()) {
-                let _ = st.proxy.send_event(UserEvent::StripLeft);
+                let _ = st.proxy.send_event(UserEvent::StripLeft(st.key));
             }
             st.set(None, None);
             unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }

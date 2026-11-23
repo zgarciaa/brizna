@@ -3,6 +3,7 @@
 //! frame; `reset` keeps the buffers' capacity, so a steady-state frame
 //! allocates nothing.
 
+use crate::text::FontId;
 use std::ops::Range;
 
 /// A rectangle in physical px.
@@ -46,6 +47,8 @@ pub struct Scene {
     pub clear: u32,
     /// Glyph coverage contrast boost of the theme (0 = linear).
     pub text_contrast: f32,
+    /// The window's font set: its panes and UI text are drawn with it.
+    pub font: FontId,
     /// Drawn before the panes, unclipped unless a `Prim::Clip` says so
     /// (title bar, tab strip).
     pub under: Vec<Prim>,
@@ -58,9 +61,10 @@ pub struct Scene {
 
 impl Scene {
     /// Empties the scene for a new frame, keeping the capacity.
-    pub fn reset(&mut self, clear: u32, text_contrast: f32) {
+    pub fn reset(&mut self, clear: u32, text_contrast: f32, font: FontId) {
         self.clear = clear;
         self.text_contrast = text_contrast;
+        self.font = font;
         self.under.clear();
         self.over.clear();
         self.text.clear();
@@ -94,7 +98,7 @@ mod tests {
         assert_eq!(s.text_of(&ra), "tab one");
         assert_eq!(s.text_of(&rb), "two");
         let cap = s.text.capacity();
-        s.reset(1, 0.5);
+        s.reset(1, 0.5, FontId::default());
         assert!(s.over.is_empty() && s.text.is_empty());
         assert_eq!(s.text.capacity(), cap);
         assert_eq!((s.clear, s.text_contrast), (1, 0.5));

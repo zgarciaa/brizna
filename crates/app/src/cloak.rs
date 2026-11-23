@@ -6,10 +6,11 @@
 //! An out-of-context WinEvent hook on `EVENT_OBJECT_CLOAKED` /
 //! `EVENT_OBJECT_UNCLOAKED` reports the changes without polling: its
 //! callback runs from this thread's message loop and sends
-//! `UserEvent::Cloaked`. A WinEvent callback has no user data, so the hooked
-//! window and the proxy live in a thread local.
+//! `UserEvent::Cloaked` with the event's window. The hook is installed once
+//! per process, for all its windows; a WinEvent callback has no user data,
+//! so the proxy lives in a thread local.
 
-use crate::app::UserEvent;
+use crate::app::{UserEvent, WinKey};
 use std::cell::RefCell;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DWMWA_CLOAKED, DwmGetWindowAttribute, DwmSetWindowAttribute};
@@ -22,13 +23,16 @@ use windows::core::BOOL;
 use winit::event_loop::EventLoopProxy;
 
 thread_local! {
-    static WATCHED: RefCell<Option<(HWND, EventLoopProxy<UserEvent>)>> = const { RefCell::new(None) };
+    static PROXY: RefCell<Option<EventLoopProxy<UserEvent>>> = const { RefCell::new(None) };
 }
 
-/// Sends `UserEvent::Cloaked` whenever `hwnd` is cloaked or uncloaked. The
-/// hook lives as long as the process (it has one window).
-pub fn watch(hwnd: HWND, proxy: EventLoopProxy<UserEvent>) {
-    WATCHED.with(|w| *w.borrow_mut() = Some((hwnd, proxy)));
+/// Sends `UserEvent::Cloaked` whenever a window of this process is cloaked
+/// or uncloaked (the app ignores the ones it does not own). Installed once;
+/// the hook lives as long as the process.
+pub fn watch(proxy: EventLoopProxy<UserEvent>) {
+    if PROXY.with(|p| p.borrow_mut().replace(proxy).is_some()) {
+        return;
+    }
     // SAFETY: the callback is a plain function; out of context, it runs on
     // this thread.
     let hook = unsafe {
@@ -59,11 +63,9 @@ unsafe extern "system" fn on_event(
     if id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 {
         return;
     }
-    WATCHED.with(|w| {
-        if let Some((watched, proxy)) = w.borrow().as_ref()
-            && *watched == hwnd
-        {
-            let _ = proxy.send_event(UserEvent::Cloaked(event == EVENT_OBJECT_CLOAKED));
+    PROXY.with(|p| {
+        if let Some(proxy) = p.borrow().as_ref() {
+            let _ = proxy.send_event(UserEvent::Cloaked(WinKey::of(hwnd), event == EVENT_OBJECT_CLOAKED));
         }
     });
 }

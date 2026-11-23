@@ -1,8 +1,9 @@
 //! Direct3D 11 backend.
 //!
 //! `D3D11Gpu` holds what every window shares: the device, the pipeline,
-//! the R8 atlas that glyphs and procedural sprites come from (it grows on
-//! demand) and one dynamic instance buffer. `D3D11Surface` is one window's
+//! the font sets (one per scale in use), the R8 atlas that every set's
+//! glyphs and procedural sprites come from (it grows on demand) and one
+//! dynamic instance buffer. `D3D11Surface` is one window's
 //! flip-model swapchain (2 buffers, vsync).
 //!
 //! A frame is one list of 36-byte instances, in order: the scene's `under`
@@ -15,7 +16,7 @@
 use crate::atlas::{self, Alloc, GlyphCache, GlyphEntry};
 use crate::scene::{Prim, Rect, Scene};
 use crate::sprite;
-use crate::text::{self, CellMetrics, Text, UiMetrics};
+use crate::text::{self, Acquired, CellMetrics, FontId, Text, UiMetrics};
 use crate::{CursorShape, Frame, GpuPreference, Presented, RenderError, Renderer, Result, cell_flags};
 use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::{
@@ -211,22 +212,15 @@ fn segment(a: [f32; 2], b: [f32; 2], width: f32, color: u32) -> Instance {
 }
 
 impl D3D11Gpu {
-    /// Creates the device on the adapter `gpu` asks for. Font sizes are in
-    /// physical px: the terminal font with its line height, and the UI
-    /// text. No window is needed.
-    pub fn new(gpu: GpuPreference, font_px: f32, line_height: f32, ui_px: f32) -> Result<Self> {
+    /// Creates the device on the adapter `gpu` asks for, with no font set
+    /// yet (`Renderer::font`). No window is needed.
+    pub fn new(gpu: GpuPreference) -> Result<Self> {
         let adapter = pick_adapter(gpu);
         let driver = if adapter.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE };
-        Self::with_driver(adapter.as_ref(), driver, font_px, line_height, ui_px)
+        Self::with_driver(adapter.as_ref(), driver)
     }
 
-    fn with_driver(
-        adapter: Option<&IDXGIAdapter>,
-        driver: D3D_DRIVER_TYPE,
-        font_px: f32,
-        line_height: f32,
-        ui_px: f32,
-    ) -> Result<Self> {
+    fn with_driver(adapter: Option<&IDXGIAdapter>, driver: D3D_DRIVER_TYPE) -> Result<Self> {
         unsafe {
             // Single-threaded device and no driver worker threads: fewer
             // threads and less driver memory, and we only touch the device
@@ -331,7 +325,7 @@ impl D3D11Gpu {
                 atlas_tex,
                 atlas_srv,
                 cache,
-                text: Text::new(font_px, line_height, ui_px),
+                text: Text::new(),
                 sprite_buf: Vec::new(),
                 instances: Vec::new(),
                 ranges: Vec::new(),
@@ -385,24 +379,25 @@ impl D3D11Gpu {
         Ok(())
     }
 
-    /// Looks up a glyph, rasterizing (or drawing, for `text::SPRITE`) and
-    /// uploading it on a miss.
-    fn glyph(&mut self, ch: u32, font: u8) -> std::result::Result<GlyphEntry, Build> {
-        if let Some(e) = self.cache.get(ch, font) {
+    /// Looks up a glyph of font set `set`, rasterizing (or drawing, for
+    /// `text::SPRITE`) and uploading it on a miss.
+    fn glyph(&mut self, ch: u32, font: u8, set: FontId) -> std::result::Result<GlyphEntry, Build> {
+        let si = set.index();
+        if let Some(e) = self.cache.get(ch, font, si) {
             return Ok(e);
         }
         let c = char::from_u32(ch).unwrap_or('\u{fffd}');
-        let m = self.text.metrics();
+        let m = self.text.metrics(set);
         // Size and placement: `left` to the right of the pen, `top` above
         // the baseline.
         let placed = if font == text::SPRITE {
             sprite::draw(ch, &m, &mut self.sprite_buf).map(|s| (s.w, s.h, 0, m.baseline as i32 - s.y as i32))
         } else {
-            self.text.rasterize(font, c).map(|(p, _)| (p.width, p.height, p.left, p.top))
+            self.text.rasterize(set, font, c).map(|(p, _)| (p.width, p.height, p.left, p.top))
         };
         let Some((w, h, left, top)) = placed.filter(|&(w, h, ..)| w > 0 && h > 0) else {
             let empty = GlyphEntry::default();
-            self.cache.insert(ch, font, empty);
+            self.cache.insert(ch, font, si, empty);
             return Ok(empty);
         };
         let (x, y) = loop {
@@ -420,14 +415,14 @@ impl D3D11Gpu {
         let data = if font == text::SPRITE {
             &self.sprite_buf[..]
         } else {
-            self.text.rasterize(font, c).expect("rasterized above").1
+            self.text.rasterize(set, font, c).expect("rasterized above").1
         };
         let dst = D3D11_BOX { left: x as u32, top: y as u32, front: 0, right: x as u32 + w, bottom: y as u32 + h, back: 1 };
         unsafe {
             self.ctx.UpdateSubresource(&self.atlas_tex, 0, Some(&dst), data.as_ptr().cast(), w, 0);
         }
         let e = GlyphEntry { x, y, w: w as u16, h: h as u16, left: left as i16, top: top as i16 };
-        self.cache.insert(ch, font, e);
+        self.cache.insert(ch, font, si, e);
         Ok(e)
     }
 
@@ -459,7 +454,7 @@ impl D3D11Gpu {
         self.ranges.clear();
         self.push_prims(scene, &scene.under)?;
         for frame in panes {
-            self.push_pane(frame, scene.clear)?;
+            self.push_pane(frame, scene.clear, scene.font)?;
             self.end_range(Some(frame.rect));
         }
         self.push_prims(scene, &scene.over)?;
@@ -493,7 +488,7 @@ impl D3D11Gpu {
                 }),
                 Prim::Segment { a, b, width, color } => self.instances.push(segment(a, b, width, color)),
                 Prim::Text { x, y, max_width, color, bold, ref range } => {
-                    let um = self.text.ui_metrics();
+                    let um = self.text.ui_metrics(scene.font);
                     let s = scene.text_of(range);
                     let max_cols = (max_width / um.advance as f32).floor().max(0.0) as usize;
                     let (n, ellipsis) = text::fit(s, max_cols);
@@ -501,7 +496,7 @@ impl D3D11Gpu {
                     let (x, baseline) = (x.round(), y.round() + um.baseline as f32);
                     let chars = s.chars().filter(|c| !c.is_control()).take(n).chain(ellipsis.then_some(text::ELLIPSIS));
                     for (i, c) in chars.enumerate() {
-                        let g = self.glyph(c as u32, font)?;
+                        let g = self.glyph(c as u32, font, scene.font)?;
                         if g.w > 0 {
                             self.instances.push(Instance {
                                 pos: [x + (i as u32 * um.advance) as f32 + g.left as f32, baseline - g.top as f32],
@@ -520,8 +515,8 @@ impl D3D11Gpu {
         Ok(())
     }
 
-    fn push_pane(&mut self, frame: &Frame, clear: u32) -> std::result::Result<(), Build> {
-        let m = self.text.metrics();
+    fn push_pane(&mut self, frame: &Frame, clear: u32, set: FontId) -> std::result::Result<(), Build> {
+        let m = self.text.metrics(set);
         let (cw, chh) = (m.width as f32, m.height as f32);
         let px = frame.rect.x + frame.padding[0];
         let py = frame.rect.y + frame.padding[1];
@@ -595,7 +590,7 @@ impl D3D11Gpu {
                         (false, true) => text::ITALIC,
                         (true, true) => text::BOLD_ITALIC,
                     };
-                    let g = self.glyph(cell.ch, font)?;
+                    let g = self.glyph(cell.ch, font, set)?;
                     if g.w > 0 {
                         self.instances.push(Instance {
                             pos: [x + g.left as f32, y + m.baseline as f32 - g.top as f32],
@@ -632,7 +627,7 @@ impl D3D11Gpu {
                     _ => Some(sprite::DASHED),
                 };
                 if let Some(code) = styled {
-                    let g = self.glyph(code, text::SPRITE)?;
+                    let g = self.glyph(code, text::SPRITE, set)?;
                     // One sprite per cell, so a wide char gets two.
                     for i in 0..span as usize {
                         if g.w > 0 {
@@ -770,18 +765,30 @@ impl D3D11Gpu {
 impl Renderer for D3D11Gpu {
     type Surface = D3D11Surface;
 
-    fn cell_metrics(&self) -> CellMetrics {
-        self.text.metrics()
+    fn font(&mut self, px: f32, line_height: f32, ui_px: f32) -> Result<FontId> {
+        let (id, how) = self.text.acquire(px, line_height, ui_px);
+        if how == Acquired::Nearest {
+            eprintln!(
+                "font: {} sizes in use already; {px} px draws with the {} px set",
+                text::MAX_SETS,
+                self.text.px(id)
+            );
+        }
+        Ok(id)
     }
 
-    fn ui_metrics(&self) -> UiMetrics {
-        self.text.ui_metrics()
+    fn release_font(&mut self, id: FontId) {
+        if self.text.release(id) {
+            self.cache.remove_set(id.index());
+        }
     }
 
-    fn set_font(&mut self, px: f32, line_height: f32, ui_px: f32) -> Result<()> {
-        self.text.set_size(px, line_height, ui_px);
-        self.cache.clear();
-        Ok(())
+    fn cell_metrics(&self, id: FontId) -> CellMetrics {
+        self.text.metrics(id)
+    }
+
+    fn ui_metrics(&self, id: FontId) -> UiMetrics {
+        self.text.ui_metrics(id)
     }
 
     fn resize(&mut self, s: &mut D3D11Surface, width: u32, height: u32) -> Result<()> {
@@ -813,6 +820,17 @@ impl Renderer for D3D11Gpu {
     fn probe(&mut self, s: &mut D3D11Surface) -> Result<Presented> {
         // Draws nothing: only reports whether a present would be seen.
         unsafe { presented(s.swapchain()?.Present(0, DXGI_PRESENT_TEST)) }
+    }
+
+    fn drop_surface(&mut self, s: D3D11Surface) {
+        unsafe {
+            self.ctx.OMSetRenderTargets(None, None);
+            self.ctx.ClearState();
+            drop(s);
+            // Without a flush the driver keeps the back buffers until the
+            // next frame of another window, or forever.
+            self.ctx.Flush();
+        }
     }
 
     fn trim_surface(&mut self, s: &mut D3D11Surface) {
@@ -847,6 +865,10 @@ impl Renderer for D3D11Gpu {
                     }
                     Err(e) => eprintln!("trim: shrink atlas: {e}"),
                 }
+            } else if self.cache.stale() {
+                // Same size: the texture stays, the space of a removed
+                // set's glyphs comes back.
+                self.cache.reset();
             }
             self.ctx.Flush();
             if let Ok(d) = self.device.cast::<IDXGIDevice3>() {
@@ -899,30 +921,62 @@ mod tests {
         }
     }
 
+    /// A WARP device with one font set (`FontId::default()`, the one a
+    /// default `Scene` draws with).
     fn warp() -> D3D11Gpu {
-        D3D11Gpu::with_driver(None, D3D_DRIVER_TYPE_WARP, 17.0, 1.2, 13.0).expect("WARP device")
+        let mut gpu = D3D11Gpu::with_driver(None, D3D_DRIVER_TYPE_WARP).expect("WARP device");
+        let f = gpu.font(17.0, 1.2, 13.0).unwrap();
+        assert_eq!(f, FontId::default());
+        gpu
     }
 
     fn draw<'f>(gpu: &mut D3D11Gpu, scene: &Scene, panes: impl Iterator<Item = &'f Frame> + Clone) -> Image {
-        unsafe {
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: W,
-                Height: H,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
-                ..Default::default()
-            };
-            let mut tex = None;
-            gpu.device.CreateTexture2D(&desc, None, Some(&mut tex)).unwrap();
-            let tex = tex.unwrap();
-            let mut rtv = None;
-            gpu.device.CreateRenderTargetView(&tex, None, Some(&mut rtv)).unwrap();
-            gpu.draw_scene(&rtv.unwrap(), W, H, scene, panes).unwrap();
+        let t = Target::new(gpu);
+        t.draw(gpu, scene, panes)
+    }
 
+    /// An offscreen `W`x`H` render target.
+    struct Target {
+        tex: ID3D11Texture2D,
+        rtv: ID3D11RenderTargetView,
+    }
+
+    impl Target {
+        fn new(gpu: &D3D11Gpu) -> Self {
+            unsafe {
+                let desc = target_desc();
+                let mut tex = None;
+                gpu.device.CreateTexture2D(&desc, None, Some(&mut tex)).unwrap();
+                let tex = tex.unwrap();
+                let mut rtv = None;
+                gpu.device.CreateRenderTargetView(&tex, None, Some(&mut rtv)).unwrap();
+                Self { tex, rtv: rtv.unwrap() }
+            }
+        }
+
+        fn draw<'f>(&self, gpu: &mut D3D11Gpu, scene: &Scene, panes: impl Iterator<Item = &'f Frame> + Clone) -> Image {
+            gpu.draw_scene(&self.rtv, W, H, scene, panes).unwrap();
+            read_back(gpu, &self.tex)
+        }
+    }
+
+    fn target_desc() -> D3D11_TEXTURE2D_DESC {
+        D3D11_TEXTURE2D_DESC {
+            Width: W,
+            Height: H,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            ..Default::default()
+        }
+    }
+
+    fn read_back(gpu: &D3D11Gpu, tex: &ID3D11Texture2D) -> Image {
+        unsafe {
+            let desc = target_desc();
             let staging_desc = D3D11_TEXTURE2D_DESC {
                 Usage: D3D11_USAGE_STAGING,
                 BindFlags: 0,
@@ -932,7 +986,7 @@ mod tests {
             let mut staging = None;
             gpu.device.CreateTexture2D(&staging_desc, None, Some(&mut staging)).unwrap();
             let staging = staging.unwrap();
-            gpu.ctx.CopyResource(&staging, &tex);
+            gpu.ctx.CopyResource(&staging, tex);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             gpu.ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
             let mut px = Vec::with_capacity((W * H * 4) as usize);
@@ -1073,7 +1127,7 @@ mod tests {
     #[test]
     fn panes_are_clipped_to_their_rect_and_layers_are_not() {
         let mut gpu = warp();
-        let cw = gpu.cell_metrics().width;
+        let cw = gpu.cell_metrics(FontId::default()).width;
         // Red cells run past the pane's right edge at x = 32.
         let cols = (W / cw + 1) as usize;
         let left = pane(Rect::new(0.0, 0.0, 32.0, 64.0), cols, 2, BLACK, RED);
@@ -1111,7 +1165,7 @@ mod tests {
     #[test]
     fn ui_text_is_cut_at_its_width() {
         let mut gpu = warp();
-        let adv = gpu.ui_metrics().advance;
+        let adv = gpu.ui_metrics(FontId::default()).advance;
         let mut scene = scene_with(Vec::new());
         // Room for 4 advances: 3 chars and the ellipsis.
         let t = scene.text("WWWWWWWWWW", 2.0, 2.0, (4 * adv) as f32 + 0.5, WHITE, false);
@@ -1125,7 +1179,7 @@ mod tests {
         assert_eq!(ink(right + 1, W, 2, 26), 0, "nothing past the max width");
         // The 4th advance holds the ellipsis: ink only in its lower half.
         let cell4 = 2 + 3 * adv;
-        let um = gpu.ui_metrics();
+        let um = gpu.ui_metrics(FontId::default());
         assert!(ink(cell4, cell4 + adv, 2 + um.baseline - 3, 2 + um.baseline + 1) > 0);
         assert_eq!(ink(cell4, cell4 + adv, 2, 2 + um.baseline / 2), 0, "the 4th char is an ellipsis");
         // A string that fits is not cut: the 4th W reaches the top.
@@ -1175,5 +1229,55 @@ mod tests {
         assert_eq!(img.at(16, 4), BLACK);
         assert_eq!(img.at(63, 36), GREEN);
         assert_eq!(img.at(63, 56), WHITE);
+    }
+
+    /// Rows with ink (red > 128) in an image: a glyph's height.
+    fn ink_rows(img: &Image) -> u32 {
+        (0..H).filter(|&y| (0..W).any(|x| img.red(x, y) > 128)).count() as u32
+    }
+
+    #[test]
+    fn two_windows_draw_with_their_own_font_sets() {
+        let mut gpu = warp();
+        let small = FontId::default();
+        let big = gpu.font(34.0, 1.2, 26.0).unwrap();
+        assert_ne!(small, big);
+        // Equal sizes share a set.
+        assert_eq!(gpu.font(34.0, 1.2, 26.0).unwrap(), big);
+        gpu.release_font(big);
+        let (a, b) = (Target::new(&gpu), Target::new(&gpu));
+        let mut frame = pane(Rect::new(0.0, 0.0, W as f32, H as f32), 2, 1, BLACK, BLACK);
+        for c in &mut frame.cells {
+            c.ch = 'H' as u32;
+        }
+        let scene = |font| Scene { clear: BLACK, font, ..Default::default() };
+        let (scene_a, scene_b) = (scene(small), scene(big));
+        // Drawn alternately, as two windows at two scales would be.
+        let a1 = a.draw(&mut gpu, &scene_a, std::iter::once(&frame));
+        let b1 = b.draw(&mut gpu, &scene_b, std::iter::once(&frame));
+        let a2 = a.draw(&mut gpu, &scene_a, std::iter::once(&frame));
+        let b2 = b.draw(&mut gpu, &scene_b, std::iter::once(&frame));
+        // Each set's size: 'H' at 34 px is about twice as tall as at 17.
+        let (ha, hb) = (ink_rows(&a1), ink_rows(&b1));
+        assert!(ha >= 8 && hb as f32 >= 1.7 * ha as f32, "{ha} vs {hb} rows");
+        // The second draw of each is the first one: the sets did not evict
+        // each other.
+        assert!(a1.0 == a2.0, "the small set's frame changed");
+        assert!(b1.0 == b2.0, "the big set's frame changed");
+        // Both sets' glyphs are cached at once.
+        let (si, bi) = (small.index(), big.index());
+        let h_small = gpu.cache.get('H' as u32, text::REGULAR, si).expect("small 'H' cached").h;
+        let h_big = gpu.cache.get('H' as u32, text::REGULAR, bi).expect("big 'H' cached").h;
+        assert!(h_small > 0 && h_big > h_small, "{h_small} vs {h_big}");
+        // Releasing the big set removes its glyphs only, and `trim` gives
+        // their space back.
+        gpu.release_font(big);
+        assert!(gpu.cache.get('H' as u32, text::REGULAR, bi).is_none());
+        assert!(gpu.cache.get('H' as u32, text::REGULAR, si).is_some());
+        assert!(gpu.cache.stale());
+        gpu.trim();
+        assert!(!gpu.cache.stale());
+        let a3 = a.draw(&mut gpu, &scene_a, std::iter::once(&frame));
+        assert!(a1.0 == a3.0, "redrawn after the trim");
     }
 }

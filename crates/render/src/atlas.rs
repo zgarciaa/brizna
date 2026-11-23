@@ -1,6 +1,10 @@
 //! CPU side of the glyph atlas: space allocation and the glyph cache.
 //! The GPU texture lives in the backend.
+//!
+//! Glyphs are cached per font set (`text::FontId`): the same char at two
+//! scales is two entries. Every set shares the one atlas.
 
+use crate::text::MAX_SETS;
 use etagere::{BucketedAtlasAllocator, size2};
 use std::collections::HashMap;
 
@@ -23,7 +27,10 @@ pub struct GlyphEntry {
 /// Font ids with an ASCII fast path: Hack 0–3 and the UI text 4–7
 /// (sprites, id 8, are never ASCII).
 const ASCII_FONTS: usize = 8;
+/// Per set: 1024 entries, ~14 KB.
 const ASCII_SLOTS: usize = 128 * ASCII_FONTS;
+
+type Ascii = [Option<GlyphEntry>; ASCII_SLOTS];
 
 #[inline]
 fn ascii_slot(ch: u32, font: u8) -> Option<usize> {
@@ -31,11 +38,16 @@ fn ascii_slot(ch: u32, font: u8) -> Option<usize> {
 }
 
 pub struct GlyphCache {
-    /// Fast path for ASCII: index = font * 128 + ch.
-    ascii: Box<[Option<GlyphEntry>; ASCII_SLOTS]>,
-    other: HashMap<(u32, u8), GlyphEntry>,
+    /// Fast path for ASCII, per set (allocated on its first glyph): index =
+    /// font * 128 + ch.
+    ascii: [Option<Box<Ascii>>; MAX_SETS],
+    /// Everything else, keyed by (char, font, set).
+    other: HashMap<(u32, u8, u8), GlyphEntry>,
     alloc: BucketedAtlasAllocator,
     size: u32,
+    /// A set was removed since the last `clear` or `reset`: its atlas space
+    /// is still taken.
+    stale: bool,
 }
 
 pub enum Alloc {
@@ -49,10 +61,11 @@ pub enum Alloc {
 impl GlyphCache {
     pub fn new() -> Self {
         Self {
-            ascii: Box::new([None; ASCII_SLOTS]),
+            ascii: [const { None }; MAX_SETS],
             other: HashMap::new(),
             alloc: BucketedAtlasAllocator::new(size2(INITIAL_SIZE as i32, INITIAL_SIZE as i32)),
             size: INITIAL_SIZE,
+            stale: false,
         }
     }
 
@@ -60,21 +73,36 @@ impl GlyphCache {
         self.size
     }
 
+    /// A removed set's glyphs still take atlas space.
+    pub fn stale(&self) -> bool {
+        self.stale
+    }
+
     #[inline]
-    pub fn get(&self, ch: u32, font: u8) -> Option<GlyphEntry> {
-        match ascii_slot(ch, font) {
-            Some(i) => self.ascii[i],
-            None => self.other.get(&(ch, font)).copied(),
+    pub fn get(&self, ch: u32, font: u8, set: u8) -> Option<GlyphEntry> {
+        match (ascii_slot(ch, font), self.ascii.get(set as usize)) {
+            (Some(i), Some(table)) => table.as_ref()?[i],
+            _ => self.other.get(&(ch, font, set)).copied(),
         }
     }
 
-    pub fn insert(&mut self, ch: u32, font: u8, entry: GlyphEntry) {
-        match ascii_slot(ch, font) {
-            Some(i) => self.ascii[i] = Some(entry),
-            None => {
-                self.other.insert((ch, font), entry);
+    pub fn insert(&mut self, ch: u32, font: u8, set: u8, entry: GlyphEntry) {
+        match (ascii_slot(ch, font), self.ascii.get_mut(set as usize)) {
+            (Some(i), Some(table)) => table.get_or_insert_with(|| Box::new([None; ASCII_SLOTS]))[i] = Some(entry),
+            _ => {
+                self.other.insert((ch, font, set), entry);
             }
         }
+    }
+
+    /// Drops the glyphs of a set that is gone (its ASCII table too). Their
+    /// atlas space comes back at the next `clear` or `reset`.
+    pub fn remove_set(&mut self, set: u8) {
+        if let Some(t) = self.ascii.get_mut(set as usize) {
+            *t = None;
+        }
+        self.other.retain(|&(_, _, s), _| s != set);
+        self.stale = true;
     }
 
     /// Reserves `w`×`h` px (plus 1 px of padding to avoid bleeding).
@@ -91,21 +119,27 @@ impl GlyphCache {
         self.size = new_size;
     }
 
-    /// Drops every glyph (keeps the current texture size).
+    /// Drops every glyph of every set (keeps the current texture size).
     pub fn clear(&mut self) {
-        self.ascii.fill(None);
+        for t in self.ascii.iter_mut().flatten() {
+            t.fill(None);
+        }
         self.other.clear();
         self.alloc.clear();
+        self.stale = false;
     }
 
     /// Drops every glyph and goes back to `INITIAL_SIZE`, also giving back
-    /// the map's capacity (minimized window). The caller recreates the
-    /// texture at that size.
+    /// the map's capacity (no window visible). The caller recreates the
+    /// texture if its size changed.
     pub fn reset(&mut self) {
-        self.ascii.fill(None);
+        for t in self.ascii.iter_mut().flatten() {
+            t.fill(None);
+        }
         self.other = HashMap::new();
         self.alloc = BucketedAtlasAllocator::new(size2(INITIAL_SIZE as i32, INITIAL_SIZE as i32));
         self.size = INITIAL_SIZE;
+        self.stale = false;
     }
 }
 
@@ -113,22 +147,60 @@ impl GlyphCache {
 mod tests {
     use super::*;
 
+    const E: GlyphEntry = GlyphEntry { x: 1, y: 2, w: 3, h: 4, left: 0, top: 5 };
+
     #[test]
     fn cache_roundtrip() {
         let mut c = GlyphCache::new();
-        let e = GlyphEntry { x: 1, y: 2, w: 3, h: 4, left: 0, top: 5 };
-        c.insert('a' as u32, 1, e);
-        c.insert('─' as u32, 0, e);
-        c.insert('a' as u32, 5, e);
-        c.insert('a' as u32, 8, e);
-        assert_eq!(c.get('a' as u32, 1), Some(e));
-        assert_eq!(c.get('a' as u32, 5), Some(e));
-        assert_eq!(c.get('a' as u32, 8), Some(e));
-        assert_eq!(c.get('a' as u32, 0), None);
-        assert_eq!(c.get('a' as u32, 4), None);
-        assert_eq!(c.get('─' as u32, 0), Some(e));
+        c.insert('a' as u32, 1, 0, E);
+        c.insert('─' as u32, 0, 0, E);
+        c.insert('a' as u32, 5, 0, E);
+        c.insert('a' as u32, 8, 0, E);
+        assert_eq!(c.get('a' as u32, 1, 0), Some(E));
+        assert_eq!(c.get('a' as u32, 5, 0), Some(E));
+        assert_eq!(c.get('a' as u32, 8, 0), Some(E));
+        assert_eq!(c.get('a' as u32, 0, 0), None);
+        assert_eq!(c.get('a' as u32, 4, 0), None);
+        assert_eq!(c.get('─' as u32, 0, 0), Some(E));
         c.clear();
-        assert_eq!(c.get('a' as u32, 1), None);
+        assert_eq!(c.get('a' as u32, 1, 0), None);
+        // Out-of-range sets are kept apart and never panic.
+        c.insert('a' as u32, 0, 9, E);
+        assert_eq!(c.get('a' as u32, 0, 9), Some(E));
+    }
+
+    #[test]
+    fn sets_have_their_own_entries() {
+        let mut c = GlyphCache::new();
+        let f = GlyphEntry { w: 7, ..E };
+        // The same chars in two sets: two entries each, ASCII and not.
+        for (set, e) in [(0, E), (1, f)] {
+            c.insert('H' as u32, 0, set, e);
+            c.insert('─' as u32, 8, set, e);
+            c.insert('…' as u32, 4, set, e);
+        }
+        for (set, e) in [(0, E), (1, f)] {
+            assert_eq!(c.get('H' as u32, 0, set), Some(e));
+            assert_eq!(c.get('─' as u32, 8, set), Some(e));
+            assert_eq!(c.get('…' as u32, 4, set), Some(e));
+        }
+        assert_eq!(c.get('H' as u32, 0, 2), None);
+        // Removing a set removes its entries only.
+        assert!(!c.stale());
+        c.remove_set(0);
+        assert!(c.stale());
+        assert_eq!(c.get('H' as u32, 0, 0), None);
+        assert_eq!(c.get('─' as u32, 8, 0), None);
+        assert_eq!(c.get('…' as u32, 4, 0), None);
+        assert_eq!(c.get('H' as u32, 0, 1), Some(f));
+        assert_eq!(c.get('─' as u32, 8, 1), Some(f));
+        assert_eq!(c.get('…' as u32, 4, 1), Some(f));
+        // The slot takes a new set from scratch.
+        c.insert('H' as u32, 1, 0, E);
+        assert_eq!(c.get('H' as u32, 1, 0), Some(E));
+        assert_eq!(c.get('H' as u32, 0, 0), None);
+        c.reset();
+        assert!(!c.stale());
     }
 
     #[test]
@@ -152,14 +224,13 @@ mod tests {
     #[test]
     fn reset_goes_back_to_the_initial_size() {
         let mut c = GlyphCache::new();
-        let e = GlyphEntry { x: 1, y: 2, w: 3, h: 4, left: 0, top: 5 };
-        c.insert('a' as u32, 0, e);
-        c.insert('─' as u32, 0, e);
+        c.insert('a' as u32, 0, 0, E);
+        c.insert('─' as u32, 0, 0, E);
         c.grow(INITIAL_SIZE * 2);
         c.reset();
         assert_eq!(c.size(), INITIAL_SIZE);
-        assert_eq!(c.get('a' as u32, 0), None);
-        assert_eq!(c.get('─' as u32, 0), None);
+        assert_eq!(c.get('a' as u32, 0, 0), None);
+        assert_eq!(c.get('─' as u32, 0, 0), None);
         // The allocator matches the size again: a glyph that only fits after
         // growing asks to grow.
         assert!(matches!(c.allocate(INITIAL_SIZE, 10), Alloc::Grow(n) if n == INITIAL_SIZE * 2));
