@@ -692,6 +692,8 @@ pub struct App {
     proxy: EventLoopProxy<UserEvent>,
     /// Shared by every window; created with the first one.
     gpu: Option<D3D11Gpu>,
+    /// The device being created for the first window, until it opens.
+    gpu_init: Option<GpuInit>,
     /// In opening order.
     windows: Vec<WindowState>,
     start: Instant,
@@ -764,6 +766,39 @@ fn winit_theme(t: &Theme) -> winit::window::Theme {
     if t.dark { winit::window::Theme::Dark } else { winit::window::Theme::Light }
 }
 
+/// The first window's device, created on a thread started with the
+/// process: device creation takes most of the startup and needs no
+/// window, so it overlaps the event loop, the window and its chrome.
+struct GpuInit(std::thread::JoinHandle<CreatedGpu>);
+
+/// A device created on the `gpu-init` thread.
+struct CreatedGpu(Result<D3D11Gpu, RenderError>);
+
+// SAFETY: the device is created with `D3D11_CREATE_DEVICE_SINGLETHREADED`,
+// which only requires that no two threads use it at once. The `gpu-init`
+// thread hands it over as it ends and keeps nothing of it; the rest
+// (glyph cache, fonts, a fallback with no DirectWrite yet) is plain data.
+unsafe impl Send for CreatedGpu {}
+
+impl GpuInit {
+    fn spawn(pref: GpuPreference) -> Option<Self> {
+        std::thread::Builder::new()
+            .name("gpu-init".into())
+            .spawn(move || CreatedGpu(D3D11Gpu::new(pref)))
+            .ok()
+            .map(Self)
+    }
+
+    /// The device from `init`, or one created here if its thread did not
+    /// start.
+    fn join(init: Option<Self>, pref: GpuPreference) -> Result<D3D11Gpu, RenderError> {
+        match init.map(|i| i.0.join()) {
+            Some(Ok(created)) => created.0,
+            _ => D3D11Gpu::new(pref),
+        }
+    }
+}
+
 fn gpu_pref(g: CfgGpu) -> GpuPreference {
     match g {
         CfgGpu::LowPower => GpuPreference::LowPower,
@@ -814,8 +849,9 @@ impl App {
 
     /// Opens a window of the configured size at the system's default
     /// position (`CW_USEDEFAULT`, which cascades) with one tab, draws its
-    /// first frame and shows it. The first window also creates the `Gpu`,
-    /// overlapped with its shell's spawn. Returns its index.
+    /// first frame and shows it. The first window also takes the `Gpu`
+    /// started in `run`, overlapped with its shell's spawn. Returns its
+    /// index.
     fn open_window(&mut self, el: &ActiveEventLoop) -> Result<usize, String> {
         let first = self.windows.is_empty();
         let (bench, t0) = (self.bench && first, self.start);
@@ -863,12 +899,13 @@ impl App {
         let (surface, session) = if let Some(gpu) = self.gpu.as_ref() {
             (gpu.create_surface(hwnd, size.width, size.height), Session::spawn(cfg, cols, rows, id, proxy))
         } else {
-            // Device creation and the shell spawn are independent and each
-            // take tens of ms: overlap them.
+            // The device has been under way since `run`; the shell spawn
+            // also takes tens of ms: overlap them.
             let pref = gpu_pref(cfg.gpu);
+            let init = self.gpu_init.take();
             let (renderer, session) = std::thread::scope(|s| {
                 let shell = s.spawn(move || Session::spawn(cfg, cols, rows, id, proxy));
-                let renderer = D3D11Gpu::new(pref)
+                let renderer = GpuInit::join(init, pref)
                     .and_then(|gpu| gpu.create_surface(hwnd, size.width, size.height).map(|surface| (gpu, surface)));
                 mark("renderer ready");
                 let session = shell.join().expect("shell spawn thread panicked");
@@ -2838,6 +2875,7 @@ pub fn run(start: Instant) -> Result<(), String> {
     if let Some(e) = cfg_err {
         eprintln!("config error (using defaults): {e}");
     }
+    let gpu_init = GpuInit::spawn(gpu_pref(cfg.gpu));
     let last_key = LastKeyMsg::default();
     let event_loop = EventLoop::<UserEvent>::with_user_event()
         .with_msg_hook(win32key::hook(last_key.clone()))
@@ -2849,6 +2887,7 @@ pub fn run(start: Instant) -> Result<(), String> {
         cfg,
         proxy: event_loop.create_proxy(),
         gpu: None,
+        gpu_init,
         windows: Vec::new(),
         start,
         bench: std::env::var_os("BRIZNA_BENCH").is_some(),
