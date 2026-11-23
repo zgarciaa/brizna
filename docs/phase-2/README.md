@@ -35,7 +35,7 @@ once done, its results.
 | 8 | [Tabs](m08-tabs.md) | Done 2026-11-19 |
 | 9 | [Tab drag and overflow](m09-tab-drag.md) | Done 2026-11-20 |
 | 10 | [Splits](m10-splits.md) | Done 2026-11-21 |
-| 11 | [Scrollbar overlay](m11-scrollbar.md) | Proposed |
+| 11 | [Scrollbar overlay](m11-scrollbar.md) | Done 2026-11-23 |
 | 12 | [Multiple windows](m12-windows.md) | Proposed |
 | 13 | [Font fallback](m13-font-fallback.md) | Proposed |
 | 14 | [Gate round](m14-gate.md) | Proposed |
