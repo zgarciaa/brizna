@@ -876,7 +876,8 @@ impl App {
                 (renderer, session)
             });
             match renderer {
-                Ok((gpu, surface)) => {
+                Ok((mut gpu, surface)) => {
+                    gpu.set_fallback(&cfg.font.fallback);
                     self.gpu = Some(gpu);
                     (Ok(surface), session)
                 }
@@ -1136,6 +1137,7 @@ impl App {
     /// frames repaint everything.
     fn recover_device(&mut self) {
         let recreated = D3D11Gpu::new(gpu_pref(self.cfg.gpu)).and_then(|mut gpu| {
+            gpu.set_fallback(&self.cfg.font.fallback);
             for win in &mut self.windows {
                 gpu.recreate_surface(&mut win.surface)?;
                 win.take_font(&mut gpu, &self.cfg)?;
@@ -1438,6 +1440,9 @@ impl App {
             }
         }
         if font && let Some(gpu) = self.gpu.as_mut() {
+            // A new fallback list drops every cached glyph (the same list
+            // is a no-op).
+            gpu.set_fallback(&self.cfg.font.fallback);
             // Every set is replaced: all are given back before any new one
             // is taken, so the sets in use never pass the limit.
             for win in &self.windows {
