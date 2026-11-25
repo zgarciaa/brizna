@@ -227,6 +227,12 @@ impl BlockList {
         self.blocks.iter()
     }
 
+    /// Every mark that happened, oldest block first and in mark order: the
+    /// order `remap` visits them in.
+    pub fn positions(&self) -> impl Iterator<Item = LinePos> + '_ {
+        self.blocks.iter().flat_map(|b| MARKS.iter().filter_map(|&m| b.pos(m)))
+    }
+
     /// The newest block, if it has not finished.
     pub fn open(&self) -> Option<&Block> {
         self.blocks.back().filter(|b| !b.is_finished())

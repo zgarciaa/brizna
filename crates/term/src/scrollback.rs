@@ -38,7 +38,7 @@
 
 use crate::cell::{Cell, GRAPHEME, SPACER, WIDE};
 use crate::grapheme::GraphemeTable;
-use crate::reflow::{content_len, count_rows, row_end};
+use crate::reflow::{Content, Spot, content_len, count_rows, offset_at, pos_at, row_end};
 use crate::style::{Style, StyleId, StyleTable};
 use crate::tables::Tables;
 use std::collections::{HashMap, VecDeque};
@@ -858,17 +858,29 @@ impl Scrollback {
     /// the others are decoded through the cache. Rows past the cap after
     /// narrowing are evicted.
     pub fn set_width(&mut self, cols: usize) {
+        self.set_width_following(cols, &mut []);
+    }
+
+    /// `set_width`, following the `Spot::Scrollback` entries of `spots` (in
+    /// row order; other entries are skipped) to their new row and column,
+    /// or to `Spot::Gone` if narrowing evicted their row. Mapped from the
+    /// headers like the row counts, so no more pages are decoded.
+    pub(crate) fn set_width_following(&mut self, cols: usize, all: &mut [Spot]) {
         let cols = cols.max(1);
         if cols == self.cols {
             return;
         }
+        let old_cols = self.cols;
         self.cols = cols;
+        let mut spots = all.iter_mut().filter(|x| matches!(x, Spot::Scrollback(..))).peekable();
         let mut counts = std::mem::take(&mut self.seg_rows);
         let mut total = 0;
+        let mut old_base = 0;
         for pi in 0..self.pages.len() {
             counts.clear();
             let p = &self.pages[pi];
-            if p.cold.as_ref().is_some_and(|c| !c.wide) {
+            let plain = p.cold.as_ref().is_some_and(|c| !c.wide);
+            if plain {
                 counts.extend((p.first..p.segs).map(|i| (p.seg(i).len as usize).div_ceil(cols).max(1) as u16));
             } else {
                 let p = self.view(pi);
@@ -877,6 +889,26 @@ impl Scrollback {
                     count_rows(p.cells(s), cols, s.wide) as u16
                 }));
             }
+            let page_rows = self.pages[pi].rows;
+            if spots.peek().is_some_and(|x| matches!(**x, Spot::Scrollback(row, _) if row < old_base + page_rows)) {
+                // The headers still hold the old row counts.
+                let p = if plain { &self.pages[pi] } else { self.view(pi) };
+                let (mut ob, mut nb) = (old_base, total);
+                for (i, &r) in (p.first..p.segs).zip(&counts) {
+                    let s = p.seg(i);
+                    let c = if plain || !s.wide { Content::Plain(s.len as usize) } else { Content::Wide(p.cells(s)) };
+                    let end = ob + s.rows as usize;
+                    while let Some(x) = spots.next_if(|x| matches!(**x, Spot::Scrollback(row, _) if row < end)) {
+                        if let Spot::Scrollback(row, col) = *x {
+                            let (j, col) = pos_at(c, offset_at(c, row - ob, col, old_cols), cols);
+                            *x = Spot::Scrollback(nb + j.min(r as usize - 1), col);
+                        }
+                    }
+                    ob = end;
+                    nb += r as usize;
+                }
+            }
+            old_base += page_rows;
             let p = &mut self.pages[pi];
             let mut rows = 0;
             for (i, &r) in (p.first..p.segs).zip(&counts) {
@@ -894,15 +926,46 @@ impl Scrollback {
             c.seq = NO_SEQ;
         }
         self.rows = total;
+        // Past the old rows (not expected): on the last one.
+        for x in spots {
+            *x = Spot::Scrollback(total.saturating_sub(1), 0);
+        }
         self.evict_to_max();
+        let evicted = total - self.rows;
+        if evicted > 0 {
+            for x in all.iter_mut() {
+                if let Spot::Scrollback(row, col) = *x {
+                    *x = if row < evicted { Spot::Gone } else { Spot::Scrollback(row - evicted, col) };
+                }
+            }
+        }
     }
 
     /// If the newest line continues on the screen, removes its last segment
     /// and appends its cells to `out` with ids from the terminal's tables,
     /// so the screen can rewrap it with its tail. Returns the rows removed.
-    pub fn pop_wrapped_tail(&mut self, out: &mut Vec<Cell>, styles: &mut StyleTable, graphemes: &mut GraphemeTable) -> usize {
+    /// `Spot::Scrollback` entries of `spots` in those rows become
+    /// `Spot::Head` offsets into `out`'s new cells.
+    pub(crate) fn pop_wrapped_tail(
+        &mut self,
+        out: &mut Vec<Cell>,
+        styles: &mut StyleTable,
+        graphemes: &mut GraphemeTable,
+        spots: &mut [Spot],
+    ) -> usize {
+        let cols = self.cols;
+        let first_row = self.rows;
         let Some(p) = self.pages.back_mut() else { return 0 };
         let Some(s) = p.last_seg().filter(|s| s.wrapped) else { return 0 };
+        let first_row = first_row - s.rows as usize;
+        let c = if s.wide { Content::Wide(p.cells(s)) } else { Content::Plain(s.len as usize) };
+        for x in spots.iter_mut() {
+            if let Spot::Scrollback(row, col) = *x
+                && row >= first_row
+            {
+                *x = Spot::Head(offset_at(c, row - first_row, col, cols));
+            }
+        }
         let t = p.tables();
         out.reserve(s.len as usize);
         for &c in p.cells(s) {
@@ -1336,11 +1399,11 @@ mod tests {
         let mut out = Vec::new();
         let mut styles = StyleTable::new();
         let mut graphemes = GraphemeTable::new();
-        assert_eq!(sb.pop_wrapped_tail(&mut out, &mut styles, &mut graphemes), 2);
+        assert_eq!(sb.pop_wrapped_tail(&mut out, &mut styles, &mut graphemes, &mut []), 2);
         assert_eq!(sb.len(), 1);
         assert_eq!(out.len(), 8);
         assert_eq!(styles.get(out[0].style()).fg, Color::Indexed(1));
-        assert_eq!(sb.pop_wrapped_tail(&mut out, &mut styles, &mut graphemes), 0);
+        assert_eq!(sb.pop_wrapped_tail(&mut out, &mut styles, &mut graphemes, &mut []), 0);
         // Pushing continues from where it was.
         sb.push(&row("yz", 4), false, src.t());
         assert_eq!(all_text(&mut sb), ["x", "yz"]);
@@ -1367,7 +1430,7 @@ mod tests {
         sb.push(&b, true, src.t());
         let mut out = Vec::new();
         let (mut st, mut gr) = (StyleTable::new(), GraphemeTable::new());
-        while sb.pop_wrapped_tail(&mut out, &mut st, &mut gr) > 0 {}
+        while sb.pop_wrapped_tail(&mut out, &mut st, &mut gr, &mut []) > 0 {}
         assert_eq!((sb.pages.len(), sb.len()), (1, 10));
         // In the first page id 1 is `red`: `blue` must not reuse it.
         sb.push(&b, false, src.t());
@@ -1788,7 +1851,7 @@ mod tests {
         assert_eq!(sb.page_counts(), (2, 1));
         let mut out = Vec::new();
         let (mut st, mut gr) = (StyleTable::new(), GraphemeTable::new());
-        assert_eq!(sb.pop_wrapped_tail(&mut out, &mut st, &mut gr), 1);
+        assert_eq!(sb.pop_wrapped_tail(&mut out, &mut st, &mut gr, &mut []), 1);
         assert_eq!(sb.page_counts(), (1, 0));
         sb.push(&row("tail", cols), false, src.t());
         let all = all_text(&mut sb);

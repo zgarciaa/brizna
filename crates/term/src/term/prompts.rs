@@ -15,6 +15,7 @@
 
 use super::{State, Term};
 use crate::blocks::{BlockEvents, BlockList, LinePos};
+use crate::reflow::Spot;
 
 /// Where the prompt the shell is waiting at starts, and where its input
 /// starts once `B` arrived.
@@ -91,6 +92,46 @@ impl State {
         }
         let row = self.cursor.row;
         self.scr().mark(row);
+    }
+
+    /// The blocks' marks as spots for a resize to follow (`Term::resize`),
+    /// in the order `BlockList::remap` visits them.
+    pub(super) fn block_spots(&mut self) -> Vec<Spot> {
+        let mut spots = std::mem::take(&mut self.spots);
+        spots.clear();
+        let (top, first) = (self.top_line, self.top_line - self.scrollback.len() as u64);
+        let last_row = self.screens[0].lines() - 1;
+        spots.extend(self.blocks.positions().map(|p| {
+            let col = p.col as usize;
+            if p.line < first {
+                Spot::Gone
+            } else if p.line < top {
+                Spot::Scrollback((p.line - first) as usize, col)
+            } else {
+                Spot::Screen(((p.line - top) as usize).min(last_row), col)
+            }
+        }));
+        spots
+    }
+
+    /// Puts the followed marks back as absolute lines, once the resize laid
+    /// everything out: `overflow` rows left the top of the screen for the
+    /// scrollback, which then evicted `evicted` rows.
+    pub(super) fn place_blocks(&mut self, mut spots: Vec<Spot>, overflow: usize, evicted: usize) {
+        if !spots.is_empty() {
+            let (top, first) = (self.top_line, self.top_line - self.scrollback.len() as u64);
+            let mut it = spots.iter();
+            self.blocks.remap(|_| {
+                let (line, col) = match *it.next()? {
+                    Spot::Scrollback(row, col) => (first + row.checked_sub(evicted)? as u64, col),
+                    Spot::Screen(row, col) => ((top + row as u64).checked_sub(overflow as u64)?, col),
+                    _ => return None,
+                };
+                (line >= first).then(|| LinePos::new(line, col.min(u16::MAX as usize) as u16))
+            });
+        }
+        spots.clear();
+        self.spots = spots;
     }
 
     /// Drops the blocks that ended in rows the scrollback evicted.
@@ -350,6 +391,145 @@ mod tests {
         t.advance(b"\x1b]133;D;0\x07");
         let b = only(&t);
         assert_eq!((b.started_ms(), b.duration_ms()), (Some(1000), Some(750)));
+    }
+
+    /// The char at `pos` (a space past the content).
+    fn cell_at(t: &mut Term, pos: LinePos) -> char {
+        let Some((cells, tables, _)) = t.s.line(pos.line) else { return '?' };
+        let mut s = String::new();
+        if let Some(&c) = cells.get(pos.col as usize) {
+            tables.push_text(c, &mut s);
+        }
+        s.chars().next().unwrap_or(' ')
+    }
+
+    #[test]
+    fn narrowing_and_widening_keep_marks_on_their_text() {
+        let mut t = Term::new(20, 6, 100);
+        command(&mut t, "echo hello", 2, "D;3");
+        t.advance(A);
+        t.advance(b"PS> ");
+        t.advance(B);
+        let before: Vec<LinePos> = t.blocks().positions().collect();
+        // 3 columns: every line wraps, rows leave for the scrollback.
+        t.resize(3, 6);
+        assert_eq!(t.blocks().len(), 2);
+        let b = *t.blocks().get(0).unwrap();
+        assert_eq!(cell_at(&mut t, b.prompt()), 'P');
+        let input = b.input().unwrap();
+        assert_eq!((input.line - b.prompt().line, input.col), (1, 1));
+        assert_eq!(cell_at(&mut t, input), 'e');
+        assert_eq!(cell_at(&mut t, b.output().unwrap()), 'e');
+        assert_eq!(text_at(&mut t, b.output().unwrap()), "ech");
+        let next = *t.blocks().get(1).unwrap();
+        assert_eq!(b.end(), Some(next.prompt()));
+        assert_eq!(cell_at(&mut t, next.prompt()), 'P');
+        assert_eq!((b.exit(), b.is_finished()), (Some(3), true));
+        // Back to 20: the same layout, so the same columns and line gaps.
+        // Not for the open prompt's input: it was past the content ("PS> "
+        // is stored as "PS>"), where the relayout keeps the cursor on the
+        // last column, and the mark goes with the cursor.
+        t.resize(20, 6);
+        let after: Vec<LinePos> = t.blocks().positions().collect();
+        let shift = after[0].line as i64 - before[0].line as i64;
+        let moved: Vec<LinePos> = before.iter().map(|p| LinePos::new((p.line as i64 + shift) as u64, p.col)).collect();
+        let n = after.len() - 1;
+        assert_eq!(after[..n], moved[..n]);
+        assert_eq!(t.cursor().map(|(_, col)| col as u16), Some(after[n].col));
+        // The shell's cursor is still where its input starts.
+        t.advance(b"x");
+        let input = t.at_prompt().unwrap().input.unwrap();
+        assert_eq!(cell_at(&mut t, input), 'x');
+    }
+
+    #[test]
+    fn marks_in_the_scrollback_follow_a_width_change() {
+        let mut t = Term::new(30, 3, 100_000);
+        t.s.scrollback.set_hot_rows(0);
+        for i in 0..300 {
+            command(&mut t, &format!("cmd{i}"), 10, "D;0");
+        }
+        assert!(t.s.scrollback.page_counts().1 > 0, "no cold page");
+        // "PS> cmd150" and "cmd150.0" take 2 rows each at 5 columns.
+        for (cols, rows) in [(5, 2 + 10 * 2), (40, 1 + 10)] {
+            t.resize(cols, 3);
+            assert_eq!(t.blocks().len(), 300);
+            for i in [0, 1, 150, 298, 299] {
+                let b = *t.blocks().get(i).unwrap();
+                assert_eq!(cell_at(&mut t, b.prompt()), 'P', "block {i} at {cols}");
+                assert_eq!(cell_at(&mut t, b.input().unwrap()), 'c', "block {i} at {cols}");
+                assert_eq!(cell_at(&mut t, b.output().unwrap()), 'c', "block {i} at {cols}");
+                assert_eq!(b.end().unwrap().line - b.prompt().line, rows, "block {i} at {cols}");
+            }
+        }
+    }
+
+    #[test]
+    fn wide_chars_are_followed_exactly() {
+        let mut t = Term::new(10, 3, 100);
+        t.advance(A);
+        t.advance("漢> ".as_bytes());
+        t.advance(B);
+        t.advance(b"ls\r\n");
+        t.advance(C);
+        t.advance(b"a\r\nb\r\nc\r\nd\r\n\x1b]133;D;0\x07");
+        assert!(t.blocks().get(0).unwrap().prompt().line < t.s.top_line);
+        // [漢 >] [  l s]: the input moves to the second row.
+        t.resize(3, 3);
+        let b = *t.blocks().get(0).unwrap();
+        let input = b.input().unwrap();
+        assert_eq!((input.line - b.prompt().line, input.col), (1, 1));
+        assert_eq!(cell_at(&mut t, input), 'l');
+        assert_eq!(cell_at(&mut t, b.output().unwrap()), 'a');
+    }
+
+    #[test]
+    fn a_line_popped_back_onto_the_screen_keeps_its_marks() {
+        // "PS> abcdefgh" over 3 rows of 4; the first scrolled off.
+        let mut t = Term::new(4, 2, 100);
+        t.advance(A);
+        t.advance(b"PS> ");
+        t.advance(B);
+        t.advance(b"abcdefgh");
+        assert_eq!(t.scrollback_len(), 1);
+        t.resize(12, 2);
+        assert_eq!(t.scrollback_len(), 0);
+        let info = t.at_prompt().unwrap();
+        assert_eq!(info.prompt.line, info.input.unwrap().line);
+        assert_eq!(cell_at(&mut t, info.prompt), 'P');
+        assert_eq!(cell_at(&mut t, info.input.unwrap()), 'a');
+        assert_eq!(text_at(&mut t, info.prompt), "PS> abcdefgh");
+    }
+
+    #[test]
+    fn row_only_resizes_keep_marks_on_their_text() {
+        let mut t = Term::new(20, 5, 100);
+        command(&mut t, "cmd", 10, "D;0");
+        for lines in [3, 8, 2] {
+            t.resize(20, lines);
+            let b = *t.blocks().get(0).unwrap();
+            assert_eq!(text_at(&mut t, b.prompt()), "PS> cmd", "{lines} lines");
+            assert_eq!(text_at(&mut t, b.output().unwrap()), "cmd.0", "{lines} lines");
+            assert_eq!(b.end().unwrap().line - b.prompt().line, 11, "{lines} lines");
+        }
+    }
+
+    #[test]
+    fn narrowing_evicts_blocks_with_their_lines() {
+        let mut t = Term::new(20, 3, 10);
+        for i in 0..3 {
+            command(&mut t, &format!("c{i}"), 2, "D;0");
+        }
+        t.advance(A);
+        assert_eq!(t.blocks().len(), 4);
+        let _ = t.take_block_event();
+        // At 2 columns every line takes 3 rows: the first blocks no longer fit.
+        t.resize(2, 3);
+        let first = t.s.top_line - t.scrollback_len() as u64;
+        assert!(t.blocks().len() < 4);
+        assert!(t.at_prompt().is_some());
+        assert!(t.blocks().iter().all(|b| b.end().is_none_or(|e| e.line >= first)));
+        assert!(t.take_block_event().contains(BlockEvents::DROPPED));
     }
 
     #[test]

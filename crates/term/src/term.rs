@@ -154,6 +154,8 @@ struct State {
     selection: Option<selection::Selection>,
     /// Command blocks from OSC 133 marks (see `prompts.rs`).
     blocks: BlockList,
+    /// Scratch: the blocks' marks while a resize lays rows out again.
+    spots: Vec<reflow::Spot>,
     /// When the terminal was created: block times count from here.
     epoch: Instant,
     /// Tests: the clock `now_ms` reads instead of `epoch`.
@@ -199,6 +201,7 @@ impl Term {
                 top_line: 0,
                 selection: None,
                 blocks: BlockList::new(),
+                spots: Vec::new(),
                 epoch: Instant::now(),
                 #[cfg(test)]
                 fake_ms: None,
@@ -386,15 +389,18 @@ impl Term {
         // Rows are laid out again: selected coordinates would not hold.
         s.drop_selection();
 
+        // The blocks' marks are followed through the relayout.
+        let mut spots = s.block_spots();
+
         // Scrollback first, remembering the row at the top of the view.
         let sb = &mut s.scrollback;
         let anchor = (s.display_offset > 0).then(|| sb.anchor(sb.len() - s.display_offset)).flatten();
-        sb.set_width(cols);
+        sb.set_width_following(cols, &mut spots);
         let mut offset = anchor.map(|a| sb.len() - sb.find(a).unwrap_or(0));
 
         // Primary screen.
         let mut head = Vec::new();
-        let popped = sb.pop_wrapped_tail(&mut head, &mut s.styles, &mut s.graphemes);
+        let popped = sb.pop_wrapped_tail(&mut head, &mut s.styles, &mut s.graphemes, &mut spots);
         // Rows popped from below the view keep it in place; a view inside
         // them goes back to the bottom.
         offset = offset.and_then(|o| o.checked_sub(popped)).filter(|&o| o > 0);
@@ -404,13 +410,16 @@ impl Term {
             Some((s.cursor.row, s.cursor.col, s.cursor.pending_wrap))
         };
         let primary = &mut s.screens[0];
-        let out = reflow::rewrap(&mut primary.rows, &head, follow, cols, lines);
+        let out = reflow::rewrap(&mut primary.rows, &head, follow, &mut spots, cols, lines);
         primary.reset_layout(cols);
+        let sb_rows = sb.len();
         for row in &out.overflow {
             sb.push(&row.cells, row.wrapped, Tables::new(&s.styles, &s.graphemes));
         }
+        let evicted = (sb_rows + out.overflow.len()).saturating_sub(sb.len());
         s.display_offset = offset.map_or(0, |o| (o + out.overflow.len()).min(sb.len()));
         s.top_line = (s.top_line + out.overflow.len() as u64).max(sb.len() as u64);
+        s.place_blocks(spots, out.overflow.len(), evicted);
         let placed = out.cursor.map(|(row, col, pending_wrap)| Cursor { row, col, pending_wrap });
 
         // Alternate screen: just enough top rows are dropped to keep its
