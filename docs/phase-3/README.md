@@ -38,7 +38,7 @@ once done, its results.
 | # | Milestone | Status |
 |---|---|---|
 | 1 | Phase 3 design (these documents) | Proposed 2026-11-25 |
-| 2 | [Measurement first](m02-measurement.md) | Proposed |
+| 2 | [Measurement first](m02-measurement.md) | Done 2026-11-25 |
 | 3 | [Semantic prompts and cwd](m03-semantic-prompts.md) | Proposed |
 | 4 | [Shell integration](m04-shell-integration.md) | Proposed |
 | 5 | [Block cards](m05-block-cards.md) | Proposed |

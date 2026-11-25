@@ -16,8 +16,9 @@ unchanged.
 
 - `OSC 8 ; <params> ; <uri> ST` opens a link, `OSC 8 ; ; ST` closes it.
   The `id=` parameter is kept so two links with the same id and URI are one
-  link across rows (hover underlines all of them). Other parameters are
-  ignored. URIs are limited to 2 KiB, schemes to letters, digits, `+-.`.
+  link across rows (hover underlines all of them). It is opaque: ConPTY
+  rewrites it on the way (`id=7` arrives as `id=u-7%<number>`,
+  [milestone 2](m02-measurement.md)). Other parameters are ignored. URIs are limited to 2 KiB, schemes to letters, digits, `+-.`.
 - vte (without `std`) keeps OSC strings in a 1 KiB buffer and cuts longer
   ones silently. If real URIs need more (some `file://` links do), OSC 8 is
   taken out of the byte stream in front of the parser as OSC 52 is
