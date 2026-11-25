@@ -79,9 +79,8 @@ pub enum UserEvent {
 /// `mem-bench` and `chrome-check` operations, from `bench:<op>[#<n>][ <args>]`
 /// titles (`BRIZNA_BENCH` only). Queued while a frame or a tick takes a
 /// pane's outbox and run after it, since they change the tab list. Ops
-/// nobody answers yet (`search`, `palette`, `editor-type`, `blocks`, ...:
-/// Phase 3) are not parsed and get no ack; `mem-bench` reports them as
-/// skipped.
+/// nobody answers yet (`search`, `palette`, `editor-type`, ...: Phase 3)
+/// are not parsed and get no ack; `mem-bench` reports them as skipped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BenchOp {
     TabNew,
@@ -96,6 +95,7 @@ enum BenchOp {
     ScrollEnd,
     WindowNew,
     WindowClose,
+    Blocks,
 }
 
 impl BenchOp {
@@ -118,6 +118,7 @@ impl BenchOp {
             "scroll-end" => Self::ScrollEnd,
             "window-new" => Self::WindowNew,
             "window-close" => Self::WindowClose,
+            "blocks" => Self::Blocks,
             _ => return None,
         })
     }
@@ -136,6 +137,7 @@ impl BenchOp {
             Self::ScrollEnd => "scroll-end",
             Self::WindowNew => "window-new",
             Self::WindowClose => "window-close",
+            Self::Blocks => "blocks",
         }
     }
 }
@@ -1951,6 +1953,16 @@ impl App {
                 drop(term);
                 win.window.request_redraw();
                 eprintln!("bench op={} pane={} offset={offset} len={len} rows={}", op.name(), pane.id.0, pane.rows);
+                return;
+            }
+            // The focused pane's command blocks: how many, and the heap
+            // bytes they hold (`--scenario blocks`).
+            BenchOp::Blocks => {
+                let pane = self.windows[w].pane();
+                let term = pane.session.term.lock();
+                let (n, bytes) = (term.blocks().len(), term.blocks().heap_bytes());
+                drop(term);
+                eprintln!("bench op=blocks pane={} blocks={n} bytes={bytes}", pane.id.0);
                 return;
             }
             // Opened at the end of the iteration (it needs the event loop),
