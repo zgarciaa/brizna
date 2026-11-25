@@ -6,7 +6,8 @@
 //! insertion and deletion, scroll regions, alternate screen, full SGR
 //! (16/256/truecolor, underline styles), DSR/DA, tab stops, the DEC special
 //! graphics charset, the window title via OSC 0/2, command blocks via
-//! OSC 133 (`prompts.rs`, `blocks.rs`) and grapheme clusters
+//! OSC 133 (`prompts.rs`, `blocks.rs`), the working directory via OSC 7
+//! and OSC 9;9 (`cwd.rs`) and grapheme clusters
 //! (zero-width codepoints join the previous cell, see `grapheme.rs`).
 //! On resize the primary screen is rewrapped (`reflow.rs`) and the
 //! scrollback laid out again at the new width. Text selection lives in
@@ -28,8 +29,10 @@ use unicode_width::UnicodeWidthChar;
 use std::time::Instant;
 use vte::{Params, Perform};
 
+mod cwd;
 mod prompts;
 mod selection;
+pub use cwd::{Cwd, CwdKind};
 pub use prompts::PromptInfo;
 pub use selection::{SelectionKind, SelectionView, Side};
 
@@ -154,6 +157,8 @@ struct State {
     selection: Option<selection::Selection>,
     /// Command blocks from OSC 133 marks (see `prompts.rs`).
     blocks: BlockList,
+    /// The working directory from OSC 7 / OSC 9;9 (see `cwd.rs`).
+    cwd: cwd::CwdState,
     /// Scratch: the blocks' marks while a resize lays rows out again.
     spots: Vec<reflow::Spot>,
     /// When the terminal was created: block times count from here.
@@ -202,6 +207,7 @@ impl Term {
                 selection: None,
                 blocks: BlockList::new(),
                 spots: Vec::new(),
+                cwd: cwd::CwdState::new(),
                 epoch: Instant::now(),
                 #[cfg(test)]
                 fake_ms: None,
@@ -1344,6 +1350,8 @@ impl Perform for State {
                 self.title = Some(String::from_utf8_lossy(&rest.join(&b';')).into_owned());
             }
             [b"133", rest @ ..] if !rest.is_empty() => self.osc_133(rest),
+            [b"7", _, ..] => self.osc_7(params),
+            [b"9", b"9", _, ..] => self.osc_9_9(params),
             // OSC 52 never gets here (see `osc52.rs`).
             _ => {}
         }
