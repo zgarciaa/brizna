@@ -76,9 +76,12 @@ pub enum UserEvent {
     Cloaked(WinKey, bool),
 }
 
-/// `mem-bench` and `chrome-check` operations, from `bench:<op>[#<n>]`
+/// `mem-bench` and `chrome-check` operations, from `bench:<op>[#<n>][ <args>]`
 /// titles (`BRIZNA_BENCH` only). Queued while a frame or a tick takes a
-/// pane's outbox and run after it, since they change the tab list.
+/// pane's outbox and run after it, since they change the tab list. Ops
+/// nobody answers yet (`search`, `palette`, `editor-type`, `blocks`, ...:
+/// Phase 3) are not parsed and get no ack; `mem-bench` reports them as
+/// skipped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BenchOp {
     TabNew,
@@ -97,10 +100,11 @@ enum BenchOp {
 
 impl BenchOp {
     /// A `#<n>` suffix is ignored: ConPTY only forwards a title that
-    /// changed, so repeated operations need distinct titles.
+    /// changed, so repeated operations need distinct titles. Arguments
+    /// follow a space.
     fn parse(title: &str) -> Option<Self> {
         let op = title.strip_prefix("bench:")?;
-        let op = op.split_once('#').map_or(op, |(op, _)| op);
+        let op = op.split(['#', ' ']).next().unwrap_or(op);
         Some(match op {
             "tab-new" => Self::TabNew,
             "split" => Self::Split,
@@ -703,6 +707,9 @@ pub struct App {
     frames: u64,
     /// Background ticks so far (`bench:stats`).
     ticks: u64,
+    /// `BRIZNA_BENCH` only: the longest frame since the last `bench:stats`,
+    /// in µs, up to the present (which waits for vsync).
+    frame_max_us: u64,
     /// The next `PaneId`.
     next_pane: u32,
     /// The next `WindowState::num`.
@@ -1124,6 +1131,9 @@ impl App {
             let (m, um) = (win.cell, win.ui);
             let frame = &mut win.tabs[t].focused_mut().frame;
             ui_sample::build(&mut win.scene, frame, theme, m, um, win.scale);
+        }
+        if self.bench {
+            self.frame_max_us = self.frame_max_us.max(now.elapsed().as_micros() as u64);
         }
         let frames = win.tabs[t].panes.iter().map(|p| &p.frame);
         let mut lost = false;
@@ -1911,11 +1921,12 @@ impl App {
             BenchOp::TabNext => self.key_action(w, KeyAction::NextTab),
             BenchOp::Stats => {
                 eprintln!(
-                    "bench op=stats frames={} ticks={} ui_cpu_ms={} windows={}",
+                    "bench op=stats frames={} ticks={} ui_cpu_ms={} windows={} frame_max_us={}",
                     self.frames,
                     self.ticks,
                     thread_cpu() / 10_000,
-                    self.windows.len()
+                    self.windows.len(),
+                    std::mem::take(&mut self.frame_max_us)
                 );
                 return;
             }
@@ -2893,6 +2904,7 @@ pub fn run(start: Instant) -> Result<(), String> {
         bench: std::env::var_os("BRIZNA_BENCH").is_some(),
         frames: 0,
         ticks: 0,
+        frame_max_us: 0,
         next_pane: 0,
         next_window: 0,
         key_buf: Vec::with_capacity(32),
