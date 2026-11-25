@@ -21,7 +21,23 @@ cargo xtask mem-bench --scenario tabs                  # per tab / per pane, ret
 cargo xtask mem-bench --scenario minimized             # visible vs minimized vs restored
 cargo xtask mem-bench --scenario windows               # per window, returned on close
 cargo xtask mem-bench --scenario fallback              # first use of the font fallback
+cargo xtask mem-bench --scenario blocks                # per OSC 133 block, returned on clear
+cargo xtask mem-bench --scenario search                # search and palette, open / closed
+cargo xtask mem-bench --scenario links                 # 100k lines with OSC 8 links
 ```
+
+The `blocks`, `search` and `links` scenarios (Phase 3) also use
+`bench-shell`. `blocks` prints 10k command blocks without and then with
+OSC 133 / OSC 7 marks (same text, same seed) and reports the per-block
+cost as the difference at full scrollback (< 64 B), plus `bench:blocks`.
+`search` prints 100k corpus lines and runs `bench:search <text>`,
+`bench:search-next`, `bench:search-close`, then `bench:palette <filter>`
+and `bench:palette-close`; it checks memory while open and after closing,
+the match count against the corpus, < 250 ms per search and
+`frame_max_us` from `bench:stats` < 16 ms. `links` is the `scrollback`
+scenario with an OSC 8 link on every line. An op no milestone answers yet
+gets no ack and is reported as `skipped` after 2 s (10 s for a search),
+not as a failure. Design: `docs/phase-3/m02-measurement.md`.
 
 The `tabs`, `minimized` and `windows` scenarios use `xtask bench-shell` as the shell
 (config under `target\mem-bench\<scenario>`) and drive it through command

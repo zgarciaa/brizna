@@ -30,6 +30,15 @@
 //!   needs the font fallback; then its `fallback` command prints chars
 //!   Hack lacks and sets a CJK title. Reports the memory that first use
 //!   adds and checks that DirectWrite was set up only then.
+//! - `blocks`: `bench-shell` prints 10k command blocks with OSC 133 marks
+//!   and the same output without them; the per-block cost is the
+//!   difference. `bench:blocks` reads the `BlockList` (Phase 3).
+//! - `search`: 100k lines, then `bench:search`, `bench:search-next` and
+//!   `bench:search-close`, then `bench:palette` and `bench:palette-close`.
+//! - `links`: 100k lines with an OSC 8 link each, like `scrollback`.
+//!
+//! The Phase 3 scenarios run on any build: an op nobody answers yet is
+//! reported as skipped, not as a failure.
 
 mod chrome;
 mod screenshot;
@@ -89,11 +98,45 @@ const RETURNED_SLACK_MB: f64 = 1.0;
 /// A round of `tab-next` through every tab moves Private Bytes at most this.
 const ROUND_SLACK_MB: f64 = 0.2;
 
+/// Budgets proposed for Phase 3 (docs/phase-3/README.md).
+const BLOCK_BUDGET_B: f64 = 64.0;
+const SEARCH_OPEN_BUDGET_MB: f64 = 1.0;
+const SEARCH_BUDGET_MS: u64 = 250;
+const PALETTE_BUDGET_MB: f64 = 0.5;
+/// Search and palette memory back within this of before they opened.
+const CLOSED_SLACK_MB: f64 = 0.2;
+/// No frame while searching longer than this (up to the present).
+const FRAME_BUDGET_US: u64 = 16_000;
+/// The blocks scenario: blocks of this many output lines, plus a prompt
+/// line each (90k lines, inside its 100k-line scrollback).
+const BLOCKS: usize = 10_000;
+const BLOCK_LINES: usize = 8;
+const BLOCKS_SCROLLBACK: usize = 100_000;
+/// `bench:search-next` steps through cold pages.
+const SEARCH_NEXT: usize = 50;
+/// Found in ~1 % of the corpus lines (a minute in the timestamps); never
+/// found, so the whole scrollback is scanned. Checked by the tests below.
+const SEARCH_WORD: &str = ":59:";
+const SEARCH_NONE: &str = "zqxjv";
+const PALETTE_FILTER: &str = "tab";
+/// Seed of the corpus the `lines` and `links` commands print (the
+/// scrollback scenario's), and of the blocks' output, so xtask can tell
+/// what they printed.
+const LINES_SEED: u64 = 1;
+const BLOCKS_SEED: u64 = 3;
+/// Distinct URIs the `links` command cycles through.
+const LINK_URIS: usize = 1000;
+/// An op nobody answers yet (a later milestone's) is skipped after this.
+const SKIP_AFTER: Duration = Duration::from_secs(2);
+/// A search that takes this long fails instead of being skipped.
+const SEARCH_WAIT: Duration = Duration::from_secs(10);
+
 const USAGE: &str = "\
 usage: cargo xtask <task>
 
 tasks:
-  mem-bench [--scenario idle|scrollback|tabs|minimized|windows|fallback]
+  mem-bench [--scenario idle|scrollback|tabs|minimized|windows|fallback|
+                        blocks|search|links]
             [--lines <n>] [--no-build] [--settle <secs>] [--exe <path>]
             [--budget <MB>]
       Launch the terminal and check its RAM against the budget.
@@ -112,6 +155,15 @@ tasks:
       fallback: memory added by the first use of the font fallback (a block
       of chars Hack lacks and a CJK title, < 2 MB), with nothing of it at
       idle.
+      blocks: 10000 blocks of 8 lines with OSC 133 marks (< 64 B per block
+      over the same output without marks), and whether a clear gives it
+      back.
+      search: scrollback search over <n> lines (< 1 MB while open, back on
+      close, < 250 ms per search, no frame over 16 ms), then the command
+      palette (< 0.5 MB, back on close).
+      links: <n> lines with an OSC 8 link each (< 15 MB), and whether a
+      clear gives it back.
+      Ops a later milestone answers are reported as skipped.
   screenshot [--theme dark|light] [--sample themes|glyphs|ui]
              [--line-height <x>] [--fallback <family>] [--no-build]
              [--exe <path>]
@@ -137,8 +189,8 @@ tasks:
   emit-corpus <dir> <lines>
       Internal: the shell used by the scrollback scenario.
   bench-shell <dir> [ascii]
-      Internal: the shell used by the tabs, minimized, windows and fallback
-      scenarios.
+      Internal: the shell used by the tabs, minimized, windows, fallback,
+      blocks, search and links scenarios.
 ";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -149,6 +201,9 @@ enum Scenario {
     Minimized,
     Windows,
     Fallback,
+    Blocks,
+    Search,
+    Links,
 }
 
 struct Opts {
@@ -179,7 +234,14 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                     Some("minimized") => Scenario::Minimized,
                     Some("windows") => Scenario::Windows,
                     Some("fallback") => Scenario::Fallback,
-                    _ => return Err("--scenario needs idle, scrollback, tabs, minimized, windows or fallback".into()),
+                    Some("blocks") => Scenario::Blocks,
+                    Some("search") => Scenario::Search,
+                    Some("links") => Scenario::Links,
+                    _ => {
+                        return Err("--scenario needs idle, scrollback, tabs, minimized, windows, fallback, blocks, \
+                                    search or links"
+                            .into());
+                    }
                 }
             }
             other => return Err(format!("unknown argument: {other}")),
@@ -720,7 +782,10 @@ impl Commands {
 /// `cmd.1`, ... in order: `title <name>` sets the title `bench:<name>`,
 /// `fill` prints one screen of corpus text, `stream <ms>` keeps printing
 /// screens of it for that long, `fallback` prints the fallback block and
-/// sets the title `bench:fallback <CJK>`.
+/// sets the title `bench:fallback <CJK>`, `lines <n>` prints `n` corpus
+/// lines (from `LINES_SEED`), `links <n>` the same lines with an OSC 8
+/// link each, `blocks <n> <lines> [plain]` prints `n` command blocks (see
+/// `push_block`) and `clear` clears the screen and the scrollback.
 fn bench_shell(args: &[String]) -> Result<(), String> {
     let (dir, ascii) = match args {
         [dir] => (dir, false),
@@ -754,6 +819,38 @@ fn bench_shell(args: &[String]) -> Result<(), String> {
                 let ms = ms.parse().map_err(|_| format!("bench-shell: bad stream time {ms:?}"))?;
                 stream(&mut out, &mut corpus, &mut buf, ms).map_err(io)?;
             }
+            Some(("lines", n)) => {
+                let n = n.parse().map_err(|_| format!("bench-shell: bad line count {n:?}"))?;
+                let mut corpus = Corpus::new(LINES_SEED);
+                emit_chunked(&mut out, &mut buf, n, |_, buf| {
+                    corpus.line(buf);
+                })
+                .map_err(io)?;
+            }
+            Some(("links", n)) => {
+                let n = n.parse().map_err(|_| format!("bench-shell: bad line count {n:?}"))?;
+                let (mut corpus, mut line) = (Corpus::new(LINES_SEED), String::with_capacity(512));
+                emit_chunked(&mut out, &mut buf, n, |i, buf| push_link_line(buf, &mut line, &mut corpus, i))
+                    .map_err(io)?;
+            }
+            Some(("blocks", a)) => {
+                let bad = || format!("bench-shell: blocks needs <n> <lines> [plain], got {a:?}");
+                let mut it = a.split(' ');
+                let n = it.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
+                let lines = it.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
+                let marks = match it.next() {
+                    None => true,
+                    Some("plain") => false,
+                    Some(_) => return Err(bad()),
+                };
+                let mut corpus = Corpus::new(BLOCKS_SEED);
+                emit_chunked(&mut out, &mut buf, n, |i, buf| push_block(buf, &mut corpus, i, lines, marks))
+                    .map_err(io)?;
+            }
+            _ if cmd == "clear" => {
+                out.write_all(b"\x1b[H\x1b[2J\x1b[3J").map_err(io)?;
+                out.flush().map_err(io)?;
+            }
             _ if cmd == "fill" => fill_screen(&mut out, &mut corpus, &mut buf).map_err(io)?,
             _ if cmd == "fallback" => {
                 let [a, b, c] = screenshot::FALLBACK;
@@ -774,6 +871,157 @@ fn bench_shell(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Prints `n` items, each appended to `buf` by `push(i, buf)`, in writes of
+/// about 64 KiB.
+fn emit_chunked(
+    out: &mut std::fs::File,
+    buf: &mut String,
+    n: usize,
+    mut push: impl FnMut(usize, &mut String),
+) -> std::io::Result<()> {
+    buf.clear();
+    for i in 0..n {
+        push(i, buf);
+        if buf.len() >= 64 * 1024 {
+            out.write_all(buf.as_bytes())?;
+            buf.clear();
+        }
+    }
+    out.write_all(buf.as_bytes())?;
+    buf.clear();
+    out.flush()
+}
+
+/// Appends block `i` of the blocks scenario: a prompt line with its
+/// command, then `lines` corpus lines. With `marks` they carry the OSC 133
+/// marks a shell integration emits (`A` prompt `B` command `C` output
+/// `D;<exit>`, every seventh block exiting 1), and every hundredth block
+/// starts with an OSC 7 for a new directory. Without them the text is the
+/// same, so the two outputs differ only by the marks.
+fn push_block(out: &mut String, corpus: &mut Corpus, i: usize, lines: usize, marks: bool) {
+    use std::fmt::Write as _;
+    let mark = |out: &mut String, m: &str| {
+        if marks {
+            let _ = write!(out, "\x1b]133;{m}\x07");
+        }
+    };
+    if marks && i.is_multiple_of(100) {
+        let _ = write!(out, "\x1b]7;file://localhost/C:/bench/dir{}\x07", i / 100);
+    }
+    mark(out, "A");
+    out.push_str("PS C:\\bench> ");
+    mark(out, "B");
+    let _ = write!(out, "echo block {i}\r\n");
+    mark(out, "C");
+    for _ in 0..lines {
+        corpus.line(out);
+    }
+    if marks {
+        let _ = write!(out, "\x1b]133;D;{}\x07", u8::from(i % 7 == 6));
+    }
+}
+
+/// Appends corpus line `i` with its first word of 3 or more letters (or the
+/// whole line) in an OSC 8 link, `id=<k>;https://example.com/<k>` with `k`
+/// cycling through `LINK_URIS`, as real output repeats links. `line` is
+/// scratch.
+fn push_link_line(out: &mut String, line: &mut String, corpus: &mut Corpus, i: usize) {
+    use std::fmt::Write as _;
+    line.clear();
+    corpus.line(line);
+    let body = line.strip_suffix("\r\n").unwrap_or(line);
+    let (start, end) = link_word(body).unwrap_or((0, body.len()));
+    let k = i % LINK_URIS;
+    let _ = write!(
+        out,
+        "{}\x1b]8;id={k};https://example.com/{k}\x1b\\{}\x1b]8;;\x1b\\{}\r\n",
+        &body[..start],
+        &body[start..end],
+        &body[end..]
+    );
+}
+
+/// Byte range of the first run of 3 or more ASCII letters in `s` outside
+/// its SGR sequences.
+fn link_word(s: &str) -> Option<(usize, usize)> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == 0x1b {
+            // `ESC [ ... m`
+            while i < b.len() && b[i] != b'm' {
+                i += 1;
+            }
+            i += 1;
+        } else if b[i].is_ascii_alphabetic() {
+            let start = i;
+            while i < b.len() && b[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            if i - start >= 3 {
+                return Some((start, i));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Matches of `needle` (lowercase) in the first `lines` lines the `lines`
+/// command prints, without their SGR and case-insensitively, as the
+/// search's default: what a full search must report.
+fn corpus_matches(lines: usize, needle: &str) -> (usize, usize) {
+    let mut corpus = Corpus::new(LINES_SEED);
+    let (mut raw, mut text) = (String::new(), String::new());
+    let (mut matches, mut with) = (0, 0);
+    for _ in 0..lines {
+        raw.clear();
+        corpus.line(&mut raw);
+        text.clear();
+        let mut esc = false;
+        for c in raw.chars() {
+            match c {
+                '\x1b' => esc = true,
+                'm' if esc => esc = false,
+                _ if !esc => text.extend(c.to_lowercase()),
+                _ => {}
+            }
+        }
+        let n = text.matches(needle).count();
+        matches += n;
+        with += usize::from(n > 0);
+    }
+    (matches, with)
+}
+
+/// Sets the title `bench:<name>#<n>` after the commands sent so far and
+/// waits for it: everything printed before it has been parsed. Returns the
+/// terminal's stats from its `bench title=` line.
+fn bench_sync(t: &mut Launched, cmds: &mut Commands, name: &str, timeout: Duration) -> Result<TermStats, String> {
+    let title = format!("{name}#{}", cmds.next);
+    cmds.send(&format!("title {title}"))?;
+    match t.wait_line(&format!("bench title=bench:{title} "), timeout)? {
+        Some(rest) => Ok(parse_stats(&rest)),
+        None => Err(format!("the output before bench:{title} never finished")),
+    }
+}
+
+/// Sends `title <op>#<n>[ <arg>]` and waits up to `wait` for the app's
+/// `bench op=<op> ` ack; returns the rest of it, or `None` when nothing
+/// answers the op (a later milestone's): the scenario reports it skipped.
+fn bench_try(
+    t: &mut Launched,
+    cmds: &mut Commands,
+    op: &str,
+    arg: &str,
+    wait: Duration,
+) -> Result<Option<String>, String> {
+    let sep = if arg.is_empty() { "" } else { " " };
+    cmds.send(&format!("title {op}#{}{sep}{arg}", cmds.next))?;
+    t.wait_line(&format!("bench op={op} "), wait)
+}
+
 /// Sends `title <op>#<n>` and waits for the app's `bench op=<op>` ack;
 /// returns the rest of the ack line. ConPTY only forwards a title that
 /// changed, hence the unique suffix.
@@ -791,12 +1039,21 @@ struct Stats {
     frames: u64,
     ticks: u64,
     cpu_ms: u64,
+    /// The longest frame since the previous `bench:stats`, up to the
+    /// present.
+    frame_max_us: u64,
 }
 
 fn bench_stats(t: &mut Launched, cmds: &mut Commands) -> Result<Stats, String> {
     let line = bench_step(t, cmds, "stats")?;
     let get = |k| field(&line, k).ok_or_else(|| format!("bad stats ack: {line}"));
-    Ok(Stats { at: Instant::now(), frames: get("frames")?, ticks: get("ticks")?, cpu_ms: get("ui_cpu_ms")? })
+    Ok(Stats {
+        at: Instant::now(),
+        frames: get("frames")?,
+        ticks: get("ticks")?,
+        cpu_ms: get("ui_cpu_ms")?,
+        frame_max_us: get("frame_max_us")?,
+    })
 }
 
 fn bench_tabs(o: &Opts) -> Result<bool, String> {
@@ -1385,6 +1642,280 @@ fn bench_fallback(o: &Opts) -> Result<bool, String> {
     Ok(ok && ready_ok && title_ok)
 }
 
+/// Private Bytes `b − a` in MB, signed.
+fn delta_mb(a: Mem, b: Mem) -> f64 {
+    mb(b.private) - mb(a.private)
+}
+
+fn verdict(ok: bool) -> &'static str {
+    if ok { "PASS" } else { "FAIL" }
+}
+
+fn bench_blocks(o: &Opts) -> Result<bool, String> {
+    let exe = terminal_exe(o)?;
+    let extra = format!("[scrollback]\nlines = {BLOCKS_SCROLLBACK}\n\n");
+    let dir = bench_setup("blocks", "bench-shell", &[], &extra)?;
+    let mut cmds = Commands { dir: dir.clone(), next: 0 };
+    let mut t = Launched::spawn(&exe, &[("APPDATA", &dir)])?;
+    let first_frame = t.first_frame_ms()?;
+    std::thread::sleep(Duration::from_secs(o.settle));
+    let idle = sample(t.pid);
+    let ingest = Duration::from_secs(600);
+
+    // The output alone, cleared, then the same output with the marks.
+    cmds.send(&format!("blocks {BLOCKS} {BLOCK_LINES} plain"))?;
+    let plain_stats = bench_sync(&mut t, &mut cmds, "plain", ingest)?;
+    let plain = sample_stable(t.pid, Duration::from_secs(30));
+    cmds.send("clear")?;
+    bench_sync(&mut t, &mut cmds, "cleared", Duration::from_secs(60))?;
+    let plain_cleared = sample_stable(t.pid, Duration::from_secs(30));
+    let t0 = Instant::now();
+    cmds.send(&format!("blocks {BLOCKS} {BLOCK_LINES}"))?;
+    let marked_stats = bench_sync(&mut t, &mut cmds, "marked", ingest)?;
+    let ingest_s = t0.elapsed().as_secs_f64();
+    let marked = sample_stable(t.pid, Duration::from_secs(30));
+    let list = bench_try(&mut t, &mut cmds, "blocks", "", SKIP_AFTER)?;
+    cmds.send("clear")?;
+    bench_sync(&mut t, &mut cmds, "cleared", Duration::from_secs(60))?;
+    let cleared = sample_stable(t.pid, Duration::from_secs(30));
+    let (kids, log) = t.finish();
+
+    let name = exe_name(&exe);
+    println!(
+        "mem-bench: blocks, {BLOCKS} blocks of 1 + {BLOCK_LINES} lines, with and without OSC 133 marks (settle {} s)",
+        o.settle
+    );
+    print_header();
+    print_mem(&format!("{name} idle"), idle, "");
+    print_mem(&format!("{name} output, no marks"), plain, &format!("   {:+.2} MB", delta_mb(idle, plain)));
+    print_mem(&format!("{name} cleared"), plain_cleared, "");
+    print_mem(&format!("{name} output with marks"), marked, &format!("   {:+.2} MB", delta_mb(idle, marked)));
+    print_mem(&format!("{name} after clear"), cleared, "");
+    print_children(&kids);
+    print_first_frame(first_frame);
+    for (label, s) in [("no marks", &plain_stats), ("with marks", &marked_stats)] {
+        println!(
+            "  terminal {label}: {} cols, {} scrollback lines, {:.2} MB heap by Term accounting",
+            s.cols,
+            s.lines,
+            mb(s.heap_bytes)
+        );
+    }
+    println!("  ingest with marks: {ingest_s:.1} s");
+    let lines = BLOCKS * (1 + BLOCK_LINES);
+    let evicted = plain_stats.lines != marked_stats.lines || marked_stats.lines + 64 < lines;
+    if evicted {
+        println!("  WARNING: expected ~{lines} scrollback lines in both runs");
+    }
+    print_log(&log);
+
+    let per_block = (marked.private as f64 - plain.private as f64) / BLOCKS as f64;
+    let heap_per_block = (marked_stats.heap_bytes as f64 - plain_stats.heap_bytes as f64) / BLOCKS as f64;
+    let block_ok = per_block < BLOCK_BUDGET_B;
+    println!(
+        "  per block {per_block:+.1} B private over the output alone ({heap_per_block:+.1} B by Term accounting), \
+         budget {BLOCK_BUDGET_B:.0} B: {}",
+        verdict(block_ok)
+    );
+    match &list {
+        Some(ack) => {
+            let (n, bytes) = (field(ack, "blocks").unwrap_or(0), field(ack, "bytes").unwrap_or(0));
+            println!("  bench:blocks: {n} blocks, {bytes} B ({:.1} B per block)", bytes as f64 / n.max(1) as f64);
+        }
+        None => println!("  bench:blocks: skipped (no BlockList yet)"),
+    }
+    let left = delta_mb(idle, cleared);
+    let returned = left < RETURNED_SLACK_MB;
+    println!("  after clear: {left:.1} MB above idle, memory returned: {}", if returned { "yes" } else { "NO" });
+    Ok(block_ok && returned && !evicted)
+}
+
+fn bench_search(o: &Opts) -> Result<bool, String> {
+    let exe = terminal_exe(o)?;
+    let lines = o.lines;
+    let dir = bench_setup("search", "bench-shell", &[], &format!("[scrollback]\nlines = {lines}\n\n"))?;
+    let mut cmds = Commands { dir: dir.clone(), next: 0 };
+    let mut t = Launched::spawn(&exe, &[("APPDATA", &dir)])?;
+    let first_frame = t.first_frame_ms()?;
+    std::thread::sleep(Duration::from_secs(o.settle));
+    let idle = sample(t.pid);
+
+    cmds.send(&format!("lines {lines}"))?;
+    let stats = bench_sync(&mut t, &mut cmds, "filled", Duration::from_secs(600))?;
+    let full = sample_stable(t.pid, Duration::from_secs(30));
+
+    let s0 = bench_stats(&mut t, &mut cmds)?;
+    // The worst case first (every page scanned), then a word with matches
+    // to step through.
+    let mut searches = Vec::new();
+    for needle in [SEARCH_NONE, SEARCH_WORD] {
+        let ack = bench_try(&mut t, &mut cmds, "search", needle, SEARCH_WAIT)?;
+        let open = ack.as_ref().map(|_| sample_stable(t.pid, Duration::from_secs(30)));
+        searches.push((needle, ack, open));
+    }
+    let mut nexts = 0;
+    for _ in 0..SEARCH_NEXT {
+        if bench_try(&mut t, &mut cmds, "search-next", "", SKIP_AFTER)?.is_none() {
+            break;
+        }
+        nexts += 1;
+    }
+    let s1 = bench_stats(&mut t, &mut cmds)?;
+    let close = bench_try(&mut t, &mut cmds, "search-close", "", SKIP_AFTER)?;
+    let closed = sample_stable(t.pid, Duration::from_secs(30));
+
+    let palette = bench_try(&mut t, &mut cmds, "palette", PALETTE_FILTER, SKIP_AFTER)?;
+    let palette_open = palette.as_ref().map(|_| sample_stable(t.pid, Duration::from_secs(30)));
+    let palette_close = bench_try(&mut t, &mut cmds, "palette-close", "", SKIP_AFTER)?;
+    let palette_closed = sample_stable(t.pid, Duration::from_secs(30));
+    let (kids, log) = t.finish();
+
+    let name = exe_name(&exe);
+    println!("mem-bench: search, {lines} corpus lines, then the palette (settle {} s)", o.settle);
+    print_header();
+    print_mem(&format!("{name} idle"), idle, "");
+    print_mem(&format!("{name} full scrollback"), full, &format!("   {:+.2} MB", delta_mb(idle, full)));
+    for (needle, _, open) in &searches {
+        if let Some(m) = open {
+            print_mem(&format!("{name} search {needle:?} open"), *m, &format!("   {:+.2} MB", delta_mb(full, *m)));
+        }
+    }
+    print_mem(&format!("{name} search closed"), closed, &format!("   {:+.2} MB", delta_mb(full, closed)));
+    if let Some(m) = palette_open {
+        print_mem(&format!("{name} palette open"), m, &format!("   {:+.2} MB", delta_mb(closed, m)));
+    }
+    let back = format!("   {:+.2} MB", delta_mb(closed, palette_closed));
+    print_mem(&format!("{name} palette closed"), palette_closed, &back);
+    print_children(&kids);
+    print_first_frame(first_frame);
+    println!(
+        "  terminal: {} cols, {} scrollback lines, {:.2} MB heap by Term accounting",
+        stats.cols,
+        stats.lines,
+        mb(stats.heap_bytes)
+    );
+    print_log(&log);
+
+    let mut ok = true;
+    let mut answered = false;
+    for (needle, ack, open) in &searches {
+        let (want, with) = corpus_matches(lines, needle);
+        let Some(ack) = ack else {
+            println!("  search {needle:?}: skipped (expected {want} matches in {with} lines)");
+            continue;
+        };
+        answered = true;
+        let (matches, ms) = (field(ack, "matches"), field(ack, "ms").unwrap_or(u64::MAX));
+        let fast = ms < SEARCH_BUDGET_MS;
+        let found = matches == Some(want as u64);
+        println!(
+            "  search {needle:?}: {} matches (expected {want}): {}; {ms} ms (budget {SEARCH_BUDGET_MS} ms): {}",
+            matches.map_or("no".into(), |m| m.to_string()),
+            verdict(found),
+            verdict(fast)
+        );
+        let open = open.map_or(0.0, |m| delta_mb(full, m));
+        let small = open < SEARCH_OPEN_BUDGET_MB;
+        println!("  search {needle:?} open: {open:+.2} MB, budget {SEARCH_OPEN_BUDGET_MB:.0} MB: {}", verdict(small));
+        ok &= fast && found && small;
+    }
+    if nexts == 0 {
+        println!("  search-next: skipped");
+    } else {
+        let all = nexts == SEARCH_NEXT;
+        println!("  search-next: {nexts} of {SEARCH_NEXT} acked: {}", verdict(all));
+        ok &= all;
+    }
+    let frames = s1.frames - s0.frames;
+    let frame_ok = s1.frame_max_us < FRAME_BUDGET_US;
+    println!(
+        "  longest frame while searching: {} µs over {frames} frames (budget {FRAME_BUDGET_US} µs): {}",
+        s1.frame_max_us,
+        verdict(frame_ok)
+    );
+    ok &= frame_ok;
+    match close {
+        Some(_) => {
+            let left = delta_mb(full, closed);
+            let back = left < CLOSED_SLACK_MB;
+            let v = verdict(back);
+            println!("  search closed: {left:+.2} MB from before it opened (within {CLOSED_SLACK_MB} MB): {v}");
+            ok &= back;
+        }
+        None if answered => {
+            println!("  search-close: no ack: FAIL");
+            ok = false;
+        }
+        None => println!("  search-close: skipped"),
+    }
+    match (palette_open, palette_close) {
+        (Some(open), Some(_)) => {
+            let (size, left) = (delta_mb(closed, open), delta_mb(closed, palette_closed));
+            let (small, back) = (size < PALETTE_BUDGET_MB, left < CLOSED_SLACK_MB);
+            let (vs, vb) = (verdict(small), verdict(back));
+            println!("  palette {PALETTE_FILTER:?} open: {size:+.2} MB, budget {PALETTE_BUDGET_MB} MB: {vs}");
+            println!("  palette closed: {left:+.2} MB from before it opened (within {CLOSED_SLACK_MB} MB): {vb}");
+            ok &= small && back;
+        }
+        (Some(_), None) => {
+            println!("  palette-close: no ack: FAIL");
+            ok = false;
+        }
+        (None, _) => println!("  palette: skipped"),
+    }
+    Ok(ok)
+}
+
+fn bench_links(o: &Opts) -> Result<bool, String> {
+    let exe = terminal_exe(o)?;
+    let lines = o.lines;
+    let dir = bench_setup("links", "bench-shell", &[], &format!("[scrollback]\nlines = {lines}\n\n"))?;
+    let mut cmds = Commands { dir: dir.clone(), next: 0 };
+    let mut t = Launched::spawn(&exe, &[("APPDATA", &dir)])?;
+    let first_frame = t.first_frame_ms()?;
+    std::thread::sleep(Duration::from_secs(o.settle));
+    let idle = sample(t.pid);
+
+    let t0 = Instant::now();
+    cmds.send(&format!("links {lines}"))?;
+    let stats = bench_sync(&mut t, &mut cmds, "done", Duration::from_secs(600))?;
+    let ingest = t0.elapsed();
+    let full = sample_stable(t.pid, Duration::from_secs(30));
+    cmds.send("clear")?;
+    bench_sync(&mut t, &mut cmds, "cleared", Duration::from_secs(60))?;
+    let cleared = sample_stable(t.pid, Duration::from_secs(30));
+    let (kids, log) = t.finish();
+
+    let name = exe_name(&exe);
+    println!("mem-bench: links, {lines} corpus lines with an OSC 8 link each (settle {} s)", o.settle);
+    print_header();
+    print_mem(&format!("{name} idle"), idle, "");
+    print_mem(&format!("{name} full scrollback"), full, "");
+    print_mem(&format!("{name} after clear"), cleared, "");
+    print_children(&kids);
+    print_first_frame(first_frame);
+    println!(
+        "  terminal: {} cols, {} scrollback lines, {:.2} MB heap by Term accounting ({:.1} B/line)",
+        stats.cols,
+        stats.lines,
+        mb(stats.heap_bytes),
+        stats.heap_bytes as f64 / stats.lines.max(1) as f64
+    );
+    println!("  ingest: {:.1} s", ingest.as_secs_f64());
+    if stats.lines + 64 < lines {
+        println!("  WARNING: expected ~{lines} scrollback lines, got {}", stats.lines);
+    }
+    print_log(&log);
+    let budget = o.budget.unwrap_or(SCROLLBACK_BUDGET_MB);
+    let added = delta_mb(idle, full);
+    let ok = added < budget;
+    println!("  links scrollback private delta {added:.1} MB, budget {budget:.0} MB: {}", verdict(ok));
+    let left = delta_mb(idle, cleared);
+    let returned = left < RETURNED_SLACK_MB;
+    println!("  after clear: {left:.1} MB above idle, memory returned: {}", if returned { "yes" } else { "NO" });
+    Ok(ok && returned)
+}
+
 /// The shell of the scrollback scenario: draws and erases one screen of
 /// corpus text (warming the renderer for the idle sample), waits for
 /// `<dir>/start`, prints
@@ -1432,6 +1963,9 @@ fn main() -> ExitCode {
             Scenario::Minimized => bench_minimized(&o),
             Scenario::Windows => bench_windows(&o),
             Scenario::Fallback => bench_fallback(&o),
+            Scenario::Blocks => bench_blocks(&o),
+            Scenario::Search => bench_search(&o),
+            Scenario::Links => bench_links(&o),
         }),
         Some("emit-corpus") => emit_corpus(&args[1..]).map(|()| true),
         Some("bench-shell") => bench_shell(&args[1..]).map(|()| true),
@@ -1453,5 +1987,68 @@ fn main() -> ExitCode {
             eprintln!("xtask: {e}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Prints the share of lines with each candidate word: run with
+    /// `--nocapture` to pick another `SEARCH_WORD`.
+    #[test]
+    fn search_words() {
+        let lines = SCROLLBACK_LINES;
+        for w in ["テスト", "cache hit", ":59:", ":30:"] {
+            let (m, with) = corpus_matches(lines, w);
+            eprintln!("{w:?}: {m} matches in {with} lines ({:.2} %)", 100.0 * with as f64 / lines as f64);
+        }
+        let (_, with) = corpus_matches(lines, SEARCH_WORD);
+        let share = with as f64 / lines as f64;
+        assert!((0.005..0.02).contains(&share), "{SEARCH_WORD:?} in {:.2} % of the lines", share * 100.0);
+        assert_eq!(corpus_matches(lines, SEARCH_NONE).0, 0);
+    }
+
+    #[test]
+    fn link_lines() {
+        assert_eq!(link_word("12:00:01.000 \x1b[32mINFO\x1b[0m the"), Some((18, 22)));
+        assert_eq!(link_word("42 ok \x1b[38;5;75mcargo\x1b[0m"), Some((16, 21)));
+        assert_eq!(link_word("42 = 3.14159 -> {"), None);
+        let (mut corpus, mut a, mut b) = (Corpus::new(LINES_SEED), String::new(), String::new());
+        let mut plain = Corpus::new(LINES_SEED);
+        for i in 0..2000 {
+            a.clear();
+            push_link_line(&mut a, &mut b, &mut corpus, i);
+            let k = i % LINK_URIS;
+            let open = format!("\x1b]8;id={k};https://example.com/{k}\x1b\\");
+            assert_eq!(a.matches(&open).count(), 1, "{a:?}");
+            assert_eq!(a.matches("\x1b]8;;\x1b\\").count(), 1, "{a:?}");
+            // The text is the corpus line's.
+            let mut want = String::new();
+            plain.line(&mut want);
+            assert_eq!(a.replace(&open, "").replace("\x1b]8;;\x1b\\", ""), want);
+        }
+    }
+
+    #[test]
+    fn blocks_differ_only_by_marks() {
+        let (mut a, mut b) = (String::new(), String::new());
+        let (mut ca, mut cb) = (Corpus::new(BLOCKS_SEED), Corpus::new(BLOCKS_SEED));
+        for i in 0..300 {
+            push_block(&mut a, &mut ca, i, BLOCK_LINES, true);
+            push_block(&mut b, &mut cb, i, BLOCK_LINES, false);
+        }
+        assert_eq!(a.matches("\x1b]133;A\x07").count(), 300);
+        assert_eq!(a.matches("\x1b]133;D;1\x07").count(), 300 / 7);
+        assert_eq!(a.matches("\x1b]7;").count(), 3);
+        assert_eq!(b.matches("\r\n").count(), 300 * (1 + BLOCK_LINES));
+        let mut stripped = String::new();
+        let mut rest = a.as_str();
+        while let Some(i) = rest.find("\x1b]") {
+            stripped.push_str(&rest[..i]);
+            rest = &rest[i + rest[i..].find('\x07').unwrap() + 1..];
+        }
+        stripped.push_str(rest);
+        assert_eq!(stripped, b);
     }
 }

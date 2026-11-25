@@ -54,6 +54,9 @@ cargo xtask mem-bench --scenario tabs         # per-tab / per-pane cost, returne
 cargo xtask mem-bench --scenario minimized    # memory while minimized, no frames while minimized or cloaked
 cargo xtask mem-bench --scenario windows      # per-window cost (and GPU memory), returned on close
 cargo xtask mem-bench --scenario fallback     # first use of the font fallback (< 2 MB), none of it at idle
+cargo xtask mem-bench --scenario blocks       # per-block cost of OSC 133 blocks (< 64 B), returned on clear
+cargo xtask mem-bench --scenario search       # scrollback search and palette: memory open/closed, speed, frames
+cargo xtask mem-bench --scenario links        # 100k lines with an OSC 8 link each (< 15 MB)
 cargo clippy --workspace --all-targets
 cargo build --release --features alloc-count   # logs frames that allocate on the UI thread
 cargo xtask screenshot          # captures of the theme sample in both themes (target\screenshots)
