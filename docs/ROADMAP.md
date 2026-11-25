@@ -57,6 +57,7 @@ and each tab's shell are reported separately (every Windows terminal needs them)
 | Config | TOML at `%APPDATA%\brizna\config.toml`, `serde`, hot-reload with `ReadDirectoryChangesW` (no `notify`) |
 | Clipboard | Win32 clipboard API via the `windows` crate |
 | Graphemes | own clustering on top of `unicode-width` (no `unicode-segmentation`) |
+| Input editor | own `String` buffer with a grapheme-aware cursor (no `ropey`); literal search, own fuzzy scorer (no `regex`) |
 | Profiling | `tracing` + `tracing-tracy` (optional feature), `dhat` (optional feature) |
 
 ## Threads (one process for all windows and tabs)
@@ -89,7 +90,11 @@ and each tab's shell are reported separately (every Windows terminal needs them)
   [phase-2/](phase-2/README.md).
 - **Phase 3 — Blocks + input editor:** injected shell integration (pwsh and
   bash/zsh for WSL) emitting OSC 133/OSC 7, `BlockList`, block cards, input
-  editor (`ropey`), command palette, scrollback search.
+  editor (own buffer, no `ropey`) with history, command palette, scrollback
+  search, OSC 8 hyperlinks. *Gate: idle still < 35 MB with the integration
+  and the editor dock; each finished block < 64 B; search, palette and
+  history return their memory when closed.* Design:
+  [phase-3/](phase-3/README.md) (proposed).
 - **Phase 4 — Polish:** WT OpenConsole, Tracy, portable build, open-source
   prep (MIT/Apache-2.0).
 
@@ -156,6 +161,10 @@ Design, per-milestone measurements and the gate round:
 | 0 allocations per frame | 3 tabs, 2 splits, hover, thumb drag through cold pages — **PASS** |
 | Hidden tab under output | 0 frames, 0 % UI thread CPU — **PASS** |
 | Window and rendering checklists | **PASS** at 100, 125 and 150 %, both themes, vttest menu 3 |
+
+### Phase 3 — proposed (2026-11-25)
+
+Design and milestones: [phase-3/](phase-3/README.md).
 
 ### Known risks
 
