@@ -31,7 +31,7 @@ milestones it cites, not the whole phase.
 |---|---|---|
 | `crates/app` | `brizna-app` (bin `brizna`) | event loop, windows, input → PTY, wiring, manifest |
 | `crates/pty` | `brizna-pty` | ConPTY spawn/read/write/resize/exit notification |
-| `crates/term` | `brizna-term` | `Cell` (u64), `StyleTable`, grid, scrollback, VT (`vte::Perform`) |
+| `crates/term` | `brizna-term` | `Cell` (u64), `StyleTable`, grid, scrollback, VT (`vte::Perform`), OSC 133 `BlockList`, cwd |
 | `crates/render` | `brizna-render` | `Renderer` trait, D3D11 backend (shared `Gpu`, per-window `Surface`, font sets per scale), `Scene`, glyph atlas, HLSL (`fxc` in `build.rs`) |
 | `crates/theme` | `brizna-theme` | color tokens, dark and light themes, 256-color palette |
 | `crates/config` | `brizna-config` | TOML config at `%APPDATA%\brizna\config.toml` |

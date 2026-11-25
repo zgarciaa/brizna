@@ -29,7 +29,9 @@ cargo xtask mem-bench --scenario links                 # 100k lines with OSC 8 l
 The `blocks`, `search` and `links` scenarios (Phase 3) also use
 `bench-shell`. `blocks` prints 10k command blocks without and then with
 OSC 133 / OSC 7 marks (same text, same seed) and reports the per-block
-cost as the difference at full scrollback (< 64 B), plus `bench:blocks`.
+cost as the difference at full scrollback (< 64 B), plus `bench:blocks`
+(the `BlockList`'s own heap: ~52.7 B per block at 10k). The private delta
+moves by ±10 B between runs; `bench:blocks` is the stable number.
 `search` prints 100k corpus lines and runs `bench:search <text>`,
 `bench:search-next`, `bench:search-close`, then `bench:palette <filter>`
 and `bench:palette-close`; it checks memory while open and after closing,

@@ -39,7 +39,7 @@ once done, its results.
 |---|---|---|
 | 1 | Phase 3 design (these documents) | Proposed 2026-11-25 |
 | 2 | [Measurement first](m02-measurement.md) | Done 2026-11-25 |
-| 3 | [Semantic prompts and cwd](m03-semantic-prompts.md) | Proposed |
+| 3 | [Semantic prompts and cwd](m03-semantic-prompts.md) | Done 2026-11-25 |
 | 4 | [Shell integration](m04-shell-integration.md) | Proposed |
 | 5 | [Block cards](m05-block-cards.md) | Proposed |
 | 6 | [Block navigation and actions](m06-block-actions.md) | Proposed |

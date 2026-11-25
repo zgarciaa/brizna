@@ -13,11 +13,18 @@ description: Add or fix support for a VT/ANSI escape sequence (CSI, ESC, OSC, DE
     private, `b" "`, `b">"`, `b"!"`), args through `arg(i, default)`
   - `set_private_mode` / `set_mode` for `CSI ? Pm h/l` and `CSI Pm h/l`
   - `sgr` + `ext_color` for `CSI ... m`
-  - `esc_dispatch`, `osc_dispatch`
+  - `esc_dispatch`, `osc_dispatch` (OSC 0/2 title, 7, 9;9, 133)
 - `crates/term/src/grid.rs`: `Screen`, `Row`, damage (`mark`, `mark_range`)
 - `crates/term/src/scrollback.rs`: paged scrollback of logical lines (hot
   and compressed cold pages, `end_line`)
-- `crates/term/src/reflow.rs`: row layout and rewrap on resize
+- `crates/term/src/reflow.rs`: row layout and rewrap on resize; `Spot`
+  follows positions (block marks) through a relayout
+- `crates/term/src/blocks.rs`: `BlockList` of OSC 133 command blocks in
+  absolute lines; `crates/term/src/term/prompts.rs`: OSC 133 into it, and
+  the block remap on resize; `crates/term/src/term/cwd.rs`: OSC 7 and
+  OSC 9;9 working directory. Anything that moves rows (eviction, clears,
+  resize) must keep the blocks in step: see
+  `docs/phase-3/m03-semantic-prompts.md`
 - `crates/term/src/grapheme.rs`, `style.rs`, `tables.rs`: grapheme clusters,
   styles and the screens' tables (mark-and-sweep GC)
 - `crates/term/src/osc52.rs`: OSC 52 is cut out of the byte stream before
