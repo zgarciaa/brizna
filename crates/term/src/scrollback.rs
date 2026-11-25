@@ -1133,6 +1133,12 @@ impl Scrollback {
             + self.seg_rows.capacity() * size_of::<u16>()
     }
 
+    /// Tests: keeps only the newest pages holding `rows` rows hot.
+    #[cfg(test)]
+    pub(crate) fn set_hot_rows(&mut self, rows: usize) {
+        self.hot_rows = rows;
+    }
+
     #[cfg(test)]
     fn segments(&self) -> usize {
         self.pages.iter().map(|p| p.segs - p.first).sum()

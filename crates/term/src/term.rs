@@ -5,7 +5,8 @@
 //! autowrap and wide characters, cursor movement, erasing, line/char
 //! insertion and deletion, scroll regions, alternate screen, full SGR
 //! (16/256/truecolor, underline styles), DSR/DA, tab stops, the DEC special
-//! graphics charset, the window title via OSC 0/2 and grapheme clusters
+//! graphics charset, the window title via OSC 0/2, command blocks via
+//! OSC 133 (`prompts.rs`, `blocks.rs`) and grapheme clusters
 //! (zero-width codepoints join the previous cell, see `grapheme.rs`).
 //! On resize the primary screen is rewrapped (`reflow.rs`) and the
 //! scrollback laid out again at the new width. Text selection lives in
@@ -14,6 +15,7 @@
 //! Mouse modes (1000/1002/1003, SGR 1006) are tracked in `Modes`; the app
 //! encodes the reports.
 
+use crate::blocks::BlockList;
 use crate::cell::{Cell, GRAPHEME, SPACER, WIDE};
 use crate::grapheme::{GraphemeTable, MAX_CLUSTER_BYTES};
 use crate::grid::{Row, Screen};
@@ -23,9 +25,12 @@ use crate::scrollback::Scrollback;
 use crate::style::{Attrs, Color, Style, StyleId, StyleTable};
 use crate::tables::Tables;
 use unicode_width::UnicodeWidthChar;
+use std::time::Instant;
 use vte::{Params, Perform};
 
+mod prompts;
 mod selection;
+pub use prompts::PromptInfo;
 pub use selection::{SelectionKind, SelectionView, Side};
 
 /// Cursor shape requested by the application (DECSCUSR).
@@ -147,6 +152,13 @@ struct State {
     /// scrollback so far (see `selection.rs`). Never below its length.
     top_line: u64,
     selection: Option<selection::Selection>,
+    /// Command blocks from OSC 133 marks (see `prompts.rs`).
+    blocks: BlockList,
+    /// When the terminal was created: block times count from here.
+    epoch: Instant,
+    /// Tests: the clock `now_ms` reads instead of `epoch`.
+    #[cfg(test)]
+    fake_ms: Option<u32>,
     full_damage: bool,
     cols: usize,
     lines: usize,
@@ -186,6 +198,10 @@ impl Term {
                 display_offset: 0,
                 top_line: 0,
                 selection: None,
+                blocks: BlockList::new(),
+                epoch: Instant::now(),
+                #[cfg(test)]
+                fake_ms: None,
                 full_damage: true,
                 cols,
                 lines,
@@ -327,6 +343,7 @@ impl Term {
         if s.scrollback.len() != before {
             s.display_offset = s.display_offset.min(s.scrollback.len());
             s.check_selection();
+            s.check_blocks();
             s.full_damage = true;
         }
     }
@@ -630,6 +647,7 @@ impl State {
                 }
             }
             self.check_selection();
+            self.check_blocks();
         }
         let scr = self.scr();
         scr.rows[start..=end].rotate_left(n);
@@ -800,6 +818,7 @@ impl State {
         self.alt = false;
         self.scrollback.clear();
         self.drop_selection();
+        self.blocks.clear();
         self.cursor = Cursor::default();
         self.saved = [None, None];
         self.styles = StyleTable::new();
@@ -1161,6 +1180,7 @@ impl Perform for State {
                     }
                     3 => {
                         self.drop_selection();
+                        self.blocks.clear();
                         self.scrollback.clear();
                         self.display_offset = 0;
                         self.full_damage = true;
@@ -1314,8 +1334,8 @@ impl Perform for State {
             [b"0" | b"2", rest @ ..] if !rest.is_empty() => {
                 self.title = Some(String::from_utf8_lossy(&rest.join(&b';')).into_owned());
             }
+            [b"133", rest @ ..] if !rest.is_empty() => self.osc_133(rest),
             // OSC 52 never gets here (see `osc52.rs`).
-            // OSC 7 (cwd), 8 (hyperlinks), 133 (blocks): Phase 3.
             _ => {}
         }
     }

@@ -18,4 +18,4 @@ pub use cell::Cell;
 pub use grapheme::GraphemeTable;
 pub use style::{Attrs, Color, Style, StyleId, StyleTable};
 pub use tables::Tables;
-pub use term::{CursorStyle, Modes, MouseMode, SelectionKind, SelectionView, Side, Term};
+pub use term::{CursorStyle, Modes, MouseMode, PromptInfo, SelectionKind, SelectionView, Side, Term};

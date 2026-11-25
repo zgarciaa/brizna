@@ -1,0 +1,367 @@
+//! OSC 133 semantic prompts: the marks a shell integration emits around
+//! every command, kept as a `BlockList` (see `blocks.rs`).
+//!
+//! `OSC 133 ; A` prompt start, `; B` input start, `; C` output start,
+//! `; D [; <exit>]` command finished (FinalTerm / iTerm2 / VS Code
+//! semantics; xterm has none). Extra `key=value` parameters (`aid=`, `k=`,
+//! `cl=`) are accepted and ignored; the exit code is the first parameter
+//! after `D` that is a number, and a missing one is unknown, not 0. Exit
+//! codes past `i32` (a Windows NTSTATUS such as `3221225477`) wrap into it.
+//!
+//! A mark is taken at the cursor, in absolute lines (see `selection.rs`);
+//! a pending wrap puts it at column `cols`. Marks on the alternate screen
+//! are ignored: it has no blocks. ED 3 and RIS clear the list; rows
+//! evicted from the scrollback drop the blocks that ended in them.
+
+use super::{State, Term};
+use crate::blocks::{BlockEvents, BlockList, LinePos};
+
+/// Where the prompt the shell is waiting at starts, and where its input
+/// starts once `B` arrived.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PromptInfo {
+    pub prompt: LinePos,
+    pub input: Option<LinePos>,
+}
+
+impl Term {
+    /// The command blocks of the primary screen and the scrollback.
+    pub fn blocks(&self) -> &BlockList {
+        &self.s.blocks
+    }
+
+    /// The prompt the shell is waiting at: an open block whose command has
+    /// not run yet. `None` on the alternate screen.
+    pub fn at_prompt(&self) -> Option<PromptInfo> {
+        if self.s.alt {
+            return None;
+        }
+        self.s.blocks.at_prompt().map(|b| PromptInfo { prompt: b.prompt(), input: b.input() })
+    }
+
+    /// What changed in the blocks since the last call (for the UI's
+    /// damage).
+    pub fn take_block_event(&mut self) -> BlockEvents {
+        self.s.blocks.take_events()
+    }
+}
+
+impl State {
+    /// The cursor as a block position.
+    fn cursor_pos(&self) -> LinePos {
+        let col = self.cursor.col + self.cursor.pending_wrap as usize;
+        LinePos::new(self.top_line + self.cursor.row as u64, col.min(u16::MAX as usize) as u16)
+    }
+
+    /// Milliseconds since the terminal was created.
+    fn now_ms(&self) -> u32 {
+        #[cfg(test)]
+        if let Some(ms) = self.fake_ms {
+            return ms;
+        }
+        self.epoch.elapsed().as_millis().min(u32::MAX as u128) as u32
+    }
+
+    /// `OSC 133 ; <kind> [; <params>]`; `params` starts at the kind.
+    pub(super) fn osc_133(&mut self, params: &[&[u8]]) {
+        if self.alt {
+            return;
+        }
+        let pos = self.cursor_pos();
+        match params[0] {
+            b"A" => self.blocks.prompt(pos),
+            b"B" => self.blocks.input(pos),
+            b"C" => {
+                let now = self.now_ms();
+                self.blocks.output(pos, now);
+            }
+            b"D" => {
+                let exit = params[1..].iter().find_map(|p| std::str::from_utf8(p).ok()?.parse::<i64>().ok());
+                let now = self.now_ms();
+                self.blocks.end(pos, exit.map(|e| e as i32), now);
+                // The prompt row heads the block's card (milestone 5).
+                if let Some(prompt) = self.blocks.iter().next_back().map(|b| b.prompt())
+                    && let Some(row) = prompt.line.checked_sub(self.top_line)
+                {
+                    self.screens[0].mark(row as usize);
+                }
+            }
+            // P (prompt kind), L (fresh line) and anything else: ignored.
+            _ => return,
+        }
+        let row = self.cursor.row;
+        self.scr().mark(row);
+    }
+
+    /// Drops the blocks that ended in rows the scrollback evicted.
+    pub(super) fn check_blocks(&mut self) {
+        if !self.blocks.is_empty() {
+            self.blocks.drop_before(self.top_line - self.scrollback.len() as u64);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blocks::Block;
+
+    const A: &[u8] = b"\x1b]133;A\x07";
+    const B: &[u8] = b"\x1b]133;B\x07";
+    const C: &[u8] = b"\x1b]133;C\x07";
+
+    fn p(line: u64, col: u16) -> LinePos {
+        LinePos::new(line, col)
+    }
+
+    /// Text of `pos`'s line from its column on, trimmed.
+    fn text_at(t: &mut Term, pos: LinePos) -> String {
+        let Some((cells, tables, _)) = t.s.line(pos.line) else { return String::new() };
+        let mut s = String::new();
+        cells.iter().skip(pos.col as usize).for_each(|&c| tables.push_text(c, &mut s));
+        s.trim_end().to_string()
+    }
+
+    /// View rows that changed, then clears the damage.
+    fn dirty(t: &mut Term) -> Vec<usize> {
+        let mut v = Vec::new();
+        t.for_each_dirty_row(|i, _, _| v.push(i));
+        t.clear_damage();
+        v
+    }
+
+    /// A whole command as a shell integration prints it: prompt, input,
+    /// `lines` output lines, then `D;<exit>`.
+    fn command(t: &mut Term, cmd: &str, lines: usize, exit: &str) {
+        t.advance(A);
+        t.advance(b"PS> ");
+        t.advance(B);
+        t.advance(format!("{cmd}\r\n").as_bytes());
+        t.advance(C);
+        for i in 0..lines {
+            t.advance(format!("{cmd}.{i}\r\n").as_bytes());
+        }
+        t.advance(format!("\x1b]133;{exit}\x07").as_bytes());
+    }
+
+    fn only(t: &Term) -> Block {
+        assert_eq!(t.blocks().len(), 1);
+        *t.blocks().get(0).unwrap()
+    }
+
+    #[test]
+    fn marks_make_a_block() {
+        let mut t = Term::new(20, 5, 100);
+        t.advance(A);
+        t.advance(b"PS> ");
+        assert_eq!(t.at_prompt(), Some(PromptInfo { prompt: p(0, 0), input: None }));
+        t.advance(B);
+        assert_eq!(t.at_prompt(), Some(PromptInfo { prompt: p(0, 0), input: Some(p(0, 4)) }));
+        t.advance(b"echo hi\r\n");
+        t.advance(C);
+        assert_eq!(t.at_prompt(), None);
+        assert!(t.blocks().open().is_some_and(Block::is_running));
+        t.advance(b"hi\r\n\x1b]133;D;0\x07");
+        let b = only(&t);
+        assert_eq!((b.prompt(), b.input(), b.output(), b.end()), (p(0, 0), Some(p(0, 4)), Some(p(1, 0)), Some(p(2, 0))));
+        assert_eq!(b.exit(), Some(0));
+        assert_eq!(text_at(&mut t, b.prompt()), "PS> echo hi");
+        assert_eq!(text_at(&mut t, b.input().unwrap()), "echo hi");
+        assert_eq!(text_at(&mut t, b.output().unwrap()), "hi");
+    }
+
+    #[test]
+    fn st_terminator_and_extra_parameters() {
+        let mut t = Term::new(20, 5, 100);
+        t.advance(b"\x1b]133;A;aid=1;cl=m\x1b\\PS> \x1b]133;B;k=i\x1b\\");
+        assert_eq!(t.at_prompt(), Some(PromptInfo { prompt: p(0, 0), input: Some(p(0, 4)) }));
+        // Nothing of the prompt leaked as text.
+        assert_eq!(text_at(&mut t, p(0, 0)), "PS>");
+    }
+
+    #[test]
+    fn exit_codes() {
+        for (d, exit) in [
+            ("D;0", Some(0)),
+            ("D;1", Some(1)),
+            ("D;-1", Some(-1)),
+            ("D", None),
+            ("D;", None),
+            ("D;x", None),
+            ("D;aid=7;2", Some(2)),
+            // STATUS_ACCESS_VIOLATION as a Windows exit code.
+            ("D;3221225477", Some(-1073741819)),
+        ] {
+            let mut t = Term::new(20, 5, 100);
+            command(&mut t, "c", 1, d);
+            assert_eq!(only(&t).exit(), exit, "{d}");
+            assert!(only(&t).is_finished(), "{d}");
+        }
+    }
+
+    #[test]
+    fn other_kinds_are_ignored() {
+        let mut t = Term::new(20, 5, 100);
+        t.advance(b"\x1b]133;P;k=i\x07\x1b]133;L\x07\x1b]133\x07\x1b]133;E;ls\x07");
+        assert!(t.blocks().is_empty());
+        assert!(t.take_block_event().is_empty());
+    }
+
+    #[test]
+    fn pending_wrap_puts_the_mark_past_the_last_column() {
+        let mut t = Term::new(4, 3, 100);
+        t.advance(A);
+        t.advance(b"PS> ");
+        t.advance(B);
+        assert_eq!(t.at_prompt().and_then(|i| i.input), Some(p(0, 4)));
+        t.advance(b"x");
+        assert_eq!(text_at(&mut t, p(1, 0)), "x");
+    }
+
+    #[test]
+    fn block_from_the_scrollback_to_the_screen() {
+        let mut t = Term::new(20, 3, 100);
+        command(&mut t, "cmd", 10, "D;0");
+        let b = only(&t);
+        // The prompt and most of the output scrolled off the 3-row screen.
+        assert_eq!((b.prompt(), b.output(), b.end()), (p(0, 0), Some(p(1, 0)), Some(p(11, 0))));
+        assert!(t.scrollback_len() > 0 && b.prompt().line < t.s.top_line);
+        assert_eq!(text_at(&mut t, b.prompt()), "PS> cmd");
+        assert_eq!(text_at(&mut t, b.output().unwrap()), "cmd.0");
+        assert_eq!(text_at(&mut t, p(10, 0)), "cmd.9");
+    }
+
+    #[test]
+    fn blocks_in_cold_pages_read_back() {
+        let mut t = Term::new(20, 3, 100_000);
+        t.s.scrollback.set_hot_rows(0);
+        for i in 0..300 {
+            command(&mut t, &format!("cmd{i}"), 10, "D;0");
+        }
+        assert!(t.s.scrollback.page_counts().1 > 0, "no cold page");
+        assert_eq!(t.blocks().len(), 300);
+        for i in [0, 1, 150, 298, 299] {
+            let b = *t.blocks().get(i).unwrap();
+            assert_eq!(text_at(&mut t, b.prompt()), format!("PS> cmd{i}"));
+            assert_eq!(text_at(&mut t, b.output().unwrap()), format!("cmd{i}.0"));
+            assert_eq!(b.end().unwrap().line - b.prompt().line, 11);
+        }
+    }
+
+    #[test]
+    fn evicted_blocks_are_dropped() {
+        // Each block takes 2 lines (prompt, one output line): 20 lines,
+        // 3 on the screen and 5 in the scrollback.
+        let mut t = Term::new(20, 3, 5);
+        for i in 0..10 {
+            t.advance(A);
+            t.advance(format!("PS> c{i}\r\n").as_bytes());
+            t.advance(C);
+            t.advance(b"o\r\n\x1b]133;D;0\x07");
+        }
+        let first = t.s.top_line - t.scrollback_len() as u64;
+        assert_eq!(first, 13);
+        assert_eq!(t.blocks().len(), 4);
+        assert_eq!(t.blocks().get(0).unwrap().prompt(), p(12, 0));
+        assert!(t.take_block_event().contains(BlockEvents::DROPPED));
+        // A running block stays after its prompt is evicted; the finished
+        // ones before it go.
+        t.advance(A);
+        t.advance(b"PS> big\r\n");
+        t.advance(C);
+        for _ in 0..20 {
+            t.advance(b"o\r\n");
+        }
+        assert_eq!(t.blocks().len(), 1);
+        assert!(t.blocks().open().is_some_and(Block::is_running));
+        // It ends on line 41; with 4 more lines the scrollback (5 rows)
+        // still holds it, and a lower cap evicts it.
+        t.advance(b"\x1b]133;D;0\x07");
+        for _ in 0..4 {
+            t.advance(b"o\r\n");
+        }
+        assert_eq!(t.blocks().len(), 1);
+        t.set_scrollback_lines(1);
+        assert!(t.blocks().is_empty());
+    }
+
+    #[test]
+    fn ed3_and_ris_clear_the_blocks_ed2_does_not() {
+        let mut t = Term::new(20, 5, 100);
+        command(&mut t, "c", 1, "D;0");
+        let _ = t.take_block_event();
+        t.advance(b"\x1b[2J");
+        assert_eq!(t.blocks().len(), 1);
+        assert!(t.take_block_event().is_empty());
+        t.advance(b"\x1b[3J");
+        assert!(t.blocks().is_empty());
+        assert_eq!(t.blocks().heap_bytes(), 0);
+        assert_eq!(t.take_block_event(), BlockEvents::DROPPED);
+        command(&mut t, "c", 1, "D;0");
+        t.advance(b"\x1bc");
+        assert!(t.blocks().is_empty());
+    }
+
+    #[test]
+    fn alt_screen_marks_are_ignored() {
+        let mut t = Term::new(20, 5, 100);
+        t.advance(A);
+        t.advance(b"PS> ");
+        t.advance(b"\x1b[?1049h");
+        assert_eq!(t.at_prompt(), None);
+        t.advance(b"\x1b[?1049l");
+        assert!(t.at_prompt().is_some());
+        // vim runs inside a block; marks it prints are not the shell's.
+        t.advance(B);
+        t.advance(b"vim\r\n");
+        t.advance(C);
+        t.advance(b"\x1b[?1049h\x1b]133;D;1\x07\x1b]133;A\x07\x1b[?1049l");
+        assert!(t.blocks().open().is_some_and(Block::is_running));
+        t.advance(b"\x1b]133;D;0\x07");
+        assert_eq!(only(&t).exit(), Some(0));
+    }
+
+    #[test]
+    fn marks_damage_their_rows() {
+        let mut t = Term::new(20, 5, 100);
+        t.advance(b"line0\r\nline1\r\n");
+        dirty(&mut t);
+        t.advance(A);
+        assert_eq!(dirty(&mut t), [2]);
+        t.advance(b"PS> ");
+        t.advance(B);
+        t.advance(b"cmd\r\n");
+        t.advance(C);
+        t.advance(b"x\r\n");
+        dirty(&mut t);
+        // D damages its row and the prompt's (the card header).
+        t.advance(b"\x1b]133;D;0\x07");
+        assert_eq!(dirty(&mut t), [2, 4]);
+    }
+
+    #[test]
+    fn duration_from_output_to_end() {
+        let mut t = Term::new(20, 5, 100);
+        t.advance(A);
+        t.advance(B);
+        t.s.fake_ms = Some(1000);
+        t.advance(C);
+        t.s.fake_ms = Some(1750);
+        t.advance(b"\x1b]133;D;0\x07");
+        let b = only(&t);
+        assert_eq!((b.started_ms(), b.duration_ms()), (Some(1000), Some(750)));
+    }
+
+    #[test]
+    fn events_for_the_ui() {
+        let mut t = Term::new(20, 5, 100);
+        assert!(t.take_block_event().is_empty());
+        t.advance(A);
+        assert_eq!(t.take_block_event(), BlockEvents::OPENED);
+        t.advance(B);
+        t.advance(C);
+        assert!(t.take_block_event().is_empty());
+        t.advance(b"\x1b]133;D\x07");
+        assert_eq!(t.take_block_event(), BlockEvents::FINISHED);
+    }
+}

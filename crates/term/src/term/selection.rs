@@ -133,7 +133,7 @@ impl State {
     /// Cells of `line`, the tables that resolve them and whether the line
     /// continues on the next row. Scrollback rows may be shorter than
     /// `cols` (the rest is empty).
-    fn line(&mut self, line: u64) -> Option<(&[Cell], Tables<'_>, bool)> {
+    pub(super) fn line(&mut self, line: u64) -> Option<(&[Cell], Tables<'_>, bool)> {
         if line < self.first_line() || line > self.last_line() {
             return None;
         }
