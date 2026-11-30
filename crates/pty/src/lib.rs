@@ -29,6 +29,9 @@ pub struct PtyConfig {
     pub program: String,
     pub args: Vec<String>,
     pub cwd: Option<PathBuf>,
+    /// Variables set for the child on top of this process's environment
+    /// (empty: the child inherits it unchanged).
+    pub env: Vec<(String, String)>,
     pub cols: u16,
     pub rows: u16,
 }
@@ -85,6 +88,31 @@ fn quote_arg(arg: &str, out: &mut String) {
     }
     out.extend(std::iter::repeat_n('\\', backslashes * 2));
     out.push('"');
+}
+
+/// A `CreateProcessW` environment block: this process's variables with
+/// `overrides` replacing or adding to them (names compare case-insensitively,
+/// as Windows does), sorted by name, each `NAME=value\0`, then a final `\0`.
+pub fn environment_block(overrides: &[(String, String)]) -> Vec<u16> {
+    let upper = |s: &str| s.to_uppercase();
+    let mut vars: Vec<(String, String)> = std::env::vars_os()
+        .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+        .filter(|(k, _)| !overrides.iter().any(|(o, _)| upper(o) == upper(k)))
+        .collect();
+    vars.extend(overrides.iter().cloned());
+    vars.sort_by_cached_key(|(k, _)| upper(k));
+    let mut block = Vec::new();
+    for (k, v) in &vars {
+        block.extend(k.encode_utf16());
+        block.push(u16::from(b'='));
+        block.extend(v.encode_utf16());
+        block.push(0);
+    }
+    if vars.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    block
 }
 
 pub fn command_line(program: &str, args: &[String]) -> String {
@@ -171,6 +199,7 @@ impl Pty {
 
                 let mut cmd = to_wide(&command_line(&cfg.program, &cfg.args));
                 let cwd = cfg.cwd.as_ref().map(|p| to_wide(&p.to_string_lossy()));
+                let env = (!cfg.env.is_empty()).then(|| environment_block(&cfg.env));
                 let mut pi = PROCESS_INFORMATION::default();
                 CreateProcessW(
                     PCWSTR::null(),
@@ -179,7 +208,7 @@ impl Pty {
                     None,
                     false,
                     EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
-                    None,
+                    env.as_ref().map(|e| e.as_ptr().cast::<c_void>()),
                     cwd.as_ref().map_or(PCWSTR::null(), |w| PCWSTR(w.as_ptr())),
                     &si.StartupInfo,
                     &mut pi,
@@ -285,11 +314,28 @@ mod tests {
     }
 
     #[test]
+    fn environment_overrides() {
+        let block = environment_block(&[("Path".into(), "X".into()), ("BRIZNA_NEW".into(), "1".into())]);
+        let text = String::from_utf16(&block).unwrap();
+        assert!(text.ends_with("\0\0"));
+        let vars: Vec<&str> = text.trim_end_matches('\0').split('\0').collect();
+        // One PATH, the override, whatever case the inherited name had.
+        let paths: Vec<_> = vars.iter().filter(|v| v.to_uppercase().starts_with("PATH=")).collect();
+        assert_eq!(paths, [&"Path=X"]);
+        assert!(vars.contains(&"BRIZNA_NEW=1"));
+        let names: Vec<String> = vars.iter().map(|v| v.split('=').next().unwrap_or("").to_uppercase()).collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted);
+    }
+
+    #[test]
     fn spawn_cmd_echo() {
         let cfg = PtyConfig {
             program: "cmd.exe".into(),
-            args: vec!["/c".into(), "echo hello-pty".into()],
+            args: vec!["/c".into(), "echo hello-pty %BRIZNA_PTY_TEST%".into()],
             cwd: None,
+            env: vec![("BRIZNA_PTY_TEST".into(), "hello-env".into())],
             cols: 80,
             rows: 24,
         };
@@ -304,7 +350,7 @@ mod tests {
                     break;
                 }
                 out.extend_from_slice(&buf[..n]);
-                if String::from_utf8_lossy(&out).contains("hello-pty") {
+                if String::from_utf8_lossy(&out).contains("hello-env") {
                     break;
                 }
             }
@@ -314,6 +360,6 @@ mod tests {
         assert_eq!(code, 0);
         drop(pty);
         let out = reader_thread.join().unwrap();
-        assert!(String::from_utf8_lossy(&out).contains("hello-pty"));
+        assert!(String::from_utf8_lossy(&out).contains("hello-pty hello-env"));
     }
 }

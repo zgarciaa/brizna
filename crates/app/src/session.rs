@@ -53,7 +53,7 @@ impl Session {
         let mut spawned = None;
         for (program, args) in shell_candidates(cfg) {
             let stem = Path::new(&program).file_stem().map_or_else(|| program.clone(), |s| s.to_string_lossy().into());
-            let pc = PtyConfig { program, args, cwd: cwd.clone(), cols: cols as u16, rows: rows as u16 };
+            let pc = PtyConfig { program, args, cwd: cwd.clone(), env: Vec::new(), cols: cols as u16, rows: rows as u16 };
             match Pty::spawn(&pc) {
                 Ok(s) => {
                     spawned = Some((s, stem));
