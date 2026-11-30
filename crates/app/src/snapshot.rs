@@ -16,7 +16,7 @@ fn resolve(color: Color, default: Rgba, theme: &Theme) -> Rgba {
 }
 
 #[inline]
-fn frame_cell(cell: Cell, tables: Tables<'_>, theme: &Theme, reverse_screen: bool) -> FrameCell {
+pub(crate) fn frame_cell(cell: Cell, tables: Tables<'_>, theme: &Theme, reverse_screen: bool) -> FrameCell {
     let st = tables.style(cell);
     let a = st.attrs;
     let mut fg = resolve(st.fg, theme.foreground, theme);

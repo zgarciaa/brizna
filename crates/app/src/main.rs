@@ -9,6 +9,8 @@ mod chrome;
 mod cloak;
 mod clipboard;
 mod config_watch;
+mod dock;
+mod editor;
 mod input;
 mod keymap;
 mod mouse;

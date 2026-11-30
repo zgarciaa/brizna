@@ -16,9 +16,10 @@ use crate::keymap::{self, Action as KeyAction};
 use crate::mouse::{self, Action, Button};
 use crate::panes::{self, Dir, Metrics, NodeIdx};
 use crate::scrollbar::{self, ScrollInfo};
+use crate::dock;
+use crate::editor::{self, Multiline};
 use crate::session::Session;
-use crate::snapshot;
-use crate::shell::StartDir;
+use crate::shell::{ShellKind, StartDir};
 use crate::system_theme;
 use crate::tabs::{self, Pane, PaneId, Tab};
 use crate::ui_sample;
@@ -38,7 +39,7 @@ use windows::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::platform::windows::{Color, EventLoopBuilderExtWindows, WindowExtWindows};
@@ -80,7 +81,7 @@ pub enum UserEvent {
 /// `mem-bench` and `chrome-check` operations, from `bench:<op>[#<n>][ <args>]`
 /// titles (`BRIZNA_BENCH` only). Queued while a frame or a tick takes a
 /// pane's outbox and run after it, since they change the tab list. Ops
-/// nobody answers yet (`search`, `palette`, `editor-type`, ...: Phase 3)
+/// nobody answers yet (`search`, `palette`, ...: Phase 3)
 /// are not parsed and get no ack; `mem-bench` reports them as skipped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BenchOp {
@@ -97,6 +98,8 @@ enum BenchOp {
     WindowNew,
     WindowClose,
     Blocks,
+    EditorType,
+    EditorSubmit,
 }
 
 impl BenchOp {
@@ -120,6 +123,8 @@ impl BenchOp {
             "window-new" => Self::WindowNew,
             "window-close" => Self::WindowClose,
             "blocks" => Self::Blocks,
+            "editor-type" => Self::EditorType,
+            "editor-submit" => Self::EditorSubmit,
             _ => return None,
         })
     }
@@ -139,6 +144,8 @@ impl BenchOp {
             Self::WindowNew => "window-new",
             Self::WindowClose => "window-close",
             Self::Blocks => "blocks",
+            Self::EditorType => "editor-type",
+            Self::EditorSubmit => "editor-submit",
         }
     }
 }
@@ -187,7 +194,7 @@ struct WindowState {
     /// last.
     bench_opened: Vec<Opened>,
     /// `BRIZNA_BENCH` only: ops waiting for the frame or tick to end.
-    bench_ops: Vec<BenchOp>,
+    bench_ops: Vec<(BenchOp, String)>,
     scale: f64,
     visibility: Visibility,
     /// DWM cloaks the window (another virtual desktop); the last state the
@@ -207,6 +214,10 @@ struct WindowState {
     restored: Option<(Instant, HiddenStats)>,
     modifiers: ModifiersState,
     focused: bool,
+    /// The IME is allowed: the focused pane's editor is active.
+    ime_allowed: bool,
+    /// The editor caret the IME window was last placed at.
+    ime_caret: Option<(usize, usize)>,
     mouse: Mouse,
     /// Shown, after its first present.
     shown: bool,
@@ -515,7 +526,8 @@ impl Outbox {
         if let Some((cols, lines, bytes)) = self.stats {
             eprintln!("bench title={title} cols={cols} scrollback_lines={lines} scrollback_heap_bytes={bytes}");
             if let Some(op) = BenchOp::parse(&title) {
-                win.bench_ops.push(op);
+                let args = title.split_once(' ').map_or("", |(_, a)| a);
+                win.bench_ops.push((op, args.to_string()));
             }
         }
         let tab = &mut win.tabs[t];
@@ -1024,6 +1036,8 @@ impl App {
             restored: None,
             modifiers: ModifiersState::empty(),
             focused: true,
+            ime_allowed: false,
+            ime_caret: None,
             mouse: Mouse::default(),
             shown: false,
             frames: 0,
@@ -1114,6 +1128,8 @@ impl App {
         let win = &mut self.windows[w];
         let t = win.active;
         let now = Instant::now();
+        // The focused pane's editor caret, for the IME.
+        let mut ime_caret = None;
         for p in 0..win.tabs[t].panes.len() {
             let tab = &mut win.tabs[t];
             let focused = tab.focus == tab.panes[p].id;
@@ -1130,12 +1146,33 @@ impl App {
                 }
                 pane.scroll = scroll;
                 let cursor = self.cfg.cursor.shape;
-                snapshot::update(&mut pane.frame, &mut term, self.theme, cursor, win.focused && focused);
+                let enabled = self.cfg.editor.enabled;
+                let (dock, editor, frame) = (&mut pane.dock, &pane.editor, &mut pane.frame);
+                let shown = dock::update(dock, editor, enabled, frame, &mut term, self.theme, cursor, win.focused && focused);
+                if focused && shown {
+                    ime_caret = pane.dock.caret;
+                }
                 term.clear_damage();
                 Outbox::take(&mut term, self.bench)
             };
             outbox.apply(win, t, p);
         }
+        // The IME composes only into the editor; the window it opens
+        // follows the caret.
+        if win.ime_allowed != ime_caret.is_some() {
+            win.ime_allowed = ime_caret.is_some();
+            win.window.set_ime_allowed(win.ime_allowed);
+        }
+        if ime_caret.is_some() && ime_caret != win.ime_caret {
+            let pane = win.pane();
+            if let Some((row, col)) = ime_caret {
+                let (cw, ch) = (win.cell.width as f64, win.cell.height as f64);
+                let x = (pane.frame.rect.x + pane.frame.padding[0]) as f64 + col as f64 * cw;
+                let y = (pane.frame.rect.y + pane.frame.padding[1]) as f64 + row as f64 * ch;
+                win.window.set_ime_cursor_area(PhysicalPosition::new(x, y), PhysicalSize::new(cw, ch));
+            }
+        }
+        win.ime_caret = ime_caret;
         self.frames += 1;
         win.frames += 1;
         let theme = self.theme;
@@ -1152,9 +1189,22 @@ impl App {
             drag: win.mouse.tab_drag.filter(|d| d.active).map(|d| (d.index, layout.drag_x(pointer_x, d.grab_dx))),
         };
         chrome::build(&mut win.scene, &layout, theme, win.ui, win.scale, &bar, win.tabs.iter().map(Tab::title));
+        // Each editor dock's band reaches its pane's edges (under the pane,
+        // which draws nothing over its default background), with a line on
+        // top.
+        let tab = &win.tabs[t];
+        for p in &tab.panes {
+            if let Some(top) = p.dock.top() {
+                let f = &p.frame;
+                let y = (f.rect.y + f.padding[1] + top as f32 * win.cell.height as f32).round();
+                let h = win.scale.round().max(1.0) as f32;
+                let band = Rect::new(f.rect.x, y, f.rect.w, (f.rect.y + f.rect.h - y).max(0.0));
+                win.scene.under.push(Prim::Rect { rect: band, color: theme.block_header.0 });
+                win.scene.over.push(Prim::Rect { rect: Rect::new(f.rect.x, y - h, f.rect.w, h), color: theme.divider.0 });
+            }
+        }
         // The splits: dividers (the dragged one in the accent) and a dim
         // over every pane but the focused one.
-        let tab = &win.tabs[t];
         for d in &tab.dividers {
             let color = if win.mouse.divider == Some(d.node) { theme.accent } else { theme.divider };
             win.scene.over.push(Prim::Rect { rect: d.rect, color: color.0 });
@@ -1922,10 +1972,10 @@ impl App {
             let id = self.windows[i].id;
             // Taken and put back, so the buffer is reused.
             let mut ops = std::mem::take(&mut self.windows[i].bench_ops);
-            for op in ops.drain(..) {
+            for (op, args) in ops.drain(..) {
                 // An op may close a window and move the others.
                 let Some(w) = self.window_index(id) else { break };
-                self.bench_op(w, op);
+                self.bench_op(w, op, &args);
             }
             if let Some(w) = self.window_index(id) {
                 self.windows[w].bench_ops = ops;
@@ -1944,7 +1994,7 @@ impl App {
     /// panes=<n>` (`tab-new`, `split`, `close` and the window ops by the
     /// code that does them). Dropping a `Session` closes its pseudoconsole
     /// after unregistering the exit wait, so it never sends `ChildExited`.
-    fn bench_op(&mut self, w: usize, op: BenchOp) {
+    fn bench_op(&mut self, w: usize, op: BenchOp, args: &str) {
         match op {
             BenchOp::TabNew => {
                 if let Some(id) = self.open_tab(w) {
@@ -2021,6 +2071,30 @@ impl App {
                 eprintln!("bench op=blocks pane={} blocks={n} bytes={bytes}", pane.id.0);
                 return;
             }
+            // Typed into the focused pane's editor as from the keyboard;
+            // acked with whether it was active and the buffer's length.
+            BenchOp::EditorType => {
+                let typed = self.editor_target(w).map(|(pane, ..)| {
+                    pane.editor.type_text(args);
+                    (pane.id.0, pane.editor.text().len())
+                });
+                self.windows[w].window.request_redraw();
+                let id = self.windows[w].pane().id.0;
+                let (active, len) = typed.map_or((0, 0), |(_, len)| (1, len));
+                eprintln!("bench op=editor-type pane={id} active={active} len={len}");
+                return;
+            }
+            // Enter in the editor: acked with the bytes written to the shell.
+            BenchOp::EditorSubmit => {
+                let written = self.editor_submit(w);
+                let id = self.windows[w].pane().id.0;
+                eprintln!(
+                    "bench op=editor-submit pane={id} active={} bytes={}",
+                    u8::from(written.is_some()),
+                    written.unwrap_or(0)
+                );
+                return;
+            }
             // Opened at the end of the iteration (it needs the event loop),
             // acked there.
             BenchOp::WindowNew => {
@@ -2037,6 +2111,196 @@ impl App {
         }
         let active = self.windows.get(w).map_or(0, |win| win.active);
         eprintln!("bench op={} panes={} active={active}", op.name(), self.pane_count());
+    }
+
+    /// The focused pane of window `w`, if its editor is active: how a
+    /// multi-line buffer reaches its shell, the prompt it is at, and whether
+    /// the grid has a selection.
+    fn editor_target(&mut self, w: usize) -> Option<(&mut Pane, Multiline, u64, bool)> {
+        let enabled = self.cfg.editor.enabled;
+        let win = &mut self.windows[w];
+        let t = win.active;
+        let pane = win.tabs[t].focused_mut();
+        let (mode, prompt, grid_sel) = {
+            let term = pane.session.term.lock();
+            dock::active_prompt(&term, enabled, pane.dock.parked)?;
+            let m = term.modes();
+            let mode = if m.bracketed_paste {
+                Multiline::Bracketed
+            } else if pane.session.kind == ShellKind::PowerShell && m.win32_input {
+                Multiline::ShiftEnter
+            } else {
+                Multiline::Joined
+            };
+            (mode, term.prompt_count(), term.has_selection())
+        };
+        Some((pane, mode, prompt, grid_sel))
+    }
+
+    /// Enter in the editor of window `w`'s focused pane: the buffer goes to
+    /// the shell as one write, and the editor steps aside until the next
+    /// prompt (the shell echoes the command into the grid). Returns the
+    /// bytes written, `None` if the editor is not active.
+    fn editor_submit(&mut self, w: usize) -> Option<usize> {
+        let (pane, mode, prompt, _) = self.editor_target(w)?;
+        let mut buf = Vec::with_capacity(pane.editor.text().len() + 2);
+        editor::submit_bytes(pane.editor.text(), mode, &mut buf);
+        pane.editor.reset();
+        pane.dock.preedit.clear();
+        pane.dock.parked = Some(prompt);
+        pane.session.term.lock().scroll_to_bottom();
+        let n = buf.len();
+        pane.session.write(buf);
+        self.windows[w].window.request_redraw();
+        Some(n)
+    }
+
+    /// A key for the focused pane's editor of window `w`, if the editor is
+    /// active. Returns `true` when the editor took it; `false` lets the key
+    /// go on to the shell as usual, after whatever the editor wrote (a
+    /// handover's buffer, Ctrl+C's emptied line).
+    fn editor_key(&mut self, w: usize, event: &KeyEvent, mods: Mods) -> bool {
+        let hwnd = self.windows[w].hwnd;
+        let Some((pane, mode, prompt, grid_sel)) = self.editor_target(w) else { return false };
+        // The release of a key the editor took (or of one pressed before
+        // the prompt) goes nowhere.
+        if event.state != ElementState::Pressed {
+            return true;
+        }
+        let key = &event.logical_key;
+        if is_modifier(key) {
+            return true;
+        }
+        let (shift, ctrl, alt) = (mods.shift, mods.ctrl, mods.alt);
+        let altgr = ctrl && alt;
+        let e = &mut pane.editor;
+        let ch = |c: &str| matches!(key, Key::Character(s) if s.eq_ignore_ascii_case(c));
+        match key {
+            Key::Named(NamedKey::Enter) if !ctrl && !alt => {
+                if shift {
+                    e.newline();
+                } else {
+                    self.swallow = Some(event.physical_key);
+                    self.editor_submit(w);
+                    return true;
+                }
+            }
+            // Handover: the line goes to the shell's own editor, which
+            // completes (Tab) or searches (Ctrl+R) in it until the next
+            // prompt.
+            Key::Named(NamedKey::Tab) if !ctrl && !alt => return self.editor_handover(w, mode, prompt),
+            _ if ctrl && !alt && !shift && ch("r") => return self.editor_handover(w, mode, prompt),
+            Key::Named(NamedKey::ArrowLeft) if !alt => e.left(ctrl, shift),
+            Key::Named(NamedKey::ArrowRight) if !alt => e.right(ctrl, shift),
+            // At the first or last line: history (milestone 8).
+            Key::Named(NamedKey::ArrowUp) if !ctrl && !alt => {
+                e.up(shift);
+            }
+            Key::Named(NamedKey::ArrowDown) if !ctrl && !alt => {
+                e.down(shift);
+            }
+            Key::Named(NamedKey::Home) if !alt => e.home(ctrl, shift),
+            Key::Named(NamedKey::End) if !alt => e.end(ctrl, shift),
+            Key::Named(NamedKey::Backspace) if !alt => e.backspace(ctrl),
+            Key::Named(NamedKey::Delete) if !alt => e.delete(ctrl),
+            Key::Named(NamedKey::Escape) if !ctrl && !alt => e.escape(),
+            // Local scrollback navigation stays.
+            Key::Named(NamedKey::PageUp | NamedKey::PageDown) if shift => return false,
+            _ if ctrl && !alt && !shift && ch("a") => e.select_all(),
+            _ if ctrl && !alt && ch("z") => {
+                if shift {
+                    e.redo();
+                } else {
+                    e.undo();
+                }
+            }
+            _ if ctrl && !alt && !shift && ch("y") => {
+                e.redo();
+            }
+            _ if ctrl && !alt && ch("v") => {
+                if let Some(text) = clipboard::get_text(hwnd) {
+                    e.insert(&text);
+                }
+            }
+            // Ctrl+C copies the editor's selection; a grid selection is the
+            // usual copy; else the line is dropped and ^C goes to the shell,
+            // which draws a new prompt. Ctrl+Shift+C copies either.
+            _ if ctrl && !alt && ch("c") => {
+                if let Some(text) = e.selected_text().filter(|_| !grid_sel || shift) {
+                    if let Err(err) = clipboard::set_text(hwnd, text) {
+                        eprintln!("copy: {err}");
+                    }
+                } else if grid_sel || shift {
+                    return false;
+                } else {
+                    e.reset();
+                    pane.dock.preedit.clear();
+                    return false;
+                }
+            }
+            // Ctrl+L clears the screen; other Ctrl and Alt combinations and
+            // keys the editor has no use for reach the shell while the line
+            // is empty (they would act on the shell's own, empty line).
+            _ if ctrl && !alt && !shift && ch("l") => return false,
+            Key::Named(_) | Key::Character(_) if (ctrl || alt) && !altgr => return !e.is_empty(),
+            _ => match event.text.as_deref().filter(|t| !t.is_empty() && !t.chars().any(char::is_control)) {
+                Some(t) => e.type_text(t),
+                None => return !e.is_empty(),
+            },
+        }
+        let mut term = pane.session.term.lock();
+        term.scroll_to_bottom();
+        term.clear_selection();
+        drop(term);
+        self.windows[w].window.request_redraw();
+        true
+    }
+
+    /// Tab or Ctrl+R in the editor: its buffer goes to the shell without
+    /// Enter, and the editor steps aside until the next prompt; the key
+    /// itself follows as usual (returns `false`).
+    fn editor_handover(&mut self, w: usize, mode: Multiline, prompt: u64) -> bool {
+        let win = &mut self.windows[w];
+        let pane = win.tabs[win.active].focused_mut();
+        let mut buf = Vec::new();
+        editor::handover_bytes(pane.editor.text(), mode, &mut buf);
+        pane.editor.reset();
+        pane.dock.preedit.clear();
+        pane.dock.parked = Some(prompt);
+        if !buf.is_empty() {
+            pane.session.write(buf);
+        }
+        false
+    }
+
+    /// IME input for window `w`: the composition shows in the editor, a
+    /// commit is typed into it (or sent to the shell when the editor is not
+    /// active, as typed text would be).
+    fn on_ime(&mut self, w: usize, ime: Ime) {
+        match ime {
+            Ime::Preedit(text, _) => {
+                let win = &mut self.windows[w];
+                let t = win.active;
+                let pane = win.tabs[t].focused_mut();
+                pane.dock.preedit.clear();
+                pane.dock.preedit.push_str(&text);
+                win.window.request_redraw();
+            }
+            Ime::Commit(text) => {
+                if let Some((pane, ..)) = self.editor_target(w) {
+                    pane.dock.preedit.clear();
+                    pane.editor.type_text(&text);
+                } else {
+                    let win = &mut self.windows[w];
+                    let t = win.active;
+                    let pane = win.tabs[t].focused_mut();
+                    pane.dock.preedit.clear();
+                    pane.session.write(text.into_bytes());
+                }
+                self.windows[w].window.request_redraw();
+            }
+            Ime::Enabled | Ime::Disabled => {}
+        }
     }
 
     /// Copies window `w`'s selection to the clipboard and clears it.
@@ -2057,8 +2321,19 @@ impl App {
     }
 
     fn paste(&mut self, w: usize) {
+        let hwnd = self.windows[w].hwnd;
+        let Some(text) = clipboard::get_text(hwnd).filter(|t| !t.is_empty()) else { return };
+        // Into the editor, kept multi-line, while it is active.
+        if let Some((pane, ..)) = self.editor_target(w) {
+            pane.editor.insert(&text);
+            let mut term = pane.session.term.lock();
+            term.scroll_to_bottom();
+            term.clear_selection();
+            drop(term);
+            self.windows[w].window.request_redraw();
+            return;
+        }
         let win = &self.windows[w];
-        let Some(text) = clipboard::get_text(win.hwnd).filter(|t| !t.is_empty()) else { return };
         let session = &win.pane().session;
         let bracketed = {
             let mut term = session.term.lock();
@@ -2086,6 +2361,10 @@ impl App {
         if pressed && let Some(a) = keymap::action(key, event.physical_key, mods, dragging) {
             self.swallow = Some(event.physical_key);
             self.key_action(w, a);
+            return;
+        }
+        // brizna's line editor, while the shell is at its prompt.
+        if self.editor_key(w, event, mods) {
             return;
         }
         // Clipboard keys (Windows Terminal style): Ctrl+Shift+C/V always,
@@ -2847,6 +3126,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             // Synthetic events (keys held while focus changes) are not typed.
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => self.on_key(w, &event),
+            WindowEvent::Ime(ime) => self.on_ime(w, ime),
             WindowEvent::MouseWheel { delta, .. } => self.on_wheel(w, delta),
             WindowEvent::MouseInput { state, button, .. } => self.on_mouse_button(w, state, button),
             WindowEvent::CursorMoved { position, .. } => self.on_cursor_moved(w, position),

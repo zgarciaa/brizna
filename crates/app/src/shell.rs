@@ -373,6 +373,7 @@ mod tests {
         assert_eq!(s.run("Write-Output ok"), Some(0));
         assert_eq!(s.run("Set-Location C:\\Windows"), Some(0));
         assert_eq!(s.term.cwd().map(|c| (c.path().to_string(), c.kind())), Some(("C:\\Windows".into(), brizna_term::CwdKind::Windows)));
+        s.editor(ShellKind::PowerShell);
         // Ctrl+C as the app sends it in win32-input-mode (a bare ^C does not
         // reach PSReadLine as the key).
         s.empty_line_and_ctrl_c("\x1b[67;46;3;1;8;1_\x1b[67;46;3;0;8;1_");
@@ -394,6 +395,67 @@ mod tests {
     }
 
     impl Live {
+        /// Writes `bytes` (an editor submit) and waits for the next prompt.
+        /// Returns the blocks that finished meanwhile and the output.
+        fn submit(&mut self, bytes: &[u8]) -> (Vec<brizna_term::Block>, String) {
+            use std::io::Write;
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let (at, n, before) = (self.log.len(), self.term.prompt_count(), self.term.blocks().len());
+            self.writer.write_all(bytes).unwrap();
+            self.until("the next prompt", |t| t.prompt_count() > n && t.at_prompt().is_some_and(|p| p.input.is_some()));
+            let blocks = self.term.blocks().iter().skip(before.saturating_sub(1)).filter(|b| b.is_finished()).copied().collect();
+            (blocks, String::from_utf8_lossy(&self.log[at..]).into_owned())
+        }
+
+        /// What the editor writes for Enter, and a handover then the key.
+        fn editor(&mut self, kind: ShellKind) {
+            use crate::editor::{Multiline, handover_bytes, submit_bytes};
+            let m = self.term.modes();
+            let mode = if m.bracketed_paste {
+                Multiline::Bracketed
+            } else if kind == ShellKind::PowerShell && m.win32_input {
+                Multiline::ShiftEnter
+            } else {
+                Multiline::Joined
+            };
+            let want = if kind == ShellKind::PowerShell { Multiline::ShiftEnter } else { Multiline::Bracketed };
+            assert_eq!(mode, want, "{:?}", self.term.modes());
+            // A multi-line buffer runs as one command: one block, both lines'
+            // output.
+            let text = if kind == ShellKind::PowerShell {
+                "Write-Output first\nWrite-Output second"
+            } else {
+                "echo first\necho second"
+            };
+            let mut buf = Vec::new();
+            submit_bytes(text, mode, &mut buf);
+            let (blocks, out) = self.submit(&buf);
+            assert_eq!(blocks.len(), 1, "{out:?}");
+            assert_eq!(blocks[0].exit(), Some(0));
+            assert!(out.contains("first\r\n") && out.contains("second\r\n"), "{out:?}");
+            // Tab hands the line to the shell, which completes it; the line
+            // is then the shell's.
+            let (partial, tab, rest) = if kind == ShellKind::PowerShell {
+                ("Write-Outp", "\x1b[9;15;9;1;0;1_\x1b[9;15;9;0;0;1_", " handed\r")
+            } else {
+                ("ech", "\t", " handed\r")
+            };
+            let mut buf = Vec::new();
+            handover_bytes(partial, mode, &mut buf);
+            buf.extend_from_slice(tab.as_bytes());
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            self.writer_write(&buf);
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            let (blocks, out) = self.submit(rest.as_bytes());
+            assert_eq!(blocks.last().and_then(|b| b.exit()), Some(0), "{out:?}");
+            assert!(out.contains("handed\r\n"), "{out:?}");
+        }
+
+        fn writer_write(&mut self, bytes: &[u8]) {
+            use std::io::Write;
+            self.writer.write_all(bytes).unwrap();
+        }
+
         /// An empty line and Ctrl+C at a prompt run nothing: a new prompt,
         /// no block finished.
         fn empty_line_and_ctrl_c(&mut self, ctrl_c: &str) {
@@ -425,6 +487,7 @@ mod tests {
         assert_eq!(s.term.cwd().map(|c| (c.path().to_string(), c.kind())), Some(("/tmp".into(), brizna_term::CwdKind::Posix)));
         // A multi-line command is one block.
         assert_eq!(s.run("for i in 1 2; do\necho $i\ndone"), Some(0));
+        s.editor(ShellKind::Wsl);
         s.empty_line_and_ctrl_c("\x03");
         s.write("exit\r");
     }

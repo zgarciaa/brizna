@@ -1,6 +1,8 @@
 //! Tabs and their panes: a tab holds its panes and the tree that lays them
 //! out (`panes::PaneTree`).
 
+use crate::dock::Dock;
+use crate::editor::Editor;
 use crate::panes::{self, Divider, Metrics, PaneTree};
 use crate::scrollbar::ScrollInfo;
 use crate::session::Session;
@@ -39,6 +41,9 @@ pub struct Pane {
     pub scroll_until: Option<Instant>,
     /// The thumb the last frame drew, if any.
     pub thumb: Option<Rect>,
+    /// The input editor's buffer and its dock (`[editor] enabled`).
+    pub editor: Editor,
+    pub dock: Dock,
 }
 
 impl Pane {
@@ -58,6 +63,8 @@ impl Pane {
             scroll: ScrollInfo::default(),
             scroll_until: None,
             thumb: None,
+            editor: Editor::default(),
+            dock: Dock::default(),
         }
     }
 

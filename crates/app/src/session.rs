@@ -25,6 +25,8 @@ const READ_BUF: usize = 64 * 1024;
 pub struct Session {
     pub term: Arc<FairMutex<Term>>,
     pub wakeup_pending: Arc<AtomicBool>,
+    /// What the shell is, from its program's file stem.
+    pub kind: ShellKind,
     tx: mpsc::Sender<Vec<u8>>,
     pty: Pty,
 }
@@ -62,13 +64,13 @@ impl Session {
             let pc = PtyConfig { program, args: l.args, cwd: l.cwd, env: l.env, cols: cols as u16, rows: rows as u16 };
             match Pty::spawn(&pc) {
                 Ok(s) => {
-                    spawned = Some((s, stem));
+                    spawned = Some((s, stem, kind));
                     break;
                 }
                 Err(e) => last_err = Some(e),
             }
         }
-        let Some(((mut pty, mut reader, mut writer), program)) = spawned else {
+        let Some(((mut pty, mut reader, mut writer), program, kind)) = spawned else {
             return Err(last_err.unwrap_or_else(|| io::Error::other("no shell configured")));
         };
 
@@ -116,7 +118,7 @@ impl Session {
             let _ = proxy.send_event(UserEvent::ChildExited(id, code));
         })?;
 
-        Ok((Self { term, wakeup_pending, tx, pty }, program))
+        Ok((Self { term, wakeup_pending, kind, tx, pty }, program))
     }
 
     pub fn write(&self, bytes: Vec<u8>) {
