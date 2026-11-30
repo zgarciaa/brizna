@@ -41,8 +41,8 @@ once done, its results.
 | 2 | [Measurement first](m02-measurement.md) | Done 2026-11-25 |
 | 3 | [Semantic prompts and cwd](m03-semantic-prompts.md) | Done 2026-11-25 |
 | 4 | [Shell integration](m04-shell-integration.md) | Done 2026-11-30 |
-| 5 | [Block cards](m05-block-cards.md) | Proposed |
-| 6 | [Block navigation and actions](m06-block-actions.md) | Proposed |
+| 5 | [Block cards](m05-block-cards.md) | Done 2026-11-30 |
+| 6 | [Block navigation and actions](m06-block-actions.md) | Done 2026-11-30 |
 | 7 | [Input editor](m07-input-editor.md) | Done 2026-11-30 |
 | 8 | [Command history](m08-history.md) | Proposed |
 | 9 | [Scrollback search](m09-search.md) | Proposed |
