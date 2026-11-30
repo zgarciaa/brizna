@@ -94,6 +94,15 @@ pub struct Theme {
     pub pane_dim: Rgba,
     /// Block card headers and the input editor dock.
     pub block_header: Rgba,
+    /// A finished command block's card behind its output: a step from
+    /// `background`.
+    pub block: Rgba,
+    /// A card's duration text, and its stripe when the exit is unknown.
+    pub block_meta: Rgba,
+    /// The stripe of a block that exited 0.
+    pub success: Rgba,
+    /// The stripe and the exit code of a block that failed.
+    pub error: Rgba,
 }
 
 impl Theme {
@@ -159,6 +168,10 @@ pub const DARK: Theme = Theme {
     scrollbar: DARK_FG.with_alpha(0x50),
     pane_dim: DARK_BG.with_alpha(0x66),
     block_header: Rgba::hex(0x1d1f24),
+    block: Rgba::hex(0x18191d),
+    block_meta: Rgba::hex(0x8a909c),
+    success: Rgba::hex(0x8ccf7e),
+    error: Rgba::hex(0xef6b73),
 };
 
 const LIGHT_BG: Rgba = Rgba::hex(0xf7f8fa);
@@ -191,7 +204,7 @@ pub const LIGHT: Theme = Theme {
         Rgba::hex(0x7d5c00), // bright yellow
         Rgba::hex(0x2a5bd8), // bright blue
         Rgba::hex(0x9a3cc0), // bright magenta
-        Rgba::hex(0x0b7d8f), // bright cyan
+        Rgba::hex(0x0a7787), // bright cyan
         Rgba::hex(0xeceef2), // bright white
     ],
     text_contrast: 0.2,
@@ -207,6 +220,10 @@ pub const LIGHT: Theme = Theme {
     scrollbar: LIGHT_FG.with_alpha(0x50),
     pane_dim: LIGHT_BG.with_alpha(0x80),
     block_header: Rgba::hex(0xeceef2),
+    block: Rgba::hex(0xf2f3f6),
+    block_meta: Rgba::hex(0x60666f),
+    success: Rgba::hex(0x2b7a2f),
+    error: Rgba::hex(0xc4313b),
 };
 
 #[cfg(test)]
@@ -260,12 +277,15 @@ mod tests {
             // The pair on the background's side is exempt: black and bright
             // black on a dark background, white and bright white on a light
             // one. Dark bright black still carries comments and parameters.
+            // Output is drawn on the background and on a block's card.
             let exempt = if t.dark { [0, 8] } else { [7, 15] };
-            for (i, &c) in t.ansi.iter().enumerate() {
-                if t.dark && i == 8 {
-                    at_least(t, "ansi 8", c, bg, 3.0);
-                } else if !exempt.contains(&i) {
-                    at_least(t, &format!("ansi {i}"), c, bg, 4.5);
+            for (under, name) in [(bg, "background"), (t.block, "block")] {
+                for (i, &c) in t.ansi.iter().enumerate() {
+                    if t.dark && i == 8 {
+                        at_least(t, &format!("ansi 8 on {name}"), c, under, 3.0);
+                    } else if !exempt.contains(&i) {
+                        at_least(t, &format!("ansi {i} on {name}"), c, under, 4.5);
+                    }
                 }
             }
             at_least(t, "foreground on selection", t.foreground, t.selection.over(bg), 4.5);
@@ -278,6 +298,27 @@ mod tests {
             at_least(t, "foreground on selection over block_header", t.foreground, t.selection.over(dock), 4.5);
             at_least(t, "cursor on block_header", t.cursor, dock, 3.0);
             at_least(t, "block_header against background", dock, t.background, 1.05);
+        }
+    }
+
+    #[test]
+    fn block_card_contrast() {
+        for t in [&DARK, &LIGHT] {
+            // Output on the card, the prompt and the command on its header.
+            at_least(t, "foreground on block", t.foreground, t.block, 7.0);
+            at_least(t, "foreground on selection over block", t.foreground, t.selection.over(t.block), 4.5);
+            // The header's text: the duration and the exit code.
+            at_least(t, "block_meta on block_header", t.block_meta, t.block_header, 4.5);
+            at_least(t, "error on block_header", t.error, t.block_header, 4.5);
+            // The stripes are graphics (3:1) against the card and the header.
+            for (c, name) in [(t.success, "success"), (t.error, "error"), (t.block_meta, "block_meta"), (t.accent, "accent")] {
+                at_least(t, &format!("{name} stripe on block"), c, t.block, 3.0);
+                at_least(t, &format!("{name} stripe on block_header"), c, t.block_header, 3.0);
+            }
+            // A card is a visible step from the background, and its header
+            // from the card.
+            at_least(t, "block against background", t.block, t.background, 1.03);
+            at_least(t, "block_header against block", t.block_header, t.block, 1.03);
         }
     }
 
