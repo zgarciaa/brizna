@@ -1,6 +1,7 @@
 //! Tabs and their panes: a tab holds its panes and the tree that lays them
 //! out (`panes::PaneTree`).
 
+use crate::blocks::{Card, View};
 use crate::dock::Dock;
 use crate::editor::Editor;
 use crate::panes::{self, Divider, Metrics, PaneTree};
@@ -44,6 +45,13 @@ pub struct Pane {
     /// The input editor's buffer and its dock (`[editor] enabled`).
     pub editor: Editor,
     pub dock: Dock,
+    /// The block cards the last frame drew, and the view they were
+    /// collected for (reused every frame).
+    pub cards: Vec<Card>,
+    pub view: View,
+    /// The prompt line of the card whose header the last frame pinned at
+    /// the top row.
+    pub sticky: Option<u64>,
 }
 
 impl Pane {
@@ -65,6 +73,9 @@ impl Pane {
             thumb: None,
             editor: Editor::default(),
             dock: Dock::default(),
+            cards: Vec::new(),
+            view: View::default(),
+            sticky: None,
         }
     }
 
@@ -77,6 +88,7 @@ impl Pane {
         (self.frame.cols, self.frame.rows) = (0, 0);
         // Not drawn: no thumb to take away later.
         (self.scroll_until, self.thumb) = (None, None);
+        (self.cards, self.sticky) = (Vec::new(), None);
         self.session.term.lock().release_caches();
     }
 }

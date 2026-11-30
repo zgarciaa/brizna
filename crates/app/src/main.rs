@@ -5,6 +5,7 @@
 #[cfg(feature = "alloc-count")]
 mod alloc_count;
 mod app;
+mod blocks;
 mod chrome;
 mod cloak;
 mod clipboard;

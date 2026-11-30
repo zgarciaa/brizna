@@ -7,6 +7,7 @@
 //! window by `WindowId`, user events by `PaneId` or HWND, all by linear
 //! search.
 
+use crate::blocks;
 use crate::chrome::{self, Button as ChromeButton, ChromeLayout, ChromeState, TabHit, TabHover};
 use crate::clipboard;
 use crate::cloak;
@@ -1147,8 +1148,23 @@ impl App {
                 pane.scroll = scroll;
                 let cursor = self.cfg.cursor.shape;
                 let enabled = self.cfg.editor.enabled;
+                // The visible block cards; a pinned header that comes, goes
+                // or changes gives the top row back to the terminal first.
+                pane.view = blocks::collect(&term, &mut pane.cards);
+                let sticky = pane.view.sticky.then(|| pane.cards[0]);
+                if sticky.map(|c| c.first) != pane.sticky {
+                    pane.sticky = sticky.map(|c| c.first);
+                    term.mark_all_dirty();
+                }
                 let (dock, editor, frame) = (&mut pane.dock, &pane.editor, &mut pane.frame);
                 let shown = dock::update(dock, editor, enabled, frame, &mut term, self.theme, cursor, win.focused && focused);
+                if let Some(card) = sticky.filter(|_| pane.dock.top().is_none_or(|d| d > 0)) {
+                    blocks::write_sticky(&mut pane.frame, &mut term, &card, self.theme);
+                    // The cursor never shows over the pinned header.
+                    if !shown && pane.frame.cursor.is_some_and(|c| c.row == 0) {
+                        pane.frame.cursor = None;
+                    }
+                }
                 if focused && shown {
                     ime_caret = pane.dock.caret;
                 }
@@ -1189,10 +1205,15 @@ impl App {
             drag: win.mouse.tab_drag.filter(|d| d.active).map(|d| (d.index, layout.drag_x(pointer_x, d.grab_dx))),
         };
         chrome::build(&mut win.scene, &layout, theme, win.ui, win.scale, &bar, win.tabs.iter().map(Tab::title));
+        // Block cards, under the panes (which draw nothing over their
+        // default background) and under the dock bands.
+        let tab = &win.tabs[t];
+        for p in &tab.panes {
+            blocks::build(&mut win.scene, &p.cards, p.view, &p.frame, p.dock.top(), theme, win.cell, win.ui, win.scale);
+        }
         // Each editor dock's band reaches its pane's edges (under the pane,
         // which draws nothing over its default background), with a line on
         // top.
-        let tab = &win.tabs[t];
         for p in &tab.panes {
             if let Some(top) = p.dock.top() {
                 let f = &p.frame;
