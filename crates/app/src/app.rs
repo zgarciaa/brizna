@@ -101,6 +101,10 @@ enum BenchOp {
     Blocks,
     EditorType,
     EditorSubmit,
+    PromptPrev,
+    PromptNext,
+    CopyLastCommand,
+    CopyLastOutput,
 }
 
 impl BenchOp {
@@ -126,6 +130,10 @@ impl BenchOp {
             "blocks" => Self::Blocks,
             "editor-type" => Self::EditorType,
             "editor-submit" => Self::EditorSubmit,
+            "prompt-prev" => Self::PromptPrev,
+            "prompt-next" => Self::PromptNext,
+            "copy-last-command" => Self::CopyLastCommand,
+            "copy-last-output" => Self::CopyLastOutput,
             _ => return None,
         })
     }
@@ -147,6 +155,10 @@ impl BenchOp {
             Self::Blocks => "blocks",
             Self::EditorType => "editor-type",
             Self::EditorSubmit => "editor-submit",
+            Self::PromptPrev => "prompt-prev",
+            Self::PromptNext => "prompt-next",
+            Self::CopyLastCommand => "copy-last-command",
+            Self::CopyLastOutput => "copy-last-output",
         }
     }
 }
@@ -1150,7 +1162,7 @@ impl App {
                 let enabled = self.cfg.editor.enabled;
                 // The visible block cards; a pinned header that comes, goes
                 // or changes gives the top row back to the terminal first.
-                pane.view = blocks::collect(&term, &mut pane.cards);
+                pane.view = blocks::collect(&term, pane.block_sel, &mut pane.cards);
                 let sticky = pane.view.sticky.then(|| pane.cards[0]);
                 if sticky.map(|c| c.first) != pane.sticky {
                     pane.sticky = sticky.map(|c| c.first);
@@ -1979,7 +1991,45 @@ impl App {
                 let start = self.start_dir(w);
                 self.open_requests.push((false, start));
             }
+            KeyAction::PrevPrompt | KeyAction::NextPrompt => {
+                self.prompt_jump(w, a == KeyAction::PrevPrompt);
+            }
         }
+    }
+
+    /// Ctrl+Shift+Up / Down in window `w`'s focused pane: the previous or
+    /// next prompt at its top row (`blocks::jump`). `None` on the alternate
+    /// screen, where the key goes to the app; else whether the view moved
+    /// (the scrollbar shows for a while when it did).
+    fn prompt_jump(&mut self, w: usize, up: bool) -> Option<bool> {
+        let win = &mut self.windows[w];
+        let pane = win.tabs[win.active].focused_mut();
+        let mut term = pane.session.term.lock();
+        if term.is_alt_screen() {
+            return None;
+        }
+        let (sel, moved) = blocks::jump(&mut term, pane.block_sel, up);
+        drop(term);
+        pane.block_sel = sel;
+        win.window.request_redraw();
+        Some(moved)
+    }
+
+    /// "Copy last command" or "Copy last output" (`output`) of window `w`'s
+    /// focused pane, through the clipboard path a selection takes. Returns
+    /// the bytes copied.
+    fn copy_last(&mut self, w: usize, output: bool) -> usize {
+        let win = &self.windows[w];
+        let text = {
+            let mut term = win.pane().session.term.lock();
+            if output { blocks::last_output(&mut term) } else { blocks::last_command(&mut term) }
+        };
+        let Some(text) = text else { return 0 };
+        if let Err(e) = clipboard::set_text(win.hwnd, &text) {
+            eprintln!("copy: {e}");
+            return 0;
+        }
+        text.len()
     }
 
     /// Runs the bench ops queued by frames and ticks, window by window.
@@ -2114,6 +2164,44 @@ impl App {
                     u8::from(written.is_some()),
                     written.unwrap_or(0)
                 );
+                return;
+            }
+            // Ctrl+Shift+Up / Down `<n>` times (1 by default) in the focused
+            // pane, stopping when the view no longer moves; acked with the
+            // jumps that moved it, those that left a block's first row at
+            // the top (or the view at the bottom), and where it ended.
+            BenchOp::PromptPrev | BenchOp::PromptNext => {
+                let n = args.trim().parse::<usize>().unwrap_or(1);
+                let up = op == BenchOp::PromptPrev;
+                let win = &mut self.windows[w];
+                let pane = win.tabs[win.active].focused_mut();
+                let mut term = pane.session.term.lock();
+                let (mut moved, mut landed) = (0, 0);
+                for _ in 0..n {
+                    let (sel, m) = blocks::jump(&mut term, pane.block_sel, up);
+                    pane.block_sel = sel;
+                    if !m {
+                        break;
+                    }
+                    moved += 1;
+                    let top = term.view_top_line();
+                    if term.display_offset() == 0 || blocks::prompt_from(term.blocks(), top + 1, true) == Some(top) {
+                        landed += 1;
+                    }
+                }
+                let (offset, top) = (term.display_offset(), term.view_top_line());
+                drop(term);
+                let id = pane.id.0;
+                win.window.request_redraw();
+                eprintln!("bench op={} pane={id} moved={moved} landed={landed} offset={offset} top={top}", op.name());
+                return;
+            }
+            // The palette's "Copy last command" / "Copy last output"
+            // (milestone 10), acked with the bytes copied.
+            BenchOp::CopyLastCommand | BenchOp::CopyLastOutput => {
+                let bytes = self.copy_last(w, op == BenchOp::CopyLastOutput);
+                let id = self.windows[w].pane().id.0;
+                eprintln!("bench op={} pane={id} bytes={bytes}", op.name());
                 return;
             }
             // Opened at the end of the iteration (it needs the event loop),
@@ -2380,9 +2468,18 @@ impl App {
         }
         let dragging = self.windows[w].mouse.tab_drag.is_some_and(|d| d.active);
         if pressed && let Some(a) = keymap::action(key, event.physical_key, mods, dragging) {
-            self.swallow = Some(event.physical_key);
-            self.key_action(w, a);
-            return;
+            // The prompt jumps leave the alternate screen's keys to the app.
+            let taken = match a {
+                KeyAction::PrevPrompt | KeyAction::NextPrompt => self.prompt_jump(w, a == KeyAction::PrevPrompt).is_some(),
+                _ => {
+                    self.key_action(w, a);
+                    true
+                }
+            };
+            if taken {
+                self.swallow = Some(event.physical_key);
+                return;
+            }
         }
         // brizna's line editor, while the shell is at its prompt.
         if self.editor_key(w, event, mods) {
@@ -2908,6 +3005,24 @@ impl App {
                 m.selecting = true;
                 let clicks = m.clicks;
                 let pane = win.pane_or_focused(win.mouse.pane);
+                // A plain click on a card's header (its prompt rows or the
+                // pinned one) selects the block's output.
+                let plain = !win.modifiers.shift_key() && !win.modifiers.alt_key();
+                let grid_row = usize::try_from(row).ok().filter(|&r| r < pane.rows && pane.dock.top().is_none_or(|d| r < d));
+                if let Some(r) = grid_row.filter(|_| plain) {
+                    let id = pane.id;
+                    let mut term = pane.session.term.lock();
+                    if let Some((_, card)) = blocks::header_at(&term, r) {
+                        let sel = blocks::select(&mut term, &card);
+                        drop(term);
+                        win.mouse.selecting = false;
+                        if let Some((t, p)) = win.find(id) {
+                            win.tabs[t].panes[p].block_sel = sel;
+                        }
+                        win.window.request_redraw();
+                        return;
+                    }
+                }
                 let row = clamp_row(pane, row);
                 let mut term = pane.session.term.lock();
                 if clicks == 1 && win.modifiers.shift_key() && term.has_selection() {

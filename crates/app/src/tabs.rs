@@ -1,7 +1,7 @@
 //! Tabs and their panes: a tab holds its panes and the tree that lays them
 //! out (`panes::PaneTree`).
 
-use crate::blocks::{Card, View};
+use crate::blocks::{BlockSel, Card, View};
 use crate::dock::Dock;
 use crate::editor::Editor;
 use crate::panes::{self, Divider, Metrics, PaneTree};
@@ -52,6 +52,8 @@ pub struct Pane {
     /// The prompt line of the card whose header the last frame pinned at
     /// the top row.
     pub sticky: Option<u64>,
+    /// The block a click on its header selected.
+    pub block_sel: Option<BlockSel>,
 }
 
 impl Pane {
@@ -76,6 +78,7 @@ impl Pane {
             cards: Vec::new(),
             view: View::default(),
             sticky: None,
+            block_sel: None,
         }
     }
 

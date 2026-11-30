@@ -1,5 +1,5 @@
 //! Command blocks in the UI: each finished block drawn as a card
-//! (milestone 5 of Phase 3).
+//! (milestone 5 of Phase 3) and the moves between them (milestone 6).
 //!
 //! A card spans its block's rows, from the prompt line to the last line
 //! before the next prompt (or before `D`, which a shell prints at the start
@@ -25,7 +25,7 @@
 
 use crate::snapshot;
 use brizna_render::{CellMetrics, Frame, FrameCell, Prim, Rect, Scene, UiMetrics};
-use brizna_term::{Block, BlockList, Term};
+use brizna_term::{Block, BlockList, LinePos, Term};
 use brizna_theme::{Rgba, Theme};
 use std::fmt::Write as _;
 
@@ -38,8 +38,23 @@ pub struct Card {
     pub header_last: u64,
     /// Its last row.
     pub last: u64,
+    /// What a click on its header selects: the output lines, or the input
+    /// line when there is no output.
+    pub select: (u64, u64),
     pub exit: Option<i32>,
     pub duration_ms: Option<u32>,
+    /// Its selection is the grid's (the stripe takes the accent).
+    pub selected: bool,
+}
+
+/// The block a header click selected, to tell later whether the grid's
+/// selection is still exactly that block's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockSel {
+    /// The block's prompt line.
+    pub prompt: u64,
+    /// The selected lines as the terminal resolved them.
+    pub lines: (u64, u64),
 }
 
 /// The view a pane's cards were collected for.
@@ -69,8 +84,10 @@ pub fn card(blocks: &BlockList, i: usize) -> Option<Card> {
         first,
         header_last,
         last,
+        select: select_range(b, input, last),
         exit: b.exit(),
         duration_ms: b.duration_ms(),
+        selected: false,
     })
 }
 
@@ -82,6 +99,17 @@ fn first_row(b: &Block) -> u64 {
     match b.input() {
         Some(i) if a.col > 0 && i.line > a.line => a.line + 1,
         _ => a.line,
+    }
+}
+
+/// The output lines of a block ending at `last` (`C`'s line, or the next
+/// one when `C` came after the command on its line), or its input line
+/// when it printed nothing.
+fn select_range(b: &Block, input: LinePos, last: u64) -> (u64, u64) {
+    let out = b.output().map(|c| c.line + u64::from(c.line == input.line && c.col > 0));
+    match out {
+        Some(first) if first <= last && first > input.line => (first, last),
+        _ => (input.line, input.line),
     }
 }
 
@@ -100,10 +128,18 @@ fn first_from(blocks: &BlockList, line: u64) -> usize {
     lo
 }
 
+/// The card covering absolute line `line`, if any: its index and the card.
+pub fn card_at(blocks: &BlockList, line: u64) -> Option<(usize, Card)> {
+    // The last block starting at or before `line`.
+    let i = first_from(blocks, line + 1).checked_sub(1)?;
+    card(blocks, i).filter(|c| c.last >= line).map(|c| (i, c))
+}
+
 /// Copies the cards visible in `term`'s view into `out` (oldest first) and
 /// returns the view. None on the alternate screen or a reversed screen (the
-/// pane fills its own background there).
-pub fn collect(term: &Term, out: &mut Vec<Card>) -> View {
+/// pane fills its own background there). `sel` is the block a header click
+/// selected, if any.
+pub fn collect(term: &Term, sel: Option<BlockSel>, out: &mut Vec<Card>) -> View {
     out.clear();
     let rows = term.lines();
     let top = term.view_top_line();
@@ -113,12 +149,14 @@ pub fn collect(term: &Term, out: &mut Vec<Card>) -> View {
     }
     let blocks = term.blocks();
     let bottom = top + rows as u64 - 1;
+    let selected = term.selected_lines();
     let mut i = first_from(blocks, top + 1).saturating_sub(1);
     while let Some(b) = blocks.get(i) {
         if first_row(b) > bottom {
             break;
         }
-        if let Some(c) = card(blocks, i).filter(|c| c.last >= top) {
+        if let Some(mut c) = card(blocks, i).filter(|c| c.last >= top) {
+            c.selected = sel.is_some_and(|s| s.prompt == c.first && Some(s.lines) == selected);
             out.push(c);
         }
         i += 1;
@@ -200,9 +238,10 @@ pub fn shape(card: &Card, view: View, g: &Geom, sticky: bool) -> Shape {
     }
 }
 
-/// The stripe's color, by exit status.
+/// The stripe's color: the accent while selected, else by exit status.
 fn stripe_color(card: &Card, theme: &Theme) -> Rgba {
     match card.exit {
+        _ if card.selected => theme.accent,
         Some(0) => theme.success,
         Some(_) => theme.error,
         None => theme.block_meta,
@@ -356,6 +395,107 @@ fn meta(scene: &mut Scene, c: &Card, row: usize, sticky: bool, frame: &Frame, g:
     }
 }
 
+/// The card whose header is at view row `row` of `term`: the pinned header
+/// at row 0 (the card covering the top row, its prompt above the view), or
+/// the card whose header rows include that row.
+pub fn header_at(term: &Term, row: usize) -> Option<(usize, Card)> {
+    if term.is_alt_screen() || row >= term.lines() {
+        return None;
+    }
+    let top = term.view_top_line();
+    let line = top + row as u64;
+    let blocks = term.blocks();
+    if row == 0
+        && let Some((i, c)) = card_at(blocks, top)
+        && c.first < top
+    {
+        return Some((i, c));
+    }
+    card_at(blocks, line).filter(|(_, c)| line <= c.header_last)
+}
+
+/// Selects `card`'s output (or its input line) as whole lines, and returns
+/// what to remember of it.
+pub fn select(term: &mut Term, card: &Card) -> Option<BlockSel> {
+    term.select_lines(card.select.0, card.select.1);
+    term.selected_lines().map(|lines| BlockSel { prompt: card.first, lines })
+}
+
+/// The block selected by a header click, if the grid's selection is still
+/// exactly its.
+pub fn selected_block(term: &Term, sel: Option<BlockSel>) -> Option<usize> {
+    let sel = sel.filter(|s| Some(s.lines) == term.selected_lines())?;
+    let blocks = term.blocks();
+    let i = first_from(blocks, sel.prompt);
+    blocks.get(i).filter(|b| first_row(b) == sel.prompt).map(|_| i)
+}
+
+/// The nearest prompt line above `from`, or below it (`up` false).
+pub fn prompt_from(blocks: &BlockList, from: u64, up: bool) -> Option<u64> {
+    let i = if up { first_from(blocks, from).checked_sub(1)? } else { first_from(blocks, from + 1) };
+    blocks.get(i).map(first_row)
+}
+
+/// Ctrl+Shift+Up / Down: scrolls the view so the previous / next prompt is
+/// its top row, from the view's top row or from the selected block (which
+/// the selection then follows to the new one, so the next press moves on).
+/// Down past the last prompt goes to the bottom; Up at the oldest stays.
+/// Returns the new block selection, and whether the view moved.
+pub fn jump(term: &mut Term, sel: Option<BlockSel>, up: bool) -> (Option<BlockSel>, bool) {
+    if term.is_alt_screen() {
+        return (sel, false);
+    }
+    let selected = selected_block(term, sel);
+    let from = match selected {
+        Some(i) => term.blocks().get(i).map_or(term.view_top_line(), first_row),
+        None => term.view_top_line(),
+    };
+    let before = term.display_offset();
+    let target = prompt_from(term.blocks(), from, up);
+    match target {
+        Some(line) => term.scroll_to_line(line),
+        None if !up => term.scroll_to_bottom(),
+        None => {}
+    }
+    let mut sel = sel;
+    if selected.is_some()
+        && let Some(line) = target
+    {
+        sel = card_at(term.blocks(), line).filter(|(_, c)| c.first == line).and_then(|(_, c)| select(term, &c));
+        if sel.is_none() {
+            term.clear_selection();
+        }
+    }
+    (sel, term.display_offset() != before)
+}
+
+/// The newest finished block's card.
+fn last_finished(blocks: &BlockList) -> Option<(usize, Card)> {
+    (0..blocks.len()).rev().find_map(|i| card(blocks, i).map(|c| (i, c)))
+}
+
+/// "Copy last command": the input of the newest finished block, from `B`
+/// to `C`.
+pub fn last_command(term: &mut Term) -> Option<String> {
+    let (i, _) = last_finished(term.blocks())?;
+    let b = term.blocks().get(i)?;
+    let (start, end) = (b.input()?, b.output()?);
+    Some(term.text_between(start, end)).filter(|s| !s.is_empty())
+}
+
+/// "Copy last output": the output lines of the newest finished block.
+pub fn last_output(term: &mut Term) -> Option<String> {
+    let (i, c) = last_finished(term.blocks())?;
+    let b = term.blocks().get(i)?;
+    // A block with no output has none to copy (not its input line).
+    let input = b.input().unwrap_or(b.prompt()).line;
+    if c.select == (input, input) {
+        return None;
+    }
+    let text = term.text_between(LinePos::new(c.select.0, 0), LinePos::new(c.select.1 + 1, 0));
+    Some(text).filter(|s| !s.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,9 +534,10 @@ mod tests {
         // a: prompt 0, output 1-2, D at 3:0 (the next prompt's line).
         assert_eq!(lines(blocks), [(0, 0, 2), (3, 3, 3)]);
         let a = card(blocks, 0).unwrap();
-        assert_eq!(a.exit, Some(0));
+        assert_eq!((a.select, a.exit), ((1, 2), Some(0)));
         let b = card(blocks, 1).unwrap();
-        assert_eq!(b.exit, Some(1));
+        // No output: the input line.
+        assert_eq!((b.select, b.exit), ((3, 3), Some(1)));
         // The open block has no card.
         assert!(card(blocks, 2).is_none());
         // Output without a final line break: D on its last line. A prompt
@@ -418,7 +559,7 @@ mod tests {
         t.advance(format!("{A}~/src\r\n> {B}ls\r\n{C}out\r\n\x1b]133;D;0\x07").as_bytes());
         prompt(&mut t);
         let c = card(t.blocks(), 0).unwrap();
-        assert_eq!((c.first, c.header_last, c.last), (0, 1, 2));
+        assert_eq!((c.first, c.header_last, c.last, c.select), (0, 1, 2, (2, 2)));
     }
 
     #[test]
@@ -430,14 +571,14 @@ mod tests {
         prompt(&mut t);
         let mut out = Vec::new();
         // At the bottom: block 29 (lines 116-119) and the prompt at 120.
-        let v = collect(&t, &mut out);
+        let v = collect(&t, None, &mut out);
         assert_eq!((v.top, v.rows), (116, 5));
         assert_eq!(out.iter().map(|c| c.first).collect::<Vec<_>>(), [116]);
         assert!(!v.sticky);
         // Scrolled into the middle of block 10 (lines 40-43): sticky, and
         // block 11 below it.
         t.scroll_to_line(41);
-        let v = collect(&t, &mut out);
+        let v = collect(&t, None, &mut out);
         assert_eq!(out.iter().map(|c| c.first).collect::<Vec<_>>(), [40, 44]);
         assert!(v.sticky);
         // Its header's line is written into row 0.
@@ -450,14 +591,14 @@ mod tests {
         assert_eq!(f.row_mut(0)[0].bg, DARK.background.0, "the header shows through");
         // A prompt at the top row is not sticky.
         t.scroll_to_line(40);
-        assert!(!collect(&t, &mut out).sticky);
+        assert!(!collect(&t, None, &mut out).sticky);
         // Cold pages: every card found from a scrolled view at the top.
         t.scroll_to_line(0);
-        let v = collect(&t, &mut out);
+        let v = collect(&t, None, &mut out);
         assert_eq!((v.top, out.iter().map(|c| c.first).collect::<Vec<_>>()), (0, vec![0, 4]));
         // None on the alternate screen.
         t.advance(b"\x1b[?1049h");
-        assert!(collect(&t, &mut out).rows == 5 && out.is_empty());
+        assert!(collect(&t, None, &mut out).rows == 5 && out.is_empty());
     }
 
     #[test]
@@ -467,7 +608,7 @@ mod tests {
         command(&mut t, "b", 1, 2);
         prompt(&mut t);
         let mut out = Vec::new();
-        let v = collect(&t, &mut out);
+        let v = collect(&t, None, &mut out);
         // 1.25 scale, 20 px rows, the grid 12 px down.
         let g = Geom { rect: Rect::new(100.0, 50.0, 300.0, 140.0), origin_y: 62.0, cell_h: 20.0, scale: 1.25 };
         let s = shape(&out[0], v, &g, false);
@@ -532,5 +673,148 @@ mod tests {
             duration(ms, &mut s);
             assert_eq!(s.as_str(), want, "{ms} ms");
         }
+    }
+
+    /// 40 blocks of 1 + 3 lines on a 20×5 terminal: block `i`'s prompt is
+    /// line `4 i`, the open prompt line 160.
+    fn history() -> Term {
+        let mut t = Term::new(20, 5, 1000);
+        for i in 0..40 {
+            command(&mut t, &format!("c{i}"), 3, 0);
+        }
+        prompt(&mut t);
+        t
+    }
+
+    #[test]
+    fn jumps() {
+        let mut t = history();
+        assert_eq!(t.view_top_line(), 156);
+        // From the bottom up, prompt by prompt, each at the top row.
+        let mut tops = Vec::new();
+        loop {
+            let (_, moved) = jump(&mut t, None, true);
+            if !moved {
+                break;
+            }
+            tops.push(t.view_top_line());
+        }
+        assert_eq!(tops, (0..39).rev().map(|i| i * 4).collect::<Vec<_>>());
+        // Past the oldest: it stays.
+        assert_eq!((jump(&mut t, None, true).1, t.view_top_line()), (false, 0));
+        // Down from the middle: the next prompt.
+        t.scroll_to_line(42);
+        jump(&mut t, None, false);
+        assert_eq!(t.view_top_line(), 44);
+        // A prompt in the top row is passed over by Up.
+        jump(&mut t, None, true);
+        assert_eq!(t.view_top_line(), 40);
+        // Down to the end: prompts on the last page leave the view at the
+        // bottom, then nothing moves.
+        let mut n = 0;
+        while jump(&mut t, None, false).1 {
+            n += 1;
+        }
+        assert_eq!((t.display_offset(), n), (0, 29));
+        // With a prompt in the last row (line 160 is the screen's last).
+        assert_eq!(prompt_from(t.blocks(), 157, false), Some(160));
+        assert_eq!(prompt_from(t.blocks(), 160, false), None);
+        assert_eq!(prompt_from(t.blocks(), 0, true), None);
+        assert_eq!(prompt_from(t.blocks(), 1, true), Some(0));
+        // Not on the alternate screen.
+        t.scroll_to_line(40);
+        t.advance(b"\x1b[?1049h");
+        assert!(!jump(&mut t, None, true).1);
+    }
+
+    #[test]
+    fn jumps_from_a_selected_block() {
+        let mut t = history();
+        t.scroll_to_line(40);
+        // Click on block 10's header.
+        let (i, c) = header_at(&t, 0).unwrap();
+        assert_eq!((i, c.first), (10, 40));
+        let sel = select(&mut t, &c);
+        assert_eq!(sel, Some(BlockSel { prompt: 40, lines: (41, 43) }));
+        assert_eq!(selected_block(&t, sel), Some(10));
+        // The view moves elsewhere; Up goes from the block, and the
+        // selection follows.
+        t.scroll_to_line(100);
+        let (sel, moved) = jump(&mut t, sel, true);
+        assert!(moved);
+        assert_eq!((t.view_top_line(), sel.map(|s| s.prompt)), (36, Some(36)));
+        assert_eq!(t.selected_lines(), Some((37, 39)));
+        let (sel, _) = jump(&mut t, sel, false);
+        assert_eq!((t.view_top_line(), t.selected_lines()), (40, Some((41, 43))));
+        // Another selection: no block is selected any more.
+        t.select_lines(41, 42);
+        assert_eq!(selected_block(&t, sel), None);
+    }
+
+    #[test]
+    fn header_clicks_and_selection_ranges() {
+        let mut t = Term::new(20, 8, 100);
+        command(&mut t, "a", 2, 0);
+        command(&mut t, "b", 0, 0);
+        prompt(&mut t);
+        // Rows: 0 `$ a`, 1-2 output, 3 `$ b`, 4 the open prompt.
+        assert_eq!(header_at(&t, 0).map(|(i, _)| i), Some(0));
+        assert!(header_at(&t, 1).is_none(), "output is not a header");
+        assert_eq!(header_at(&t, 3).map(|(i, _)| i), Some(1));
+        assert!(header_at(&t, 4).is_none(), "the open prompt has no card");
+        let (_, a) = header_at(&t, 0).unwrap();
+        select(&mut t, &a);
+        assert_eq!(t.selection_text().as_deref(), Some("a 0\r\na 1"));
+        // Without output: the input line.
+        let (_, b) = header_at(&t, 3).unwrap();
+        select(&mut t, &b);
+        assert_eq!(t.selection_text().as_deref(), Some("$ b"));
+        // The pinned header at row 0 selects its block.
+        let mut t = history();
+        t.scroll_to_line(42);
+        let (i, c) = header_at(&t, 0).unwrap();
+        assert_eq!((i, c.select), (10, (41, 43)));
+        assert!(header_at(&t, 1).is_none());
+    }
+
+    #[test]
+    fn a_block_whose_first_lines_were_evicted() {
+        // 3 lines of scrollback: block 0's prompt and first output lines go.
+        let mut t = Term::new(20, 4, 3);
+        t.advance(format!("{A}$ {B}big\r\n{C}").as_bytes());
+        for i in 0..8 {
+            t.advance(format!("out {i}\r\n").as_bytes());
+        }
+        t.advance(b"\x1b]133;D;0\x07");
+        prompt(&mut t);
+        // Lines 0-9 of the block; 3 scrollback + 4 screen rows hold 3-9.
+        assert_eq!(t.first_line(), 3);
+        let c = card(t.blocks(), 0).unwrap();
+        assert_eq!((c.first, c.select), (0, (1, 8)));
+        select(&mut t, &c);
+        assert_eq!(t.selected_lines(), Some((3, 8)));
+        assert!(t.selection_text().unwrap().starts_with("out 2\r\n"));
+        // Its header is above everything held: pinned at the top.
+        t.scroll_to_line(0);
+        assert_eq!(t.view_top_line(), 3);
+        assert_eq!(header_at(&t, 0).map(|(i, _)| i), Some(0));
+    }
+
+    #[test]
+    fn copy_last_command_and_output() {
+        let mut t = Term::new(30, 8, 100);
+        assert_eq!(last_command(&mut t), None);
+        command(&mut t, "git status", 2, 0);
+        command(&mut t, "true", 0, 0);
+        prompt(&mut t);
+        assert_eq!(last_command(&mut t).as_deref(), Some("true"));
+        // The newest block printed nothing.
+        assert_eq!(last_output(&mut t), None);
+        let mut t = Term::new(30, 8, 100);
+        command(&mut t, "ls", 2, 0);
+        prompt(&mut t);
+        t.advance(b"running");
+        assert_eq!(last_command(&mut t).as_deref(), Some("ls"));
+        assert_eq!(last_output(&mut t).as_deref(), Some("ls 0\r\nls 1"));
     }
 }

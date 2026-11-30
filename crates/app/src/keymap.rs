@@ -33,6 +33,11 @@ pub enum Action {
     FocusPane(Toward),
     /// Ctrl+Shift+N: a new window with one tab.
     NewWindow,
+    /// Ctrl+Shift+Up: the previous prompt at the pane's top row (not on
+    /// the alternate screen: there the key goes to the app).
+    PrevPrompt,
+    /// Ctrl+Shift+Down: the next prompt, or the bottom.
+    NextPrompt,
 }
 
 /// The action of a key press. `dragging`: a tab drag is active, so Esc
@@ -55,6 +60,8 @@ pub fn action(logical: &Key, physical: PhysicalKey, mods: Mods, dragging: bool) 
     }
     match logical {
         Key::Named(NamedKey::Tab) => return Some(if mods.shift { Action::PrevTab } else { Action::NextTab }),
+        Key::Named(NamedKey::ArrowUp) if mods.shift => return Some(Action::PrevPrompt),
+        Key::Named(NamedKey::ArrowDown) if mods.shift => return Some(Action::NextPrompt),
         Key::Character(s) if mods.shift => {
             if s.eq_ignore_ascii_case("t") {
                 return Some(Action::NewTab);
@@ -133,6 +140,8 @@ mod tests {
             (arrow(NamedKey::ArrowRight), code(KeyCode::ArrowRight), CTRL_ALT, Action::FocusPane(Toward::Right)),
             (arrow(NamedKey::ArrowUp), code(KeyCode::ArrowUp), CTRL_ALT, Action::FocusPane(Toward::Up)),
             (arrow(NamedKey::ArrowDown), code(KeyCode::ArrowDown), CTRL_ALT, Action::FocusPane(Toward::Down)),
+            (arrow(NamedKey::ArrowUp), code(KeyCode::ArrowUp), CTRL_SHIFT, Action::PrevPrompt),
+            (arrow(NamedKey::ArrowDown), code(KeyCode::ArrowDown), CTRL_SHIFT, Action::NextPrompt),
         ];
         for (logical, physical, mods, want) in rows {
             assert_eq!(action(&logical, physical, mods, false), Some(want), "{logical:?} {mods:?}");
@@ -190,6 +199,9 @@ mod tests {
             (arrow(NamedKey::ArrowLeft), code(KeyCode::ArrowLeft), CTRL),
             (arrow(NamedKey::ArrowLeft), code(KeyCode::ArrowLeft), Mods { shift: true, ctrl: true, alt: true }),
             (arrow(NamedKey::ArrowUp), code(KeyCode::ArrowUp), Mods { shift: false, ctrl: false, alt: true }),
+            // Shift+Up selects in the editor; Ctrl+Up is a word move or history.
+            (arrow(NamedKey::ArrowUp), code(KeyCode::ArrowUp), Mods { shift: true, ctrl: false, alt: false }),
+            (arrow(NamedKey::ArrowUp), code(KeyCode::ArrowUp), CTRL),
         ];
         for (logical, physical, mods) in none {
             assert_eq!(action(&logical, physical, mods, false), None, "{logical:?} {mods:?}");
