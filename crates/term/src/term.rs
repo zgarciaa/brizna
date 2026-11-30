@@ -157,6 +157,8 @@ struct State {
     selection: Option<selection::Selection>,
     /// Command blocks from OSC 133 marks (see `prompts.rs`).
     blocks: BlockList,
+    /// `OSC 133 ; A` marks taken so far (`Term::prompt_count`).
+    prompts: u64,
     /// The working directory from OSC 7 / OSC 9;9 (see `cwd.rs`).
     cwd: cwd::CwdState,
     /// Scratch: the blocks' marks while a resize lays rows out again.
@@ -206,6 +208,7 @@ impl Term {
                 top_line: 0,
                 selection: None,
                 blocks: BlockList::new(),
+                prompts: 0,
                 spots: Vec::new(),
                 cwd: cwd::CwdState::new(),
                 epoch: Instant::now(),

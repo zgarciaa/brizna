@@ -15,7 +15,9 @@
 
 use super::{State, Term};
 use crate::blocks::{BlockEvents, BlockList, LinePos};
+use crate::cell::Cell;
 use crate::reflow::Spot;
+use crate::tables::Tables;
 
 /// Where the prompt the shell is waiting at starts, and where its input
 /// starts once `B` arrived.
@@ -45,6 +47,36 @@ impl Term {
     pub fn take_block_event(&mut self) -> BlockEvents {
         self.s.blocks.take_events()
     }
+
+    /// Prompts started (`OSC 133 ; A` on the primary screen) since the
+    /// terminal was created: tells a new prompt from the same one, also one
+    /// redrawn at the same position. Never goes back (ED 3 and RIS keep it).
+    pub fn prompt_count(&self) -> u64 {
+        self.s.prompts
+    }
+
+    /// The view row showing absolute line `line` of the primary screen or
+    /// the scrollback, if it is in view. `None` on the alternate screen.
+    pub fn view_row(&self, line: u64) -> Option<usize> {
+        let s = &self.s;
+        if s.alt {
+            return None;
+        }
+        let top = s.top_line - s.display_offset as u64;
+        line.checked_sub(top).map(|r| r as usize).filter(|&r| r < s.lines)
+    }
+
+    /// The cells of absolute line `line` if it is a row of the primary
+    /// screen (not the scrollback), with the tables that resolve them.
+    /// `None` on the alternate screen.
+    pub fn screen_line(&self, line: u64) -> Option<(&[Cell], Tables<'_>)> {
+        let s = &self.s;
+        if s.alt {
+            return None;
+        }
+        let r = line.checked_sub(s.top_line).map(|r| r as usize).filter(|&r| r < s.lines)?;
+        Some((&s.screens[0].rows[r].cells, Tables::new(&s.styles, &s.graphemes)))
+    }
 }
 
 impl State {
@@ -70,7 +102,10 @@ impl State {
         }
         let pos = self.cursor_pos();
         match params[0] {
-            b"A" => self.blocks.prompt(pos),
+            b"A" => {
+                self.prompts += 1;
+                self.blocks.prompt(pos);
+            }
             b"B" => self.blocks.input(pos),
             b"C" => {
                 let now = self.now_ms();
@@ -209,6 +244,41 @@ mod tests {
         assert_eq!(text_at(&mut t, b.prompt()), "PS> echo hi");
         assert_eq!(text_at(&mut t, b.input().unwrap()), "echo hi");
         assert_eq!(text_at(&mut t, b.output().unwrap()), "hi");
+    }
+
+    #[test]
+    fn prompt_count_and_the_live_prompt_line() {
+        let mut t = Term::new(10, 3, 100);
+        assert_eq!(t.prompt_count(), 0);
+        t.advance(A);
+        t.advance(b"PS> ");
+        t.advance(B);
+        assert_eq!(t.prompt_count(), 1);
+        // Redrawn at the same place: the same position, a new prompt.
+        t.advance(b"\r");
+        t.advance(A);
+        t.advance(b"PS> ");
+        t.advance(B);
+        assert_eq!((t.prompt_count(), t.blocks().len()), (2, 1));
+        let (cells, tables) = t.screen_line(0).unwrap();
+        let mut s = String::new();
+        cells.iter().for_each(|&c| tables.push_text(c, &mut s));
+        assert_eq!(s.trim_end(), "PS>");
+        // Scrolled into the scrollback: off the screen, still in view
+        // through the display offset.
+        t.advance(b"\r\n1\r\n2\r\n3");
+        assert_eq!(t.screen_line(0).map(|(c, _)| c.len()), None);
+        assert_eq!((t.view_row(0), t.view_row(1), t.view_row(3)), (None, Some(0), Some(2)));
+        t.scroll_display(1);
+        assert_eq!((t.view_row(0), t.view_row(3)), (Some(0), None));
+        // The alternate screen has no prompt lines; ED 3 and RIS keep the
+        // count.
+        t.advance(b"\x1b[?1049h");
+        assert_eq!((t.view_row(1), t.screen_line(1).map(|(c, _)| c.len())), (None, None));
+        t.advance(A);
+        assert_eq!(t.prompt_count(), 2);
+        t.advance(b"\x1b[?1049l\x1b[3J\x1bc");
+        assert_eq!(t.prompt_count(), 2);
     }
 
     #[test]
