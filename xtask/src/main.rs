@@ -32,7 +32,9 @@
 //!   adds and checks that DirectWrite was set up only then.
 //! - `blocks`: `bench-shell` prints 10k command blocks with OSC 133 marks
 //!   and the same output without them; the per-block cost is the
-//!   difference. `bench:blocks` reads the `BlockList` (Phase 3).
+//!   difference. `bench:blocks` reads the `BlockList` (Phase 3), and
+//!   `bench:prompt-prev` / `prompt-next` walk every prompt with the
+//!   Ctrl+Shift+Up / Down jumps.
 //! - `search`: 100k lines, then `bench:search`, `bench:search-next` and
 //!   `bench:search-close`, then `bench:palette` and `bench:palette-close`.
 //! - `links`: 100k lines with an OSC 8 link each, like `scrollback`.
@@ -112,6 +114,8 @@ const FRAME_BUDGET_US: u64 = 16_000;
 const BLOCKS: usize = 10_000;
 const BLOCK_LINES: usize = 8;
 const BLOCKS_SCROLLBACK: usize = 100_000;
+/// Prompts per `bench:prompt-prev` / `prompt-next` in the stepped walk.
+const BLOCKS_STEP: usize = 450;
 /// `bench:search-next` steps through cold pages.
 const SEARCH_NEXT: usize = 50;
 /// Found in ~1 % of the corpus lines (a minute in the timestamps); never
@@ -1675,6 +1679,19 @@ fn bench_blocks(o: &Opts) -> Result<bool, String> {
     let ingest_s = t0.elapsed().as_secs_f64();
     let marked = sample_stable(t.pid, Duration::from_secs(30));
     let list = bench_try(&mut t, &mut cmds, "blocks", "", SKIP_AFTER)?;
+    // Ctrl+Shift+Up from the bottom to the oldest prompt, then Down back
+    // to the bottom, through the cold pages.
+    // First in steps of `BLOCKS_STEP` prompts, each drawn: frames over cold
+    // pages with cards and pinned headers (what an `alloc-count` build
+    // checks).
+    for op in ["prompt-prev", "prompt-next"] {
+        for _ in 0..BLOCKS.div_ceil(BLOCKS_STEP) {
+            bench_try(&mut t, &mut cmds, op, &BLOCKS_STEP.to_string(), Duration::from_secs(10))?;
+        }
+    }
+    let walk = (2 * BLOCKS).to_string();
+    let walk_up = bench_try(&mut t, &mut cmds, "prompt-prev", &walk, Duration::from_secs(60))?;
+    let walk_down = bench_try(&mut t, &mut cmds, "prompt-next", &walk, Duration::from_secs(60))?;
     cmds.send("clear")?;
     bench_sync(&mut t, &mut cmds, "cleared", Duration::from_secs(60))?;
     let cleared = sample_stable(t.pid, Duration::from_secs(30));
@@ -1724,10 +1741,31 @@ fn bench_blocks(o: &Opts) -> Result<bool, String> {
         }
         None => println!("  bench:blocks: skipped (no BlockList yet)"),
     }
+    // Every jump lands on a block's first row (Down's last ones on the
+    // bottom); Up stops at the oldest block, Down at the bottom. The few
+    // blocks on the last page are not reached by Up from there.
+    let blocks_n = list.as_deref().and_then(|a| field(a, "blocks")).unwrap_or(0);
+    let mut walk_ok = true;
+    for (dir, ack) in [("up", &walk_up), ("down", &walk_down)] {
+        match ack {
+            Some(a) => {
+                let (moved, landed) = (field(a, "moved").unwrap_or(0), field(a, "landed").unwrap_or(0));
+                let (offset, top) = (field(a, "offset").unwrap_or(0), field(a, "top").unwrap_or(0));
+                let end_ok = if dir == "up" { moved + 16 >= blocks_n } else { offset == 0 };
+                let ok = moved > 0 && moved == landed && end_ok;
+                walk_ok &= ok;
+                println!(
+                    "  prompt jumps {dir}: {moved} moved, {landed} on a prompt, ended at line {top} offset {offset}: {}",
+                    verdict(ok)
+                );
+            }
+            None => println!("  prompt jumps {dir}: skipped"),
+        }
+    }
     let left = delta_mb(idle, cleared);
     let returned = left < RETURNED_SLACK_MB;
     println!("  after clear: {left:.1} MB above idle, memory returned: {}", if returned { "yes" } else { "NO" });
-    Ok(block_ok && returned && !evicted)
+    Ok(block_ok && returned && !evicted && walk_ok)
 }
 
 fn bench_search(o: &Opts) -> Result<bool, String> {
