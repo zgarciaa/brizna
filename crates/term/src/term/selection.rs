@@ -13,6 +13,7 @@
 //! only maps it to the view.
 
 use super::{State, Term};
+use crate::blocks::LinePos;
 use crate::cell::Cell;
 use crate::tables::Tables;
 
@@ -384,6 +385,90 @@ impl Term {
         let range = sel.range?;
         Some(self.s.selection_text(range, sel.kind == SelectionKind::Block))
     }
+
+    /// The absolute line at the top of the view (see the module docs).
+    /// On the alternate screen, the top of that screen.
+    pub fn view_top_line(&self) -> u64 {
+        self.s.view_top()
+    }
+
+    /// The oldest absolute line still held: the first scrollback row (the
+    /// top of the alternate screen while it is active).
+    pub fn first_line(&self) -> u64 {
+        self.s.first_line()
+    }
+
+    /// Scrolls the view so absolute line `line` is its top row, as far as
+    /// the scrollback allows (a line on the screen's last page leaves the
+    /// view at the bottom). Ignored on the alternate screen.
+    pub fn scroll_to_line(&mut self, line: u64) {
+        let s = &self.s;
+        if s.alt {
+            return;
+        }
+        let offset = s.top_line.saturating_sub(line).min(s.scrollback.len() as u64) as isize;
+        self.scroll_display(offset - s.display_offset as isize);
+    }
+
+    /// The cells of absolute line `line` of the primary screen or the
+    /// scrollback (decoding a cold page if needed), with the tables that
+    /// resolve them. Scrollback rows may be shorter than `cols`. `None` on
+    /// the alternate screen and for lines not held.
+    pub fn line_cells(&mut self, line: u64) -> Option<(&[Cell], Tables<'_>)> {
+        if self.s.alt {
+            return None;
+        }
+        self.s.line(line).map(|(cells, tables, _)| (cells, tables))
+    }
+
+    /// Selects whole absolute lines `first..=last` of the primary screen
+    /// and the scrollback (a `Line` selection, as a triple click makes),
+    /// clamped to the lines still held. Ignored on the alternate screen.
+    pub fn select_lines(&mut self, first: u64, last: u64) {
+        let s = &mut self.s;
+        if s.alt {
+            return;
+        }
+        let (lo, hi) = (s.first_line(), s.last_line());
+        let (first, last) = (first.clamp(lo, hi), last.clamp(lo, hi));
+        let anchor = (Point { line: first.min(last), col: 0 }, Side::Left);
+        let head = (Point { line: first.max(last), col: s.cols - 1 }, Side::Right);
+        let range = s.resolve(anchor, head, SelectionKind::Line);
+        s.set_selection(Some(Selection { anchor, head, kind: SelectionKind::Line, range }));
+    }
+
+    /// The first and last absolute lines of a `Line` selection.
+    pub fn selected_lines(&self) -> Option<(u64, u64)> {
+        let sel = self.s.selection.filter(|s| s.kind == SelectionKind::Line)?;
+        sel.range.map(|(a, b)| (a.line, b.line))
+    }
+
+    /// The text from `start` up to `end` (exclusive) on the primary screen
+    /// and the scrollback, as a selection copies it: soft-wrapped rows
+    /// joined, trailing blanks trimmed, lines separated by `\r\n`. Empty
+    /// when the range is empty, on the alternate screen, or evicted.
+    pub fn text_between(&mut self, start: LinePos, end: LinePos) -> String {
+        let s = &mut self.s;
+        if s.alt || end <= start {
+            return String::new();
+        }
+        let cols = s.cols;
+        let start = Point { line: start.line.max(s.first_line()), col: (start.col as usize).min(cols - 1) };
+        // The last cell before `end`: the previous row's last column when
+        // `end` is at a row's start.
+        let end = match end.col as usize {
+            0 => match end.line.checked_sub(1) {
+                Some(line) => Point { line, col: cols - 1 },
+                None => return String::new(),
+            },
+            c => Point { line: end.line, col: (c - 1).min(cols - 1) },
+        };
+        let end = Point { line: end.line.min(s.last_line()), ..end };
+        if end < start {
+            return String::new();
+        }
+        s.selection_text((start, end), false)
+    }
 }
 
 #[cfg(test)]
@@ -593,5 +678,106 @@ mod tests {
         // The alt screen has no scrollback: lines above it are not reachable.
         t.start_selection(0, 0, L, Line);
         assert_eq!(t.selection_text().as_deref(), Some("ab"));
+    }
+}
+
+#[cfg(test)]
+mod line_tests {
+    use super::*;
+
+    /// A 10×3 terminal with lines `l0` … `l<n-1>` (the last without a
+    /// line break), so line `i` holds `l<i>`.
+    fn numbered(n: usize) -> Term {
+        let mut t = Term::new(10, 3, 100);
+        for i in 0..n {
+            if i > 0 {
+                t.advance(b"\r\n");
+            }
+            t.advance(format!("l{i}").as_bytes());
+        }
+        t
+    }
+
+    fn top_text(t: &mut Term) -> String {
+        let line = t.view_top_line();
+        let (cells, tables) = t.line_cells(line).unwrap();
+        let mut s = String::new();
+        cells.iter().for_each(|&c| tables.push_text(c, &mut s));
+        s.trim_end().to_string()
+    }
+
+    #[test]
+    fn view_top_and_scroll_to_line() {
+        let mut t = numbered(10);
+        // Lines 0..7 went to the scrollback; the screen shows 7..10.
+        assert_eq!((t.first_line(), t.view_top_line()), (0, 7));
+        t.scroll_to_line(2);
+        assert_eq!((t.display_offset(), t.view_top_line(), top_text(&mut t)), (5, 2, "l2".into()));
+        // Past the oldest line: as far as the scrollback goes.
+        t.scroll_to_line(0);
+        assert_eq!(t.display_offset(), 7);
+        // A line of the screen's last page: the bottom.
+        t.scroll_to_line(8);
+        assert_eq!(t.display_offset(), 0);
+        t.scroll_to_line(4);
+        t.clear_damage();
+        t.scroll_to_line(4);
+        assert!(!t.s.full_damage, "the same line again changes nothing");
+        // On the alternate screen nothing moves.
+        t.advance(b"\x1b[?1049h");
+        t.scroll_to_line(1);
+        assert_eq!(t.display_offset(), 0);
+        assert!(t.line_cells(3).is_none());
+    }
+
+    #[test]
+    fn line_cells_reads_cold_scrollback_rows() {
+        let mut t = Term::new(10, 3, 5000);
+        for i in 0..3000 {
+            t.advance(format!("row {i}\r\n").as_bytes());
+        }
+        let (cells, tables) = t.line_cells(17).unwrap();
+        let mut s = String::new();
+        cells.iter().for_each(|&c| tables.push_text(c, &mut s));
+        assert_eq!(s.trim_end(), "row 17");
+        assert!(t.line_cells(10_000).is_none());
+    }
+
+    #[test]
+    fn select_lines_and_read_them_back() {
+        let mut t = numbered(10);
+        t.select_lines(3, 5);
+        assert_eq!(t.selected_lines(), Some((3, 5)));
+        assert_eq!(t.selection_text().as_deref(), Some("l3\r\nl4\r\nl5"));
+        // Reversed and past the ends: clamped to the lines held.
+        t.select_lines(12, 8);
+        assert_eq!(t.selected_lines(), Some((8, 9)));
+        // A simple selection is not a line selection.
+        t.start_selection(0, 0, Side::Left, SelectionKind::Simple);
+        t.extend_selection(0, 1, Side::Right);
+        assert_eq!(t.selected_lines(), None);
+        // A selected line that soft-wraps takes its whole logical line.
+        let mut t = Term::new(4, 3, 100);
+        t.advance(b"abcdefgh\r\nij");
+        t.select_lines(1, 1);
+        assert_eq!(t.selected_lines(), Some((0, 1)));
+        assert_eq!(t.selection_text().as_deref(), Some("abcdefgh"));
+    }
+
+    #[test]
+    fn text_between_marks() {
+        let mut t = Term::new(10, 4, 100);
+        t.advance(b"$ ls -la\r\nout\r\n");
+        let p = LinePos::new;
+        assert_eq!(t.text_between(p(0, 2), p(1, 0)), "ls -la");
+        assert_eq!(t.text_between(p(0, 2), p(0, 4)), "ls");
+        assert_eq!(t.text_between(p(0, 0), p(2, 0)), "$ ls -la\r\nout");
+        // Empty and reversed ranges.
+        assert_eq!(t.text_between(p(1, 0), p(1, 0)), "");
+        assert_eq!(t.text_between(p(1, 0), p(0, 3)), "");
+        // A soft-wrapped command comes back on one line.
+        let mut t = Term::new(6, 4, 100);
+        t.advance(b"$ echo hello\r\n");
+        assert_eq!(t.text_between(p(0, 2), p(2, 0)), "echo hello");
     }
 }
