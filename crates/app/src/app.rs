@@ -18,6 +18,7 @@ use crate::panes::{self, Dir, Metrics, NodeIdx};
 use crate::scrollbar::{self, ScrollInfo};
 use crate::session::Session;
 use crate::snapshot;
+use crate::shell::StartDir;
 use crate::system_theme;
 use crate::tabs::{self, Pane, PaneId, Tab};
 use crate::ui_sample;
@@ -27,7 +28,7 @@ use brizna_render::{
     CellMetrics, D3D11Gpu, D3D11Surface, FontId, Frame, GpuPreference, Presented, Prim, Rect, RenderError, Renderer,
     Scene, UiMetrics,
 };
-use brizna_term::{MouseMode, SelectionKind, Side, Term};
+use brizna_term::{BlockEvents, Cwd, CwdKind, MouseMode, SelectionKind, Side, Term};
 use brizna_theme::{DARK, LIGHT, Theme};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
@@ -460,6 +461,21 @@ struct Outbox {
     title: Option<String>,
     stats: Option<(usize, usize, usize)>,
     clip: Option<String>,
+    /// The last part of a new working directory (the title until the shell
+    /// sets one).
+    cwd: Option<String>,
+}
+
+/// The last part of a cwd: `src` for `C:\src\` or `/home/me/src`; a root
+/// stays whole.
+fn cwd_name(cwd: &Cwd) -> String {
+    let sep: &[char] = if cwd.kind() == CwdKind::Windows { &['\\', '/'] } else { &['/'] };
+    let path = cwd.path();
+    let trimmed = path.trim_end_matches(sep);
+    match trimmed.rsplit(sep).next() {
+        Some(last) if !last.is_empty() && !last.ends_with(':') => last.to_string(),
+        _ => path.to_string(),
+    }
 }
 
 impl Outbox {
@@ -469,7 +485,8 @@ impl Outbox {
         // `mem-bench` uses `bench:*` titles as sync points.
         let stats = (bench && title.as_deref().is_some_and(|t| t.starts_with("bench:")))
             .then(|| (term.cols(), term.scrollback_len(), term.scrollback_heap_bytes()));
-        Self { title, stats, clip: term.take_clipboard_write() }
+        let cwd = term.take_block_event().contains(BlockEvents::CWD).then(|| term.cwd().map(cwd_name)).flatten();
+        Self { title, stats, clip: term.take_clipboard_write(), cwd }
     }
 
     /// Applies what came from pane `p` of tab `t` of `win`. Returns whether
@@ -480,7 +497,21 @@ impl Outbox {
         {
             eprintln!("OSC 52: {e}");
         }
-        let Some(title) = self.title else { return false };
+        let mut changed = false;
+        if let Some(name) = self.cwd {
+            let tab = &mut win.tabs[t];
+            let focused = tab.focus == tab.panes[p].id;
+            let pane = &mut tab.panes[p];
+            pane.cwd_name = name;
+            // Shown only while the shell sets no title.
+            if pane.title.is_empty() {
+                changed = true;
+                if focused && t == win.active && self.title.is_none() {
+                    win.window.set_title(tab.title());
+                }
+            }
+        }
+        let Some(title) = self.title else { return changed };
         if let Some((cols, lines, bytes)) = self.stats {
             eprintln!("bench title={title} cols={cols} scrollback_lines={lines} scrollback_heap_bytes={bytes}");
             if let Some(op) = BenchOp::parse(&title) {
@@ -726,7 +757,7 @@ pub struct App {
     double_click: Duration,
     /// Windows to open at the next `about_to_wait`, which has the event
     /// loop: `true` for `bench:window-new`.
-    open_requests: Vec<bool>,
+    open_requests: Vec<(bool, Option<StartDir>)>,
     /// `BRIZNA_BENCH` only: the windows `bench:window-new` opened, newest
     /// last.
     bench_windows: Vec<WindowId>,
@@ -838,6 +869,24 @@ impl App {
         id
     }
 
+    /// Where a new tab, split or window opened from window `w` starts: its
+    /// focused pane's cwd, if the shell reported one (a Windows path that
+    /// still exists, or a WSL path).
+    fn start_dir(&self, w: usize) -> Option<StartDir> {
+        let (kind, path) = {
+            let term = self.windows.get(w)?.pane().session.term.lock();
+            let cwd = term.cwd()?;
+            (cwd.kind(), cwd.path().to_string())
+        };
+        match kind {
+            CwdKind::Windows => {
+                let p = std::path::PathBuf::from(path);
+                p.is_dir().then_some(StartDir::Windows(p))
+            }
+            CwdKind::Posix => Some(StartDir::Posix(path)),
+        }
+    }
+
     /// Every session the process runs.
     fn pane_count(&self) -> usize {
         self.windows.iter().map(WindowState::pane_count).sum()
@@ -861,7 +910,7 @@ impl App {
     /// first frame and shows it. The first window also takes the `Gpu`
     /// started in `run`, overlapped with its shell's spawn. Returns its
     /// index.
-    fn open_window(&mut self, el: &ActiveEventLoop) -> Result<usize, String> {
+    fn open_window(&mut self, el: &ActiveEventLoop, start: Option<StartDir>) -> Result<usize, String> {
         let first = self.windows.is_empty();
         let (bench, t0) = (self.bench && first, self.start);
         let mark = |what: &str| {
@@ -906,14 +955,14 @@ impl App {
         let cfg = &self.cfg;
         let proxy = self.proxy.clone();
         let (surface, session) = if let Some(gpu) = self.gpu.as_ref() {
-            (gpu.create_surface(hwnd, size.width, size.height), Session::spawn(cfg, cols, rows, id, proxy))
+            (gpu.create_surface(hwnd, size.width, size.height), Session::spawn(cfg, cols, rows, id, proxy, start.as_ref()))
         } else {
             // The device has been under way since `run`; the shell spawn
             // also takes tens of ms: overlap them.
             let pref = gpu_pref(cfg.gpu);
             let init = self.gpu_init.take();
             let (renderer, session) = std::thread::scope(|s| {
-                let shell = s.spawn(move || Session::spawn(cfg, cols, rows, id, proxy));
+                let shell = s.spawn(move || Session::spawn(cfg, cols, rows, id, proxy, start.as_ref()));
                 let renderer = GpuInit::join(init, pref)
                     .and_then(|gpu| gpu.create_surface(hwnd, size.width, size.height).map(|surface| (gpu, surface)));
                 mark("renderer ready");
@@ -991,9 +1040,9 @@ impl App {
         if self.open_requests.is_empty() {
             return;
         }
-        for bench in std::mem::take(&mut self.open_requests) {
+        for (bench, start) in std::mem::take(&mut self.open_requests) {
             let t0 = Instant::now();
-            match self.open_window(el) {
+            match self.open_window(el, start) {
                 Ok(w) => {
                     let win = &self.windows[w];
                     if bench {
@@ -1457,7 +1506,9 @@ impl App {
         if new.gpu != old.gpu {
             restart.push("gpu");
         }
-        if new.shell != old.shell {
+        // `integration` applies to the panes opened from now on.
+        let shell_differs = brizna_config::ShellConfig { integration: old.shell.integration, ..new.shell.clone() } != old.shell;
+        if shell_differs {
             restart.push("shell");
         }
         if (new.window.width, new.window.height) != (old.window.width, old.window.height) {
@@ -1470,7 +1521,7 @@ impl App {
         });
         let old = &self.cfg;
         new.gpu = old.gpu;
-        new.shell = old.shell.clone();
+        new.shell = brizna_config::ShellConfig { integration: new.shell.integration, ..old.shell.clone() };
         (new.window.width, new.window.height) = (old.window.width, old.window.height);
         if new == *old {
             return;
@@ -1553,11 +1604,12 @@ impl App {
     /// makes it active.
     fn open_tab(&mut self, w: usize) -> Option<PaneId> {
         let id = self.new_pane_id();
+        let start = self.start_dir(w);
         let win = &self.windows[w];
         let (rect, m) = (win.tab_area(), win.metrics(&self.cfg));
         let (cols, rows) = panes::grid(rect, &m);
         let t0 = Instant::now();
-        let spawned = Session::spawn(&self.cfg, cols, rows, id, self.proxy.clone());
+        let spawned = Session::spawn(&self.cfg, cols, rows, id, self.proxy.clone(), start.as_ref());
         let spawn_ms = t0.elapsed().as_millis();
         let (session, program) = match spawned {
             Ok(s) => s,
@@ -1592,6 +1644,7 @@ impl App {
     /// the pane cannot give both sides their minimum.
     fn split(&mut self, w: usize, dir: Dir) -> Option<PaneId> {
         let id = self.new_pane_id();
+        let start = self.start_dir(w);
         let bench = self.bench;
         let total = self.pane_count();
         let win = &mut self.windows[w];
@@ -1615,7 +1668,7 @@ impl App {
         let rect = panes::rect_of(&win.tabs[t].rects, id).unwrap_or_default();
         let (cols, rows) = panes::grid(rect, &m);
         let t0 = Instant::now();
-        let spawned = Session::spawn(&self.cfg, cols, rows, id, self.proxy.clone());
+        let spawned = Session::spawn(&self.cfg, cols, rows, id, self.proxy.clone(), start.as_ref());
         let spawn_ms = t0.elapsed().as_millis();
         let (session, program) = match spawned {
             Ok(s) => s,
@@ -1851,7 +1904,10 @@ impl App {
                     self.focus_pane(w, id);
                 }
             }
-            KeyAction::NewWindow => self.open_requests.push(false),
+            KeyAction::NewWindow => {
+                let start = self.start_dir(w);
+                self.open_requests.push((false, start));
+            }
         }
     }
 
@@ -1968,7 +2024,7 @@ impl App {
             // Opened at the end of the iteration (it needs the event loop),
             // acked there.
             BenchOp::WindowNew => {
-                self.open_requests.push(true);
+                self.open_requests.push((true, None));
                 return;
             }
             // Acked by `remove_window`.
@@ -2731,7 +2787,7 @@ impl ApplicationHandler<UserEvent> for App {
         if !self.windows.is_empty() {
             return;
         }
-        if let Err(e) = self.open_window(el) {
+        if let Err(e) = self.open_window(el, None) {
             self.error = Some(e);
             el.exit();
         }

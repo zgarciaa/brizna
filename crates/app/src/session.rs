@@ -6,6 +6,7 @@
 //! input bytes and the terminal's replies (DSR, DA) to the PTY.
 
 use crate::app::UserEvent;
+use crate::shell::{self, ShellKind, StartDir};
 use crate::tabs::PaneId;
 use brizna_config::Config;
 use brizna_pty::{Pty, PtyConfig};
@@ -40,20 +41,25 @@ fn shell_candidates(cfg: &Config) -> Vec<(String, Vec<String>)> {
 
 impl Session {
     /// Starts the configured shell (or the first default one that starts)
-    /// for pane `id`. Returns the session and the shell's file stem.
+    /// for pane `id`, in `start` if given (the focused pane's cwd), with the
+    /// shell integration if the config asks for it. Returns the session and
+    /// the shell's file stem.
     pub fn spawn(
         cfg: &Config,
         cols: usize,
         rows: usize,
         id: PaneId,
         proxy: EventLoopProxy<UserEvent>,
+        start: Option<&StartDir>,
     ) -> io::Result<(Self, String)> {
         let cwd = cfg.shell.cwd.clone().or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from));
         let mut last_err = None;
         let mut spawned = None;
         for (program, args) in shell_candidates(cfg) {
             let stem = Path::new(&program).file_stem().map_or_else(|| program.clone(), |s| s.to_string_lossy().into());
-            let pc = PtyConfig { program, args, cwd: cwd.clone(), env: Vec::new(), cols: cols as u16, rows: rows as u16 };
+            let kind = ShellKind::of(&stem);
+            let l = shell::launch(kind, &args, cfg.shell.integration, start, cwd.clone());
+            let pc = PtyConfig { program, args: l.args, cwd: l.cwd, env: l.env, cols: cols as u16, rows: rows as u16 };
             match Pty::spawn(&pc) {
                 Ok(s) => {
                     spawned = Some((s, stem));

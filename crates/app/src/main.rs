@@ -15,6 +15,7 @@ mod mouse;
 mod panes;
 mod scrollbar;
 mod session;
+mod shell;
 mod snapshot;
 mod system_theme;
 mod tabs;

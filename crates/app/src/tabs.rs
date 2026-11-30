@@ -23,8 +23,12 @@ pub struct Pane {
     pub rows: usize,
     /// The last OSC 0/2 title, reused across updates.
     pub title: String,
-    /// File stem of the shell (`pwsh`), the title until the shell sets one.
+    /// File stem of the shell (`pwsh`), the title until the shell sets one
+    /// or reports a cwd.
     pub program: String,
+    /// The last part of the cwd the shell reported, the title while it
+    /// sets none.
+    pub cwd_name: String,
     /// The mouse mode its terminal had at the last frame that drew it, so
     /// pointer motion nothing reports skips the lock.
     pub mouse_mode: MouseMode,
@@ -49,6 +53,7 @@ impl Pane {
             rows,
             title: String::new(),
             program,
+            cwd_name: String::new(),
             mouse_mode: MouseMode::Off,
             scroll: ScrollInfo::default(),
             scroll_until: None,
@@ -120,10 +125,11 @@ impl Tab {
         &mut self.panes[i]
     }
 
-    /// The focused pane's title, or its program while it has none.
+    /// The focused pane's title; while it has none, its cwd's last part,
+    /// else its program.
     pub fn title(&self) -> &str {
         let p = self.focused();
-        if p.title.is_empty() { &p.program } else { &p.title }
+        [&p.title, &p.cwd_name, &p.program].into_iter().find(|s| !s.is_empty()).map_or("", |s| s.as_str())
     }
 }
 

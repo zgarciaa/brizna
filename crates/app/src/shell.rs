@@ -1,0 +1,452 @@
+//! Shell integration: which shell a pane runs, and the arguments and
+//! environment that inject brizna's scripts (`assets/shell/`) into it so
+//! every prompt emits the OSC 133 marks and the cwd.
+//!
+//! The scripts are embedded and written to `%LOCALAPPDATA%\brizna\shell\`
+//! at spawn, only when missing or different, through a temporary file and a
+//! rename, so a shell starting meanwhile never reads half a file.
+//!
+//! - pwsh and Windows PowerShell: `-NoExit -Command ". '<dir>\brizna.ps1'"`
+//!   after the user's args, unless those already run something (`-Command`,
+//!   `-File`, `-EncodedCommand`).
+//! - wsl: `-e sh -c 'exec sh "$BRIZNA_SHELL_DIR/brizna.sh"'` with
+//!   `BRIZNA_SHELL_DIR` passed through `WSLENV` as a path (`/p`); the
+//!   wrapper starts the distro's login shell with the bash or zsh script.
+//!   Not when the args already name a program or a command.
+//! - Anything else: no injection; blocks appear if the shell emits OSC 133
+//!   itself.
+
+use brizna_config::APP_NAME;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// The scripts, by their path under the shell directory.
+const FILES: &[(&str, &str)] = &[
+    ("brizna.ps1", include_str!("../../../assets/shell/brizna.ps1")),
+    ("brizna.sh", include_str!("../../../assets/shell/brizna.sh")),
+    ("brizna.bash", include_str!("../../../assets/shell/brizna.bash")),
+    ("zsh/.zshenv", include_str!("../../../assets/shell/zsh/.zshenv")),
+    ("zsh/.zprofile", include_str!("../../../assets/shell/zsh/.zprofile")),
+    ("zsh/.zshrc", include_str!("../../../assets/shell/zsh/.zshrc")),
+    ("zsh/.zlogin", include_str!("../../../assets/shell/zsh/.zlogin")),
+];
+
+/// What a program is, from its file stem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellKind {
+    /// pwsh or Windows PowerShell (PSReadLine).
+    PowerShell,
+    Wsl,
+    Other,
+}
+
+impl ShellKind {
+    pub fn of(stem: &str) -> Self {
+        if stem.eq_ignore_ascii_case("pwsh") || stem.eq_ignore_ascii_case("powershell") {
+            Self::PowerShell
+        } else if stem.eq_ignore_ascii_case("wsl") {
+            Self::Wsl
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// The directory a new pane starts in: the focused pane's cwd, as its
+/// shell reported it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StartDir {
+    Windows(PathBuf),
+    /// A path inside WSL: only a `wsl` shell can start there (`--cd`).
+    Posix(String),
+}
+
+/// How to start a shell: its args and environment with the integration
+/// injected (or as configured), and its start directory.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Launch {
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub cwd: Option<PathBuf>,
+    /// The integration was injected.
+    pub injected: bool,
+}
+
+/// `%LOCALAPPDATA%\brizna\shell`.
+fn shell_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join(APP_NAME).join("shell"))
+}
+
+/// Writes the scripts under `dir` where they are missing or differ.
+fn install(dir: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(dir.join("zsh"))?;
+    for (name, text) in FILES {
+        let path = dir.join(name);
+        if std::fs::read(&path).is_ok_and(|old| old == text.as_bytes()) {
+            continue;
+        }
+        // Unique, so concurrent spawns never share a temporary file.
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!("{name}.{}-{n}.tmp", std::process::id()));
+        std::fs::write(&tmp, text)?;
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// The launch of `program` (of kind `kind`) with the configured `args`,
+/// starting in `start` (else `default_cwd`). With `integration` the scripts
+/// are installed and injected where the shell allows it; a failure to
+/// write them is logged and the shell starts without.
+pub fn launch(
+    kind: ShellKind,
+    args: &[String],
+    integration: bool,
+    start: Option<&StartDir>,
+    default_cwd: Option<PathBuf>,
+) -> Launch {
+    let mut l = Launch { args: args.to_vec(), cwd: default_cwd, ..Default::default() };
+    match start {
+        Some(StartDir::Windows(p)) => l.cwd = Some(p.clone()),
+        Some(StartDir::Posix(p)) if kind == ShellKind::Wsl && !wsl_has_start(args) => {
+            l.args.splice(0..0, ["--cd".to_string(), p.clone()]);
+        }
+        Some(StartDir::Posix(_)) | None => {}
+    }
+    if !integration || kind == ShellKind::Other {
+        return l;
+    }
+    let Some(dir) = shell_dir() else { return l };
+    if let Err(e) = install(&dir) {
+        eprintln!("shell integration: {}: {e}", dir.display());
+        return l;
+    }
+    l.injected = inject(kind, &mut l.args, &mut l.env, &dir);
+    l
+}
+
+/// Adds the integration to `args` and `env` for a shell of `kind` whose
+/// scripts are in `dir`. Returns whether it did.
+fn inject(kind: ShellKind, args: &mut Vec<String>, env: &mut Vec<(String, String)>, dir: &Path) -> bool {
+    match kind {
+        ShellKind::PowerShell => {
+            if args.iter().any(|a| pwsh_runs_something(a)) {
+                return false;
+            }
+            if !args.iter().any(|a| a.eq_ignore_ascii_case("-NoLogo")) {
+                args.push("-NoLogo".into());
+            }
+            let script = dir.join("brizna.ps1").to_string_lossy().replace('\'', "''");
+            args.extend(["-NoExit".into(), "-Command".into(), format!(". '{script}'")]);
+            true
+        }
+        ShellKind::Wsl => {
+            if wsl_runs_something(args) {
+                return false;
+            }
+            args.extend(["-e".into(), "sh".into(), "-c".into(), "exec sh \"$BRIZNA_SHELL_DIR/brizna.sh\"".into()]);
+            env.push(("BRIZNA_SHELL_DIR".into(), dir.to_string_lossy().into_owned()));
+            let wslenv = match std::env::var("WSLENV") {
+                Ok(v) if !v.is_empty() => format!("{v}:BRIZNA_SHELL_DIR/p"),
+                _ => "BRIZNA_SHELL_DIR/p".into(),
+            };
+            env.push(("WSLENV".into(), wslenv));
+            true
+        }
+        ShellKind::Other => false,
+    }
+}
+
+/// A PowerShell argument that runs a command or a file instead of the
+/// interactive shell: `-Command`, `-File`, `-EncodedCommand` or any prefix
+/// PowerShell accepts for them (`-c`, `-f`, `-ec`, `/command`).
+fn pwsh_runs_something(arg: &str) -> bool {
+    let Some(name) = arg.strip_prefix('-').or_else(|| arg.strip_prefix('/')) else { return false };
+    let name = name.to_ascii_lowercase();
+    if name.is_empty() {
+        return false;
+    }
+    let prefix_of = |full: &str, min: usize| name.len() >= min && full.starts_with(&name);
+    prefix_of("command", 1) || prefix_of("file", 1) || prefix_of("encodedcommand", 2) || name == "ec"
+}
+
+/// wsl options that take a value.
+const WSL_VALUED: &[&str] = &["-d", "--distribution", "-u", "--user", "--cd", "--shell-type", "--distribution-id"];
+
+/// The wsl args name something to run instead of the login shell: `-e`,
+/// `--exec`, `--`, a command after the options, or a management command
+/// (`--install`, `--list`, ...).
+fn wsl_runs_something(args: &[String]) -> bool {
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if WSL_VALUED.iter().any(|v| a.eq_ignore_ascii_case(v)) {
+            it.next();
+        } else if a == "~" || a.eq_ignore_ascii_case("--system") {
+            continue;
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
+/// The wsl args already choose the start directory (`--cd` or `~`).
+fn wsl_has_start(args: &[String]) -> bool {
+    args.iter().any(|a| a == "~" || a.eq_ignore_ascii_case("--cd"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    type Injected = (Vec<String>, Vec<(String, String)>);
+
+    fn injected(kind: ShellKind, args: &[&str]) -> Option<Injected> {
+        let (mut args, mut env) = (strings(args), Vec::new());
+        inject(kind, &mut args, &mut env, Path::new(r"C:\Users\o'brien\AppData\Local\brizna\shell"))
+            .then_some((args, env))
+    }
+
+    #[test]
+    fn kinds() {
+        assert_eq!(ShellKind::of("pwsh"), ShellKind::PowerShell);
+        assert_eq!(ShellKind::of("PowerShell"), ShellKind::PowerShell);
+        assert_eq!(ShellKind::of("wsl"), ShellKind::Wsl);
+        assert_eq!(ShellKind::of("cmd"), ShellKind::Other);
+        assert_eq!(ShellKind::of("nu"), ShellKind::Other);
+    }
+
+    #[test]
+    fn powershell() {
+        let (args, env) = injected(ShellKind::PowerShell, &["-NoLogo"]).unwrap();
+        assert_eq!(
+            args,
+            ["-NoLogo", "-NoExit", "-Command", r". 'C:\Users\o''brien\AppData\Local\brizna\shell\brizna.ps1'"]
+        );
+        assert!(env.is_empty());
+        // The user's args stay first; -NoLogo is added once.
+        let (args, _) = injected(ShellKind::PowerShell, &["-NoProfile"]).unwrap();
+        assert_eq!(&args[..3], ["-NoProfile", "-NoLogo", "-NoExit"]);
+        // Running something else: no injection.
+        for a in ["-Command", "-c", "-COM", "-File", "-f", "-ec", "-EncodedCommand", "/command"] {
+            assert!(injected(ShellKind::PowerShell, &["-NoLogo", a, "x"]).is_none(), "{a}");
+        }
+        for a in ["-NoExit", "-NoProfile", "-ExecutionPolicy", "-WorkingDirectory", "-", "x"] {
+            assert!(injected(ShellKind::PowerShell, &[a]).is_some(), "{a}");
+        }
+    }
+
+    #[test]
+    fn wsl() {
+        let (args, env) = injected(ShellKind::Wsl, &["-d", "Ubuntu"]).unwrap();
+        assert_eq!(args, ["-d", "Ubuntu", "-e", "sh", "-c", "exec sh \"$BRIZNA_SHELL_DIR/brizna.sh\""]);
+        assert_eq!(env[0], ("BRIZNA_SHELL_DIR".into(), r"C:\Users\o'brien\AppData\Local\brizna\shell".into()));
+        assert_eq!(env[1].0, "WSLENV");
+        assert!(env[1].1.ends_with("BRIZNA_SHELL_DIR/p"));
+        assert!(injected(ShellKind::Wsl, &[]).is_some());
+        assert!(injected(ShellKind::Wsl, &["~", "--cd", "/tmp", "-u", "root", "--system"]).is_some());
+        // A program or a command named: no injection.
+        for args in [&["-e", "htop"][..], &["--exec", "ls"], &["--", "ls"], &["-d", "Ubuntu", "ls"], &["--list"]] {
+            assert!(injected(ShellKind::Wsl, args).is_none(), "{args:?}");
+        }
+        assert!(injected(ShellKind::Other, &[]).is_none());
+    }
+
+    #[test]
+    fn start_directory() {
+        let win = StartDir::Windows(PathBuf::from(r"C:\src"));
+        let l = launch(ShellKind::Other, &strings(&["/k"]), false, Some(&win), None);
+        assert_eq!((l.cwd, l.args, l.injected), (Some(PathBuf::from(r"C:\src")), strings(&["/k"]), false));
+        let posix = StartDir::Posix("/home/me/src".into());
+        let l = launch(ShellKind::Wsl, &strings(&["-d", "Ubuntu"]), false, Some(&posix), Some("C:\\".into()));
+        assert_eq!(l.args, strings(&["--cd", "/home/me/src", "-d", "Ubuntu"]));
+        // The user's own start directory wins; a POSIX cwd means nothing to
+        // another shell.
+        let l = launch(ShellKind::Wsl, &strings(&["~"]), false, Some(&posix), None);
+        assert_eq!(l.args, strings(&["~"]));
+        let l = launch(ShellKind::PowerShell, &[], false, Some(&posix), Some("C:\\".into()));
+        assert_eq!((l.args.len(), l.cwd), (0, Some(PathBuf::from("C:\\"))));
+    }
+
+    /// A real shell through ConPTY, its output parsed by a `Term`.
+    struct Live {
+        term: brizna_term::Term,
+        rx: std::sync::mpsc::Receiver<Vec<u8>>,
+        writer: std::fs::File,
+        _pty: brizna_pty::Pty,
+        log: Vec<u8>,
+        wait: std::time::Duration,
+    }
+
+    impl Live {
+        fn spawn(program: &str, args: &[&str]) -> Self {
+            use std::io::Read;
+            let stem = Path::new(program).file_stem().unwrap().to_string_lossy().into_owned();
+            let l = launch(ShellKind::of(&stem), &strings(args), true, None, std::env::var_os("USERPROFILE").map(PathBuf::from));
+            assert!(l.injected);
+            let cfg = brizna_pty::PtyConfig { program: program.into(), args: l.args, cwd: l.cwd, env: l.env, cols: 100, rows: 30 };
+            let (pty, mut reader, writer) = brizna_pty::Pty::spawn(&cfg).expect("spawn");
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut buf = vec![0; 65536];
+                while let Ok(n) = reader.read(&mut buf) {
+                    if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            });
+            Self { term: brizna_term::Term::new(100, 30, 1000), rx, writer, _pty: pty, log: Vec::new(), wait: std::time::Duration::from_secs(20) }
+        }
+
+        fn write(&mut self, s: &str) {
+            use std::io::Write;
+            self.writer.write_all(s.as_bytes()).unwrap();
+        }
+
+        /// Feeds output until `done` holds; panics with the output after `self.wait`.
+        fn until(&mut self, what: &str, done: impl Fn(&brizna_term::Term) -> bool) {
+            let end = std::time::Instant::now() + self.wait;
+            while !done(&self.term) {
+                let left = end.saturating_duration_since(std::time::Instant::now());
+                match self.rx.recv_timeout(left) {
+                    Ok(b) => {
+                        self.term.advance(&b);
+                        self.log.extend_from_slice(&b);
+                        let mut replies = Vec::new();
+                        self.term.take_responses(&mut replies);
+                        if !replies.is_empty() {
+                            use std::io::Write;
+                            self.writer.write_all(&replies).unwrap();
+                        }
+                    }
+                    Err(_) => panic!("timed out waiting for {what}; output:\n{}", String::from_utf8_lossy(&self.log)),
+                }
+            }
+        }
+
+        fn prompt(&mut self) {
+            self.until("a prompt", |t| t.at_prompt().is_some_and(|p| p.input.is_some()));
+        }
+
+        /// Runs `cmd` at the prompt; returns the exit code of its block.
+        fn run(&mut self, cmd: &str) -> Option<i32> {
+            let before = self.term.blocks().iter().filter(|b| b.is_finished()).count();
+            self.write(cmd);
+            self.write("\r");
+            self.until(cmd, |t| {
+                t.blocks().iter().filter(|b| b.is_finished()).count() > before
+                    && t.at_prompt().is_some_and(|p| p.input.is_some())
+            });
+            let b = self.term.blocks().iter().rev().find(|b| b.is_finished()).unwrap();
+            assert!(b.output().is_some(), "{cmd}: no C mark");
+            b.exit()
+        }
+    }
+
+    /// The checklist's blocks on pwsh 7 (`cargo test -p brizna-app -- --ignored live_`).
+    #[test]
+    #[ignore = "starts pwsh"]
+    fn live_pwsh() {
+        live_powershell("pwsh.exe");
+    }
+
+    #[test]
+    #[ignore = "starts Windows PowerShell"]
+    fn live_windows_powershell() {
+        live_powershell("powershell.exe");
+    }
+
+    fn live_powershell(program: &str) {
+        let mut s = Live::spawn(program, &["-NoLogo"]);
+        s.prompt();
+        assert_eq!(s.run("cmd /c exit 3"), Some(3));
+        assert_eq!(s.run("Get-Item C:\\does-not-exist"), Some(1));
+        assert_eq!(s.run("Write-Output ok"), Some(0));
+        assert_eq!(s.run("Set-Location C:\\Windows"), Some(0));
+        assert_eq!(s.term.cwd().map(|c| (c.path().to_string(), c.kind())), Some(("C:\\Windows".into(), brizna_term::CwdKind::Windows)));
+        // Ctrl+C as the app sends it in win32-input-mode (a bare ^C does not
+        // reach PSReadLine as the key).
+        s.empty_line_and_ctrl_c("\x1b[67;46;3;1;8;1_\x1b[67;46;3;0;8;1_");
+        // A prompt that emits its own marks (oh-my-posh, starship) keeps
+        // them: none of brizna's are added, so each mark comes once.
+        s.run(
+            "$global:__brizna_prompt = { $e = [char]27; $b = [char]7; \
+             \"$e]133;D$b$e]133;A$b`OMP> $e]133;B$b\" }",
+        );
+        let (at, n) = (s.log.len(), s.term.prompt_count());
+        s.write("Write-Output own\r");
+        s.until("the next prompt", |t| t.prompt_count() > n && t.at_prompt().is_some_and(|p| p.input.is_some()));
+        let out = String::from_utf8_lossy(&s.log[at..]).into_owned();
+        for mark in ["]133;A", "]133;B", "]133;D"] {
+            assert_eq!(out.matches(mark).count(), 1, "{mark} in {out:?}");
+        }
+        assert!(!out.contains("]133;C"), "{out:?}");
+        s.write("exit\r");
+    }
+
+    impl Live {
+        /// An empty line and Ctrl+C at a prompt run nothing: a new prompt,
+        /// no block finished.
+        fn empty_line_and_ctrl_c(&mut self, ctrl_c: &str) {
+            let finished = self.term.blocks().iter().filter(|b| b.is_finished()).count();
+            for key in ["\r", ctrl_c] {
+                // PSReadLine reads Ctrl+C as a key only once it is reading;
+                // before that the console turns it into a signal.
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                let n = self.term.prompt_count();
+                self.write(key);
+                self.until("a new prompt", |t| t.prompt_count() > n && t.at_prompt().is_some_and(|p| p.input.is_some()));
+            }
+            assert_eq!(self.term.blocks().iter().filter(|b| b.is_finished()).count(), finished);
+        }
+    }
+
+    #[test]
+    #[ignore = "starts WSL"]
+    fn live_wsl_bash() {
+        let mut s = Live::spawn("wsl.exe", &[]);
+        // The user's profile loads first, however long it takes.
+        s.wait = std::time::Duration::from_secs(150);
+        s.prompt();
+        s.wait = std::time::Duration::from_secs(20);
+        assert_eq!(s.run("false"), Some(1));
+        assert_eq!(s.run("(exit 7)"), Some(7));
+        assert_eq!(s.run("true"), Some(0));
+        assert_eq!(s.run("cd /tmp"), Some(0));
+        assert_eq!(s.term.cwd().map(|c| (c.path().to_string(), c.kind())), Some(("/tmp".into(), brizna_term::CwdKind::Posix)));
+        // A multi-line command is one block.
+        assert_eq!(s.run("for i in 1 2; do\necho $i\ndone"), Some(0));
+        s.empty_line_and_ctrl_c("\x03");
+        s.write("exit\r");
+    }
+
+    #[test]
+    fn scripts_install_once() {
+        let dir = std::env::temp_dir().join(format!("brizna-shell-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        install(&dir).unwrap();
+        for (name, text) in FILES {
+            assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), *text);
+            // Shell scripts must keep LF line ends for bash and zsh.
+            assert!(!text.contains('\r'), "{name} has CR");
+        }
+        let ps1 = dir.join("brizna.ps1");
+        let before = std::fs::metadata(&ps1).unwrap().modified().unwrap();
+        std::fs::write(dir.join("brizna.sh"), "stale").unwrap();
+        install(&dir).unwrap();
+        assert_eq!(std::fs::metadata(&ps1).unwrap().modified().unwrap(), before);
+        assert_eq!(std::fs::read_to_string(dir.join("brizna.sh")).unwrap(), FILES[1].1);
+        // No temporary file left behind.
+        assert!(std::fs::read_dir(&dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
