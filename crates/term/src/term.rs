@@ -34,7 +34,7 @@ mod prompts;
 mod selection;
 pub use cwd::{Cwd, CwdKind};
 pub use prompts::PromptInfo;
-pub use selection::{SelectionKind, SelectionView, Side};
+pub use selection::{SelectionKind, SelectionView, Side, WORD_SEPARATORS};
 
 /// Cursor shape requested by the application (DECSCUSR).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

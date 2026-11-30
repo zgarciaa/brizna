@@ -79,7 +79,7 @@ impl SelectionView {
 /// Chars that end a word for double-click selection, besides blanks.
 /// `:`, `\`, `/`, `.` and `-` are word chars so Windows paths and URLs
 /// select whole.
-const SEPARATORS: &str = ",;│`|\"'()[]{}<>";
+pub const WORD_SEPARATORS: &str = ",;│`|\"'()[]{}<>";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Class {
@@ -98,7 +98,7 @@ fn class_of(cell: Cell) -> Class {
     }
     match cell.ch() {
         ' ' | '\t' | '\u{a0}' => Class::Blank,
-        c if SEPARATORS.contains(c) => Class::Separator,
+        c if WORD_SEPARATORS.contains(c) => Class::Separator,
         _ => Class::Word,
     }
 }

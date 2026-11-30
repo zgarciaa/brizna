@@ -13,6 +13,54 @@
 use crate::style::next_gc_at;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use unicode_width::UnicodeWidthChar;
+
+/// Columns `c` takes in the grid: 0 for a zero-width char (it joins the
+/// cluster before it), 1 or 2; `None` for a control char.
+pub fn char_width(c: char) -> Option<usize> {
+    c.width()
+}
+
+/// Joins the cluster before it.
+fn joins(c: char) -> bool {
+    char_width(c) == Some(0)
+}
+
+/// The end of the cluster that starts at byte `i` of `s`, with the grid's
+/// clustering: a char with a width and the zero-width chars after it. A
+/// control char stands alone, and so do zero-width chars with no such char
+/// before them. `i` must be a cluster start; at the end it stays there.
+pub fn next_cluster(s: &str, i: usize) -> usize {
+    let mut chars = s[i..].char_indices();
+    let Some((_, first)) = chars.next() else { return i };
+    if char_width(first).is_none() {
+        return i + first.len_utf8();
+    }
+    for (o, c) in chars {
+        if !joins(c) {
+            return i + o;
+        }
+    }
+    s.len()
+}
+
+/// The start of the cluster that ends at byte `i` of `s` (see
+/// `next_cluster`); at the start it stays there.
+pub fn prev_cluster(s: &str, i: usize) -> usize {
+    let mut start = i;
+    for (o, c) in s[..i].char_indices().rev() {
+        if joins(c) {
+            start = o;
+            continue;
+        }
+        if start == i {
+            // The cluster's own base char, or a control char.
+            return o;
+        }
+        return if char_width(c).is_some_and(|w| w > 0) { o } else { start };
+    }
+    start
+}
 
 /// Longest cluster kept, in UTF-8 bytes; further zero-width codepoints are
 /// dropped (e.g. "zalgo" text).
@@ -131,6 +179,47 @@ impl GraphemeTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The clusters of `s`, walking forward and backward (they must agree).
+    fn clusters(s: &str) -> Vec<&str> {
+        let mut fwd = Vec::new();
+        let mut i = 0;
+        while i < s.len() {
+            let j = next_cluster(s, i);
+            fwd.push(&s[i..j]);
+            i = j;
+        }
+        let mut back = Vec::new();
+        let mut j = s.len();
+        while j > 0 {
+            let i = prev_cluster(s, j);
+            back.push(&s[i..j]);
+            j = i;
+        }
+        back.reverse();
+        assert_eq!(fwd, back, "{s:?}");
+        fwd
+    }
+
+    #[test]
+    fn clusters_as_the_grid_makes_them() {
+        assert_eq!(clusters("ab"), ["a", "b"]);
+        // Combining marks and variation selectors join the char before.
+        assert_eq!(clusters("e\u{301}x"), ["e\u{301}", "x"]);
+        assert_eq!(clusters("\u{2764}\u{fe0f}"), ["\u{2764}\u{fe0f}"]);
+        // Wide chars are one cluster each.
+        assert_eq!(clusters("日本"), ["日", "本"]);
+        // A ZWJ sequence is one cluster per wide emoji, the ZWJ on the one
+        // before it: the grid lays it out per codepoint, as ConPTY does.
+        assert_eq!(clusters("👨\u{200d}👩\u{200d}👧"), ["👨\u{200d}", "👩\u{200d}", "👧"]);
+        // Control chars stand alone, and zero-width chars after one (or at
+        // the start) form their own cluster.
+        assert_eq!(clusters("a\nb"), ["a", "\n", "b"]);
+        assert_eq!(clusters("\u{301}\u{301}a"), ["\u{301}\u{301}", "a"]);
+        assert_eq!(clusters("\n\u{301}a"), ["\n", "\u{301}", "a"]);
+        assert_eq!(clusters(""), Vec::<&str>::new());
+        assert_eq!((char_width('a'), char_width('日'), char_width('\u{301}'), char_width('\n')), (Some(1), Some(2), Some(0), None));
+    }
 
     #[test]
     fn dedup_and_get() {
