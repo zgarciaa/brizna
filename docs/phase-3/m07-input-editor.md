@@ -1,6 +1,6 @@
 # Phase 3, milestone 7 — Input editor
 
-[Phase 3](README.md) · Proposed
+[Phase 3](README.md) · Done 2026-11-30
 
 ## Goal
 
@@ -14,6 +14,44 @@ within one frame; 0 % idle CPU at the prompt; `[editor] enabled = false`
 gives today's behavior; idle < 35 MB.
 
 ## Design
+
+Changed from the proposal while building it:
+
+- **The dock overlays the grid; the PTY keeps every row.** At a prompt the
+  rows below the shell's cursor are empty and the live prompt's own rows
+  are hidden, so the dock covers nothing; a multi-line buffer overlays the
+  grid above it, as proposed. Taking a row from the PTY would leave a
+  blank row under every running command and resize the PTY on every
+  switch to and from the alternate screen. With the overlay nothing ever
+  resizes, and shells that emit OSC 133 without the injection (cmd with
+  oh-my-posh, nu) get the editor too. The pane's padding around the dock
+  takes `block_header` (a `Scene` rect under the pane), with a `divider`
+  line on top.
+- **The live prompt's rows** hidden are from its `A` line (the next one
+  when `A` came after output with nothing of the prompt on its row, as
+  zsh's PROMPT_SP does) down to the cursor's, and the dock shows the prompt
+  from `A` to `B` across those lines, a multi-line prompt whole.
+- **PSReadLine has no bracketed paste.** A multi-line buffer goes to pwsh
+  and Windows PowerShell as its lines with Shift+Enter between them, as
+  win32-input-mode records (PSReadLine's `AddLine`); bash and zsh get one
+  bracketed paste; other shells the lines joined by `\r`.
+- **Stepping aside** (submit, handover) records `Term::prompt_count` at that
+  prompt; the editor is active again at any other count (a new `A`). It
+  needs milestone 4's `A` printed once per prompt, not on redraws.
+- **Keys the editor does not use** reach the shell only while the buffer is
+  empty (Ctrl+D, Alt+., F-keys act on the shell's own, empty line); Ctrl+L
+  always does. Releases and bare modifiers go nowhere while it is active.
+- **The cursor never splits a cluster of the grid's clustering**, which
+  lays an emoji ZWJ sequence out per wide codepoint (as ConPTY does): Right
+  stops at each emoji of the sequence, its ZWJ with the one before.
+  `brizna_term::grapheme::{next_cluster, prev_cluster, char_width}` and
+  `WORD_SEPARATORS` are public for it.
+- **`[editor] enabled` reloads live.**
+- `block_header` is added here (milestone 5 has not landed): dark
+  `#1d1f24`, light `#eceef2`; the WCAG tests check the foreground (≥ 7:1),
+  the selection (≥ 4.5:1) and the cursor (≥ 3:1) on it.
+
+As proposed:
 
 - Buffer (`crates/app/src/editor.rs`, pure, no Win32): a `String`, the
   cursor and the selection anchor as byte offsets always on grapheme
@@ -81,4 +119,32 @@ gives today's behavior; idle < 35 MB.
 
 ## Results
 
-_Pending._
+2026-11-30: release build, Intel UHD (low-power adapter), 1400×800
+logical window at 125 %.
+
+| Done when | Result |
+|---|---|
+| `editor.rs` tests pass | **Pass** (8): cursor moves over ASCII, wide chars, combining marks and an emoji ZWJ sequence (forward and back, Backspace and Delete taking whole clusters); word moves on a Windows path and a URL, Ctrl+Backspace and Ctrl+Delete; selection with every move, collapse without Shift, typing over it, Esc twice; undo merging typed runs and its bounds (100 steps, 64 KiB, a step past it not kept), redo dropped by a new edit; Up/Down keeping the column across wide chars; paste normalization; the submit bytes (single line, bracketed with an end marker inside, Shift+Enter records, joined) and the handover bytes |
+| `dock.rs` | **Pass** (5): the prompt moved to the bottom with its colors and the live row hidden, a multi-line buffer growing the dock, stepping aside giving the grid back and the next prompt bringing it back; wrapping, a wide char moved to the next row, scrolling to the caret past `MAX_LINES`; a two-line prompt after output without a line break; selection and IME pre-edit; inactive with no marks, before `B`, with mouse reporting, on the alternate screen, while a command runs and when disabled |
+| Milestone 4's checklist with the editor: submit, multi-line, Tab handover, Ctrl+C | **Pass** on pwsh 7, PowerShell 5.1 and bash with the bytes `editor.rs` writes (milestone 4's live tests): one block for a multi-line buffer in each, Tab completing in the shell's line and the command running |
+| A TUI app | **Pass** by unit test (the dock goes on the alternate screen and with mouse reporting); not run live |
+| Typing allocates nothing per frame after the first | **Pass**: `alloc-count` build with `screenshot --sample editor`'s shell typing a char every 100 ms through `bench:editor-type`: 118 keystrokes, 0 allocations in every frame that redrew the dock. The frames that took each `bench:` title allocate 4 times (the title, the op's arguments, the log line): the bench's own sync, not the editor |
+| Draws within one frame | **Pass**: each keystroke's frame follows the op in the same event loop turn |
+| 0 % idle CPU at the prompt | **Pass** by construction: no timer, steady caret |
+| `[editor] enabled = false` gives today's behavior | **Pass**: `dock::active_prompt` is `None`, keys take the old path (unit test) |
+| Idle < 35 MB | **Pass**: **9.5 MB** with pwsh, the integration and the dock |
+| Rendering | `cargo xtask screenshot --sample editor`, dark and light at 125 %: the prompt and buffer (with a CJK word) in the dock, the band to the pane's edges |
+
+Other scenarios with this build, all **Pass**: `blocks` +56.9 B per block
+(`bench:blocks` 52.7 B), 0.2 MB above idle after `clear`; `tabs` 0.28 MB
+per tab, 0.21 MB per pane, `pty-*` threads 2 / 18 / 2; `scrollback`
++9.5 MB; `minimized` 19.6 MB of GPU memory freed, restore 3 ms, 0 frames
+minimized or cloaked; `windows` 0.36 MB per window; `fallback` +0.41 MB.
+`cargo test --workspace` (305 tests, 3 live ones ignored) and
+`cargo clippy --workspace --all-targets` clean.
+
+Not checked by hand: IME composition with a real IME (the pre-edit is
+drawn, `set_ime_allowed` follows the focused pane's editor and the IME
+window follows the caret, but no IME was driven), the right-click paste
+into the editor, the multi-line dock and a selection in a capture (the
+sample types one line), 100 and 150 %.

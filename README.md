@@ -35,6 +35,10 @@ line_height = 1.2
 [shell]
 program = "wsl.exe"
 args = ["-d", "Ubuntu", "--cd", "~"]
+integration = true  # inject OSC 133 / cwd marks into pwsh, PowerShell, WSL bash/zsh
+
+[editor]
+enabled = true      # brizna's line editor, docked at the bottom at a prompt
 ```
 
 ## License

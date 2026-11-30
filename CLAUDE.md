@@ -29,7 +29,7 @@ milestones it cites, not the whole phase.
 
 | Path | Package | Purpose |
 |---|---|---|
-| `crates/app` | `brizna-app` (bin `brizna`) | event loop, windows, input → PTY, wiring, manifest |
+| `crates/app` | `brizna-app` (bin `brizna`) | event loop, windows, input → PTY, wiring, manifest, shell integration injection (`shell.rs`), input editor (`editor.rs`, `dock.rs`) |
 | `crates/pty` | `brizna-pty` | ConPTY spawn/read/write/resize/exit notification |
 | `crates/term` | `brizna-term` | `Cell` (u64), `StyleTable`, grid, scrollback, VT (`vte::Perform`), OSC 133 `BlockList`, cwd |
 | `crates/render` | `brizna-render` | `Renderer` trait, D3D11 backend (shared `Gpu`, per-window `Surface`, font sets per scale), `Scene`, glyph atlas, HLSL (`fxc` in `build.rs`) |
@@ -37,6 +37,7 @@ milestones it cites, not the whole phase.
 | `crates/config` | `brizna-config` | TOML config at `%APPDATA%\brizna\config.toml` |
 | `xtask` | `xtask` | `mem-bench` and other dev tasks |
 | `assets/fonts` | | embedded Hack TTFs (MIT/Bitstream, see `LICENSE-Hack.md`) |
+| `assets/shell` | | shell integration scripts (pwsh, bash, zsh, the WSL wrapper), embedded; LF line ends |
 
 ## Commands
 
@@ -62,6 +63,8 @@ cargo build --release --features alloc-count   # logs frames that allocate on th
 cargo xtask screenshot          # captures of the theme sample in both themes (target\screenshots)
 cargo xtask screenshot --sample glyphs [--line-height 1.5]   # box drawing, blocks, Powerline, underlines
 cargo xtask screenshot --sample ui   # rounded rects, segments, UI text, the pane scissor
+cargo xtask screenshot --sample editor   # the input editor dock at a prompt
+cargo test -p brizna-app -- --ignored live_   # shell integration + editor bytes on real pwsh, PowerShell 5.1, WSL bash
 cargo xtask screenshot --sample glyphs --fallback "<Nerd Font family>"   # the fallback block with an installed Nerd Font
 cargo xtask chrome-check        # title bar: hit tests, hover, buttons, maximize (moves the mouse)
 cargo xtask window-check        # the window checklist on a second window (moves the mouse)
