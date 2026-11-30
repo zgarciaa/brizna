@@ -85,6 +85,41 @@ fn ui(s: &mut String) {
     s.push_str("\x1b]0;bench:ui-sample\x07");
 }
 
+/// The shell of `screenshot --sample editor`: a finished command block, then
+/// a prompt with its OSC 133 marks (as the shell integration prints it) and
+/// the title `bench:editor-type …`, which types into the editor dock.
+pub fn editor_sample() -> Result<(), String> {
+    let mut out = open_console().map_err(|e| format!("open CONOUT$: {e}"))?;
+    let mut s = String::with_capacity(4 * 1024);
+    editor(&mut s);
+    out.write_all(s.as_bytes()).and_then(|()| out.flush()).map_err(|e| format!("write: {e}"))?;
+    // Then keeps typing a char every 100 ms, so the dock keeps drawing
+    // frames while typing (`alloc-count` checks them); the captures are
+    // taken within the first seconds.
+    std::thread::sleep(Duration::from_secs(20));
+    for n in 2u64.. {
+        let c = (b'a' + (n % 26) as u8) as char;
+        let title = format!("\x1b]0;bench:editor-type#{n} {c}\x07");
+        out.write_all(title.as_bytes()).and_then(|()| out.flush()).map_err(|e| format!("write: {e}"))?;
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
+fn editor(s: &mut String) {
+    const A: &str = "\x1b]133;A\x07";
+    const B: &str = "\x1b]133;B\x07";
+    let prompt = "\x1b[32mPS\x1b[0m \x1b[34mC:\\src\\brizna\x1b[0m> ";
+    s.push_str("\x1b[H\x1b[2J");
+    s.push_str(&format!("{A}{prompt}{B}git log --oneline -3\r\n\x1b]133;C\x07"));
+    s.push_str("\x1b[33m8828a6c\x1b[0m docs: record phase 3 milestone 3\r\n");
+    s.push_str("\x1b[33m8a07dfc\x1b[0m feat(app): answer bench:blocks\r\n");
+    s.push_str("\x1b[33m6e70215\x1b[0m feat(term): track the working directory\r\n");
+    s.push_str("\x1b]133;D;0\x07\r\n");
+    s.push_str(&format!("{A}{prompt}{B}"));
+    s.push_str("\x1b]0;bench:editor-type#1 git commit -m \"feat(app): the input editor 日本\"\x07");
+}
+
 fn print_sample(f: fn(&mut String)) -> Result<(), String> {
     let mut out = open_console().map_err(|e| format!("open CONOUT$: {e}"))?;
     let mut s = String::with_capacity(16 * 1024);
@@ -281,6 +316,8 @@ pub(crate) struct Shot {
     pub fallback: String,
     /// The terminal's log line that says the sample is on screen.
     pub ready: &'static str,
+    /// The editor dock covers the bottom padding.
+    pub dock: bool,
 }
 
 impl Shot {
@@ -311,7 +348,14 @@ pub fn screenshot(args: &[String]) -> Result<bool, String> {
     let mut themes = vec!["dark", "light"];
     const SAMPLE_TITLE: &str = "bench title=bench:sample";
     let mut shot =
-        Shot { shell: "theme-sample", prefix: "", line_height: None, fallback: NERD_FONT.into(), ready: SAMPLE_TITLE };
+        Shot {
+        shell: "theme-sample",
+        prefix: "",
+        line_height: None,
+        fallback: NERD_FONT.into(),
+        ready: SAMPLE_TITLE,
+        dock: false,
+    };
     let mut opts =
         Opts { build: true, settle: 0, exe: None, budget: None, scenario: Scenario::Idle, lines: 0 };
     let mut it = args.iter();
@@ -325,7 +369,11 @@ pub fn screenshot(args: &[String]) -> Result<bool, String> {
                 Some("themes") => (shot.shell, shot.prefix, shot.ready) = ("theme-sample", "", SAMPLE_TITLE),
                 Some("glyphs") => (shot.shell, shot.prefix, shot.ready) = ("glyph-sample", "glyphs-", SAMPLE_TITLE),
                 Some("ui") => (shot.shell, shot.prefix, shot.ready) = ("ui-sample", "ui-", "bench op=ui-sample"),
-                _ => return Err("--sample needs themes, glyphs or ui".into()),
+                Some("editor") => {
+                    (shot.shell, shot.prefix, shot.ready) = ("editor-sample", "editor-", "bench op=editor-type");
+                    shot.dock = true;
+                }
+                _ => return Err("--sample needs themes, glyphs, ui or editor".into()),
             },
             "--fallback" => shot.fallback = it.next().ok_or("--fallback needs a font family")?.clone(),
             "--line-height" => {
@@ -372,7 +420,7 @@ pub fn screenshot(args: &[String]) -> Result<bool, String> {
             }
             std::thread::sleep(SETTLE);
         }
-        ok &= capture_checked(hwnd, &dir.join(shot.file(name, scale)), name)?;
+        ok &= capture_checked(hwnd, &dir.join(shot.file(name, scale)), name, shot.dock)?;
     }
 
     if themes.len() > 1 {
@@ -390,7 +438,7 @@ pub fn screenshot(args: &[String]) -> Result<bool, String> {
         let restored = t.wait_line("bench op=restored ", Duration::from_secs(10))?.is_some();
         std::thread::sleep(SETTLE);
         if switched && restored {
-            ok &= capture_checked(hwnd, &dir.join(shot.file("dark-restored", scale)), "dark")?;
+            ok &= capture_checked(hwnd, &dir.join(shot.file("dark-restored", scale)), "dark", shot.dock)?;
         } else {
             println!("  minimized switch: theme switched {switched}, restored {restored}  FAIL");
             ok = false;
@@ -403,17 +451,19 @@ pub fn screenshot(args: &[String]) -> Result<bool, String> {
 
 /// Captures `hwnd` into `path` and checks that a padding pixel has the
 /// background of `theme`.
-fn capture_checked(hwnd: HWND, path: &Path, theme: &str) -> Result<bool, String> {
+fn capture_checked(hwnd: HWND, path: &Path, theme: &str, dock: bool) -> Result<bool, String> {
     let (w, h, px) = capture(hwnd)?;
     write_bmp(path, w, h, &px)?;
-    let bg = theme_named(theme).unwrap().background;
-    // Bottom-left corner, inside the padding.
+    let t = theme_named(theme).unwrap();
+    // Bottom-left corner, inside the padding: the editor dock's band
+    // reaches it.
+    let bg = if dock { t.block_header } else { t.background };
     let i = ((h - 3) * w + 3) as usize * 4;
     let got = (px[i + 2], px[i + 1], px[i]);
     let want = (bg.r(), bg.g(), bg.b());
     let pass = got == want;
     println!(
-        "  {}: background #{:02x}{:02x}{:02x}, expected #{:02x}{:02x}{:02x}  {}",
+        "  {}: padding #{:02x}{:02x}{:02x}, expected #{:02x}{:02x}{:02x}  {}",
         path.file_name().unwrap().to_string_lossy(),
         got.0,
         got.1,

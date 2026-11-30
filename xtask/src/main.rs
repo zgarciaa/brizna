@@ -164,7 +164,7 @@ tasks:
       links: <n> lines with an OSC 8 link each (< 15 MB), and whether a
       clear gives it back.
       Ops a later milestone answers are reported as skipped.
-  screenshot [--theme dark|light] [--sample themes|glyphs|ui]
+  screenshot [--theme dark|light] [--sample themes|glyphs|ui|editor]
              [--line-height <x>] [--fallback <family>] [--no-build]
              [--exe <path>]
       Capture a sample in each theme (default: both, switched live through
@@ -184,7 +184,7 @@ tasks:
       Snap Layouts, the system menu, a theme change on both windows,
       minimize, and Alt+F4, Ctrl+Shift+W and the close button closing only
       that window. Moves the mouse: leave the machine alone while it runs.
-  theme-sample, glyph-sample, ui-sample
+  theme-sample, glyph-sample, ui-sample, editor-sample
       Internal: the shells used by screenshot.
   emit-corpus <dir> <lines>
       Internal: the shell used by the scrollback scenario.
@@ -1975,6 +1975,7 @@ fn main() -> ExitCode {
         Some("theme-sample") => screenshot::theme_sample().map(|()| true),
         Some("glyph-sample") => screenshot::glyph_sample().map(|()| true),
         Some("ui-sample") => screenshot::ui_sample().map(|()| true),
+        Some("editor-sample") => screenshot::editor_sample().map(|()| true),
         _ => {
             eprint!("{USAGE}");
             return ExitCode::from(2);
