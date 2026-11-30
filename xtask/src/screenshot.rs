@@ -120,6 +120,78 @@ fn editor(s: &mut String) {
     s.push_str("\x1b]0;bench:editor-type#1 git commit -m \"feat(app): the input editor 日本\"\x07");
 }
 
+/// The shell of `screenshot --sample blocks`: finished command blocks as
+/// the shell integration prints them, timed by pauses between `C` and `D`
+/// so their cards show real durations. A long build first, so at the
+/// bottom of the view its prompt is above the top row and its header is
+/// pinned there; then a success, a failure with exit 2, and output with
+/// colors and background cells; then a prompt (the editor dock) and the
+/// title `bench:sample`.
+pub fn blocks_sample() -> Result<(), String> {
+    let mut out = open_console().map_err(|e| format!("open CONOUT$: {e}"))?;
+    let mut s = String::with_capacity(16 * 1024);
+    for (i, pause) in [1340, 420, 180, 2650].into_iter().enumerate() {
+        blocks(&mut s, i, false);
+        out.write_all(s.as_bytes()).and_then(|()| out.flush()).map_err(|e| format!("write: {e}"))?;
+        s.clear();
+        std::thread::sleep(Duration::from_millis(pause));
+        blocks(&mut s, i, true);
+    }
+    s.push_str(&format!("{BLOCK_A}{BLOCK_PROMPT}{BLOCK_B}\x1b]0;bench:sample\x07"));
+    out.write_all(s.as_bytes()).and_then(|()| out.flush()).map_err(|e| format!("write: {e}"))?;
+    loop {
+        std::thread::sleep(Duration::from_secs(3600));
+    }
+}
+
+const BLOCK_A: &str = "\x1b]133;A\x07";
+const BLOCK_B: &str = "\x1b]133;B\x07";
+const BLOCK_PROMPT: &str = "\x1b[32mPS\x1b[0m \x1b[34mC:\\src\\brizna\x1b[0m> ";
+
+/// Block `i` of the blocks sample: its prompt, command and output (`end`
+/// false), or its `D` mark (`end` true).
+fn blocks(s: &mut String, i: usize, end: bool) {
+    use std::fmt::Write;
+    const EXITS: [u8; 4] = [0, 0, 2, 0];
+    if end {
+        let _ = write!(s, "\x1b]133;D;{}\x07", EXITS[i]);
+        return;
+    }
+    let (a, b, c) = (BLOCK_A, BLOCK_B, "\x1b]133;C\x07");
+    let command = ["cargo build --release", "git status --short", "ls missing", "cargo test -p brizna-theme"][i];
+    if i == 0 {
+        s.push_str("\x1b[H\x1b[2J");
+    }
+    let _ = write!(s, "{a}{BLOCK_PROMPT}{b}{command}\r\n{c}");
+    match i {
+        0 => {
+            for n in 0..64 {
+                let _ = write!(s, "\x1b[1;32m   Compiling\x1b[0m crate-{n:02} v0.{}.{}\r\n", n % 7, n % 13);
+            }
+            s.push_str("\x1b[1;32m    Finished\x1b[0m `release` profile [optimized] target(s) in 1.34s\r\n");
+        }
+        1 => {
+            s.push_str(" \x1b[31mM\x1b[0m crates/app/src/blocks.rs\r\n");
+            s.push_str(" \x1b[31mM\x1b[0m crates/theme/src/lib.rs\r\n");
+            s.push_str("\x1b[31m??\x1b[0m docs/phase-3/m05-block-cards.md\r\n");
+        }
+        2 => {
+            s.push_str("\x1b[31mls: cannot access 'missing': No such file or directory\x1b[0m\r\n");
+        }
+        _ => {
+            s.push_str("running 7 tests\r\n");
+            for name in ["blending", "block_card_contrast", "chrome_contrast", "terminal_contrast"] {
+                let _ = write!(s, "test tests::{name} ... \x1b[32mok\x1b[0m\r\n");
+            }
+            s.push_str("\x1b[30;42m PASS \x1b[0m 7 passed  \x1b[30;43m SKIP \x1b[0m 0 ignored  \x1b[97;41m FAIL \x1b[0m 0 failed\r\n");
+            s.push_str(
+                "\x1b[7m inverse \x1b[0m \x1b[38;2;255;255;255;48;5;24m 256-color background \x1b[0m \
+                 \x1b[38;2;255;255;255;48;2;60;40;90m rgb background \x1b[0m\r\n",
+            );
+        }
+    }
+}
+
 fn print_sample(f: fn(&mut String)) -> Result<(), String> {
     let mut out = open_console().map_err(|e| format!("open CONOUT$: {e}"))?;
     let mut s = String::with_capacity(16 * 1024);
@@ -373,7 +445,11 @@ pub fn screenshot(args: &[String]) -> Result<bool, String> {
                     (shot.shell, shot.prefix, shot.ready) = ("editor-sample", "editor-", "bench op=editor-type");
                     shot.dock = true;
                 }
-                _ => return Err("--sample needs themes, glyphs, ui or editor".into()),
+                Some("blocks") => {
+                    (shot.shell, shot.prefix, shot.ready) = ("blocks-sample", "blocks-", SAMPLE_TITLE);
+                    shot.dock = true;
+                }
+                _ => return Err("--sample needs themes, glyphs, ui, editor or blocks".into()),
             },
             "--fallback" => shot.fallback = it.next().ok_or("--fallback needs a font family")?.clone(),
             "--line-height" => {
