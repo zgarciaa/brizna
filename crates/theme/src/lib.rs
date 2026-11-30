@@ -92,6 +92,8 @@ pub struct Theme {
     pub scrollbar: Rgba,
     /// Translucent overlay on unfocused panes.
     pub pane_dim: Rgba,
+    /// Block card headers and the input editor dock.
+    pub block_header: Rgba,
 }
 
 impl Theme {
@@ -156,6 +158,7 @@ pub const DARK: Theme = Theme {
     close_hover: Rgba::hex(0xc42b1c),
     scrollbar: DARK_FG.with_alpha(0x50),
     pane_dim: DARK_BG.with_alpha(0x66),
+    block_header: Rgba::hex(0x1d1f24),
 };
 
 const LIGHT_BG: Rgba = Rgba::hex(0xf7f8fa);
@@ -203,6 +206,7 @@ pub const LIGHT: Theme = Theme {
     close_hover: Rgba::hex(0xc42b1c),
     scrollbar: LIGHT_FG.with_alpha(0x50),
     pane_dim: LIGHT_BG.with_alpha(0x80),
+    block_header: Rgba::hex(0xeceef2),
 };
 
 #[cfg(test)]
@@ -267,6 +271,13 @@ mod tests {
             at_least(t, "foreground on selection", t.foreground, t.selection.over(bg), 4.5);
             at_least(t, "cursor", t.cursor, bg, 3.0);
             at_least(t, "cursor_text", t.cursor_text, t.cursor, 4.5);
+            // The editor dock draws text, the selection and the cursor on
+            // block_header.
+            let dock = t.block_header;
+            at_least(t, "foreground on block_header", t.foreground, dock, 7.0);
+            at_least(t, "foreground on selection over block_header", t.foreground, t.selection.over(dock), 4.5);
+            at_least(t, "cursor on block_header", t.cursor, dock, 3.0);
+            at_least(t, "block_header against background", dock, t.background, 1.05);
         }
     }
 
