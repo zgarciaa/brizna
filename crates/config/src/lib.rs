@@ -19,6 +19,7 @@ pub struct Config {
     pub cursor: CursorConfig,
     pub shell: ShellConfig,
     pub scrollback: ScrollbackConfig,
+    pub editor: EditorConfig,
     pub gpu: GpuPreference,
 }
 
@@ -69,7 +70,7 @@ pub struct CursorConfig {
     pub shape: CursorShape,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ShellConfig {
     /// Program to launch. `None` -> `pwsh.exe`, falling back to `powershell.exe`.
@@ -77,12 +78,24 @@ pub struct ShellConfig {
     pub args: Vec<String>,
     /// Initial directory. `None` -> `%USERPROFILE%`.
     pub cwd: Option<PathBuf>,
+    /// Inject brizna's shell integration (OSC 133 marks, the cwd) into
+    /// pwsh, Windows PowerShell and the shells of WSL. Read at spawn: a
+    /// change applies to new panes.
+    pub integration: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ScrollbackConfig {
     pub lines: usize,
+}
+
+/// brizna's own line editor, docked at the bottom of a pane while its
+/// shell is at a prompt (needs the shell integration's marks).
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct EditorConfig {
+    pub enabled: bool,
 }
 
 /// Which GPU to use on hybrid (iGPU + dGPU) machines.
@@ -107,6 +120,18 @@ impl Default for FontConfig {
 impl Default for WindowConfig {
     fn default() -> Self {
         Self { padding: 12.0, width: 1000.0, height: 640.0 }
+    }
+}
+
+impl Default for ShellConfig {
+    fn default() -> Self {
+        Self { program: None, args: Vec::new(), cwd: None, integration: true }
+    }
+}
+
+impl Default for EditorConfig {
+    fn default() -> Self {
+        Self { enabled: true }
     }
 }
 
@@ -189,6 +214,15 @@ mod tests {
         assert!(parse("[font]\nfallback = []\n").unwrap().font.fallback.is_empty());
         assert!(parse("[font]\nfallback = \"Symbols Nerd Font Mono\"\n").is_err());
         assert!(parse("[font]\nfallback = [1, 2]\n").is_err());
+    }
+
+    #[test]
+    fn integration_and_editor() {
+        let c = parse("").unwrap();
+        assert!(c.shell.integration && c.editor.enabled);
+        let c = parse("[shell]\nintegration = false\n[editor]\nenabled = false\n").unwrap();
+        assert!(!c.shell.integration && !c.editor.enabled);
+        assert!(parse("[editor]\nenable = true\n").is_err());
     }
 
     #[test]
