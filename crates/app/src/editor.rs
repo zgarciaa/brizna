@@ -28,6 +28,9 @@ struct Edit {
     inserted: String,
     /// Cursor and anchor before the change.
     before: (usize, Option<usize>),
+    /// A history recall (`Editor::recall`): the next one in the same walk
+    /// amends it.
+    recall: bool,
 }
 
 impl Edit {
@@ -51,6 +54,8 @@ pub struct Editor {
     typing: bool,
     /// The column Up and Down keep while moving between lines.
     goal: Option<usize>,
+    /// Changes with every change of the text (a history walk ends at one).
+    revision: u64,
 }
 
 /// What a char is for word moves.
@@ -96,6 +101,10 @@ impl Editor {
         self.cursor
     }
 
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// The selected bytes, if any.
     pub fn selection(&self) -> Option<Range<usize>> {
         let a = self.anchor.filter(|&a| a != self.cursor)?;
@@ -117,6 +126,42 @@ impl Editor {
         self.undo_bytes = 0;
         self.typing = false;
         self.goal = None;
+        self.revision += 1;
+    }
+
+    /// Replaces the whole buffer with a history entry (or, at the end of a
+    /// walk, the text typed before it), the cursor at its end. One undo
+    /// step for the walk: with `amend`, a recall that is the last step is
+    /// changed instead of a new one pushed, and dropped when it gets back
+    /// to the text it replaced.
+    pub fn recall(&mut self, text: &str, amend: bool) {
+        let len = self.text.len();
+        let last = self.undo.last_mut().filter(|e| amend && e.recall && e.at == 0 && e.inserted.len() == len);
+        if let Some(e) = last {
+            self.undo_bytes -= e.inserted.len();
+            e.inserted.clear();
+            e.inserted.push_str(text);
+            self.undo_bytes += text.len();
+            if e.inserted == e.removed {
+                let e = self.undo.pop().unwrap_or_else(|| unreachable!());
+                self.undo_bytes -= e.bytes();
+            }
+            self.trim_undo();
+            self.redo.clear();
+            self.text.clear();
+            self.text.push_str(text);
+            self.cursor = text.len();
+            self.anchor = None;
+            self.typing = false;
+            self.goal = None;
+            self.revision += 1;
+        } else if len > 0 || !text.is_empty() {
+            self.replace(0..len, text, false);
+            // Its step, unless the step alone was past the undo bounds.
+            if let Some(e) = self.undo.last_mut().filter(|e| e.at == 0 && e.inserted.len() == text.len()) {
+                e.recall = true;
+            }
+        }
     }
 
     /// Replaces `range` with `ins` as one undoable step (joined to the last
@@ -136,7 +181,8 @@ impl Editor {
             }
             self.undo_bytes += ins.len();
         } else {
-            let e = Edit { at: range.start, removed: self.text[range.clone()].to_string(), inserted: ins.to_string(), before };
+            let removed = self.text[range.clone()].to_string();
+            let e = Edit { at: range.start, removed, inserted: ins.to_string(), before, recall: false };
             self.undo_bytes += e.bytes();
             self.undo.push(e);
         }
@@ -147,6 +193,7 @@ impl Editor {
         self.anchor = None;
         self.typing = typing;
         self.goal = None;
+        self.revision += 1;
     }
 
     fn trim_undo(&mut self) {
@@ -383,6 +430,7 @@ impl Editor {
         self.redo.push(e);
         self.typing = false;
         self.goal = None;
+        self.revision += 1;
         true
     }
 
@@ -396,6 +444,7 @@ impl Editor {
         self.undo.push(e);
         self.typing = false;
         self.goal = None;
+        self.revision += 1;
         true
     }
 }
@@ -663,6 +712,41 @@ mod tests {
         e.end(false, false);
         assert!(e.down(false));
         assert_eq!(e.cursor(), 9);
+    }
+
+    #[test]
+    fn a_history_walk_is_one_undo_step() {
+        let mut e = ed("git");
+        let r0 = e.revision();
+        e.recall("git status", false);
+        assert_eq!((e.text(), e.cursor()), ("git status", 10));
+        assert_ne!(e.revision(), r0);
+        e.recall("git log", true);
+        e.recall("git push", true);
+        assert_eq!(e.text(), "git push");
+        // One step back to the typed text.
+        assert!(e.undo());
+        assert_eq!((e.text(), e.cursor()), ("git", 3));
+        assert!(e.redo());
+        assert_eq!(e.text(), "git push");
+        // Back to the typed text by recalling it: no step left behind.
+        let mut e = ed("ls");
+        e.recall("ls -la", false);
+        e.recall("ls", true);
+        assert_eq!(e.text(), "ls");
+        assert!(e.undo());
+        assert_eq!(e.text(), "");
+        // A recall after an edit is a step of its own.
+        let mut e = ed("a");
+        e.recall("ab", false);
+        e.type_text("c");
+        e.recall("abd", true);
+        assert!(e.undo());
+        assert_eq!(e.text(), "abc");
+        // Nothing over nothing changes nothing.
+        let mut e = Editor::default();
+        e.recall("", false);
+        assert!(!e.undo());
     }
 
     #[test]

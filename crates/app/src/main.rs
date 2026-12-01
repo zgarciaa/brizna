@@ -12,6 +12,7 @@ mod clipboard;
 mod config_watch;
 mod dock;
 mod editor;
+mod history;
 mod input;
 mod keymap;
 mod mouse;

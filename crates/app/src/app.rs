@@ -19,6 +19,7 @@ use crate::panes::{self, Dir, Metrics, NodeIdx};
 use crate::scrollbar::{self, ScrollInfo};
 use crate::dock;
 use crate::editor::{self, Multiline};
+use crate::history::{self, History};
 use crate::session::Session;
 use crate::shell::{ShellKind, StartDir};
 use crate::system_theme;
@@ -105,6 +106,7 @@ enum BenchOp {
     PromptNext,
     CopyLastCommand,
     CopyLastOutput,
+    History,
 }
 
 impl BenchOp {
@@ -134,6 +136,7 @@ impl BenchOp {
             "prompt-next" => Self::PromptNext,
             "copy-last-command" => Self::CopyLastCommand,
             "copy-last-output" => Self::CopyLastOutput,
+            "history" => Self::History,
             _ => return None,
         })
     }
@@ -159,6 +162,7 @@ impl BenchOp {
             Self::PromptNext => "prompt-next",
             Self::CopyLastCommand => "copy-last-command",
             Self::CopyLastOutput => "copy-last-output",
+            Self::History => "history",
         }
     }
 }
@@ -792,6 +796,33 @@ pub struct App {
     /// Last config problem logged; one save brings several reloads, so the
     /// same message is not logged again.
     config_report: String,
+    /// Commands submitted in the editors, shared by every pane; loaded on
+    /// the first Up.
+    history: History,
+}
+
+/// The focused pane of window `w`, if its editor is active: how a
+/// multi-line buffer reaches its shell, the prompt it is at, and whether
+/// the grid has a selection. A free function so the caller can borrow the
+/// app's other fields (the history) at the same time.
+fn editor_target(windows: &mut [WindowState], enabled: bool, w: usize) -> Option<(&mut Pane, Multiline, u64, bool)> {
+    let win = &mut windows[w];
+    let t = win.active;
+    let pane = win.tabs[t].focused_mut();
+    let (mode, prompt, grid_sel) = {
+        let term = pane.session.term.lock();
+        dock::active_prompt(&term, enabled, pane.dock.parked)?;
+        let m = term.modes();
+        let mode = if m.bracketed_paste {
+            Multiline::Bracketed
+        } else if pane.session.kind == ShellKind::PowerShell && m.win32_input {
+            Multiline::ShiftEnter
+        } else {
+            Multiline::Joined
+        };
+        (mode, term.prompt_count(), term.has_selection())
+    };
+    Some((pane, mode, prompt, grid_sel))
 }
 
 /// View cell of `pane` under `pos`: the row may be outside the view
@@ -1464,6 +1495,8 @@ impl App {
         let trim = !self.windows.iter().any(WindowState::visible);
         if trim {
             gpu.trim();
+            // Loaded again on the next Up.
+            self.history.unload();
         }
         if self.bench {
             eprintln!("bench op=minimized window={num} gpu_trim={}", u8::from(trim));
@@ -2204,6 +2237,22 @@ impl App {
                 eprintln!("bench op={} pane={id} bytes={bytes}", op.name());
                 return;
             }
+            // The history: `load` loads it as the first Up would; acked with
+            // whether it is loaded, its entries and heap bytes, and how long
+            // the last load took (`--scenario history`).
+            BenchOp::History => {
+                if args.trim() == "load" {
+                    self.history.load();
+                }
+                let h = &self.history;
+                let (entries, bytes) = h.loaded().map_or((0, 0), |e| (e.len(), e.heap_bytes()));
+                eprintln!(
+                    "bench op=history loaded={} entries={entries} bytes={bytes} load_us={}",
+                    u8::from(h.loaded().is_some()),
+                    h.last_load.as_micros()
+                );
+                return;
+            }
             // Opened at the end of the iteration (it needs the event loop),
             // acked there.
             BenchOp::WindowNew => {
@@ -2222,39 +2271,22 @@ impl App {
         eprintln!("bench op={} panes={} active={active}", op.name(), self.pane_count());
     }
 
-    /// The focused pane of window `w`, if its editor is active: how a
-    /// multi-line buffer reaches its shell, the prompt it is at, and whether
-    /// the grid has a selection.
+    /// `editor_target` on this app's windows.
     fn editor_target(&mut self, w: usize) -> Option<(&mut Pane, Multiline, u64, bool)> {
-        let enabled = self.cfg.editor.enabled;
-        let win = &mut self.windows[w];
-        let t = win.active;
-        let pane = win.tabs[t].focused_mut();
-        let (mode, prompt, grid_sel) = {
-            let term = pane.session.term.lock();
-            dock::active_prompt(&term, enabled, pane.dock.parked)?;
-            let m = term.modes();
-            let mode = if m.bracketed_paste {
-                Multiline::Bracketed
-            } else if pane.session.kind == ShellKind::PowerShell && m.win32_input {
-                Multiline::ShiftEnter
-            } else {
-                Multiline::Joined
-            };
-            (mode, term.prompt_count(), term.has_selection())
-        };
-        Some((pane, mode, prompt, grid_sel))
+        editor_target(&mut self.windows, self.cfg.editor.enabled, w)
     }
 
     /// Enter in the editor of window `w`'s focused pane: the buffer goes to
-    /// the shell as one write, and the editor steps aside until the next
-    /// prompt (the shell echoes the command into the grid). Returns the
-    /// bytes written, `None` if the editor is not active.
+    /// the shell as one write and into the history, and the editor steps
+    /// aside until the next prompt (the shell echoes the command into the
+    /// grid). Returns the bytes written, `None` if the editor is not active.
     fn editor_submit(&mut self, w: usize) -> Option<usize> {
-        let (pane, mode, prompt, _) = self.editor_target(w)?;
+        let (pane, mode, prompt, _) = editor_target(&mut self.windows, self.cfg.editor.enabled, w)?;
         let mut buf = Vec::with_capacity(pane.editor.text().len() + 2);
         editor::submit_bytes(pane.editor.text(), mode, &mut buf);
+        self.history.record(pane.editor.text());
         pane.editor.reset();
+        pane.walk = None;
         pane.dock.preedit.clear();
         pane.dock.parked = Some(prompt);
         pane.session.term.lock().scroll_to_bottom();
@@ -2284,6 +2316,8 @@ impl App {
         let altgr = ctrl && alt;
         let e = &mut pane.editor;
         let ch = |c: &str| matches!(key, Key::Character(s) if s.eq_ignore_ascii_case(c));
+        // Up (`true`) or Down past the buffer's first or last line.
+        let mut walk = None;
         match key {
             Key::Named(NamedKey::Enter) if !ctrl && !alt => {
                 if shift {
@@ -2301,18 +2335,27 @@ impl App {
             _ if ctrl && !alt && !shift && ch("r") => return self.editor_handover(w, mode, prompt),
             Key::Named(NamedKey::ArrowLeft) if !alt => e.left(ctrl, shift),
             Key::Named(NamedKey::ArrowRight) if !alt => e.right(ctrl, shift),
-            // At the first or last line: history (milestone 8).
+            // At the first or last line: the history.
             Key::Named(NamedKey::ArrowUp) if !ctrl && !alt => {
-                e.up(shift);
+                if !e.up(shift) && !shift {
+                    walk = Some(true);
+                }
             }
             Key::Named(NamedKey::ArrowDown) if !ctrl && !alt => {
-                e.down(shift);
+                if !e.down(shift) && !shift {
+                    walk = Some(false);
+                }
             }
             Key::Named(NamedKey::Home) if !alt => e.home(ctrl, shift),
             Key::Named(NamedKey::End) if !alt => e.end(ctrl, shift),
             Key::Named(NamedKey::Backspace) if !alt => e.backspace(ctrl),
             Key::Named(NamedKey::Delete) if !alt => e.delete(ctrl),
-            Key::Named(NamedKey::Escape) if !ctrl && !alt => e.escape(),
+            // In a history walk Esc gives the typed text back.
+            Key::Named(NamedKey::Escape) if !ctrl && !alt => {
+                if !history::walk_escape(&mut pane.walk, e) {
+                    e.escape();
+                }
+            }
             // Local scrollback navigation stays.
             Key::Named(NamedKey::PageUp | NamedKey::PageDown) if shift => return false,
             _ if ctrl && !alt && !shift && ch("a") => e.select_all(),
@@ -2361,8 +2404,20 @@ impl App {
         term.scroll_to_bottom();
         term.clear_selection();
         drop(term);
+        if let Some(up) = walk {
+            self.history_step(w, up);
+        }
         self.windows[w].window.request_redraw();
         true
+    }
+
+    /// Up (`up`) at the first line or Down at the last of window `w`'s
+    /// focused editor: a step of its history walk (`history::walk_step`).
+    fn history_step(&mut self, w: usize, up: bool) {
+        let win = &mut self.windows[w];
+        let t = win.active;
+        let pane = win.tabs[t].focused_mut();
+        history::walk_step(&mut pane.walk, &mut pane.editor, &mut self.history, up);
     }
 
     /// Tab or Ctrl+R in the editor: its buffer goes to the shell without
@@ -3400,6 +3455,7 @@ pub fn run(start: Instant) -> Result<(), String> {
         quit: false,
         error: None,
         config_report: String::new(),
+        history: History::new(History::default_path(), Default::default()),
     };
     event_loop.run_app(&mut app).map_err(|e| e.to_string())?;
     match app.error.take() {

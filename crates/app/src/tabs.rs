@@ -4,6 +4,7 @@
 use crate::blocks::{BlockSel, Card, View};
 use crate::dock::Dock;
 use crate::editor::Editor;
+use crate::history::Walk;
 use crate::panes::{self, Divider, Metrics, PaneTree};
 use crate::scrollbar::ScrollInfo;
 use crate::session::Session;
@@ -45,6 +46,8 @@ pub struct Pane {
     /// The input editor's buffer and its dock (`[editor] enabled`).
     pub editor: Editor,
     pub dock: Dock,
+    /// The editor's Up / Down walk through the history, if one began.
+    pub walk: Option<Walk>,
     /// The block cards the last frame drew, and the view they were
     /// collected for (reused every frame).
     pub cards: Vec<Card>,
@@ -75,6 +78,7 @@ impl Pane {
             thumb: None,
             editor: Editor::default(),
             dock: Dock::default(),
+            walk: None,
             cards: Vec::new(),
             view: View::default(),
             sticky: None,
