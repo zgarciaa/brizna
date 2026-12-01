@@ -24,6 +24,7 @@ cargo xtask mem-bench --scenario fallback              # first use of the font f
 cargo xtask mem-bench --scenario blocks                # per OSC 133 block, returned on clear
 cargo xtask mem-bench --scenario search                # search and palette, open / closed
 cargo xtask mem-bench --scenario links                 # 100k lines with OSC 8 links
+cargo xtask mem-bench --scenario history               # 10k history entries loaded
 ```
 
 The `blocks`, `search` and `links` scenarios (Phase 3) also use
@@ -40,6 +41,13 @@ the match count against the corpus, < 250 ms per search and
 scenario with an OSC 8 link on every line. An op no milestone answers yet
 gets no ack and is reported as `skipped` after 2 s (10 s for a search),
 not as a failure. Design: `docs/phase-3/m02-measurement.md`.
+`history` writes 10k commands (~40 B, one in fifty multi-line) to the
+scenario's history file (`BRIZNA_HISTORY`, which `xtask` sets inside the
+scenario directory for every launch with its own `APPDATA`), checks with
+`bench:history` that nothing is loaded at idle, loads it as the first Up
+would (`bench:history load`: < 20 ms, < 1 MB over idle), then minimizes
+the window and checks that it was dropped. Design:
+`docs/phase-3/m08-history.md`.
 
 The `tabs`, `minimized` and `windows` scenarios use `xtask bench-shell` as the shell
 (config under `target\mem-bench\<scenario>`) and drive it through command

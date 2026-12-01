@@ -29,7 +29,7 @@ milestones it cites, not the whole phase.
 
 | Path | Package | Purpose |
 |---|---|---|
-| `crates/app` | `brizna-app` (bin `brizna`) | event loop, windows, input → PTY, wiring, manifest, shell integration injection (`shell.rs`), input editor (`editor.rs`, `dock.rs`), block cards and prompt jumps (`blocks.rs`) |
+| `crates/app` | `brizna-app` (bin `brizna`) | event loop, windows, input → PTY, wiring, manifest, shell integration injection (`shell.rs`), input editor (`editor.rs`, `dock.rs`), command history (`history.rs`), block cards and prompt jumps (`blocks.rs`) |
 | `crates/pty` | `brizna-pty` | ConPTY spawn/read/write/resize/exit notification |
 | `crates/term` | `brizna-term` | `Cell` (u64), `StyleTable`, grid, scrollback, VT (`vte::Perform`), OSC 133 `BlockList`, cwd |
 | `crates/render` | `brizna-render` | `Renderer` trait, D3D11 backend (shared `Gpu`, per-window `Surface`, font sets per scale), `Scene`, glyph atlas, HLSL (`fxc` in `build.rs`) |
@@ -58,6 +58,7 @@ cargo xtask mem-bench --scenario fallback     # first use of the font fallback (
 cargo xtask mem-bench --scenario blocks       # per-block cost of OSC 133 blocks (< 64 B), returned on clear; prompt jumps
 cargo xtask mem-bench --scenario search       # scrollback search and palette: memory open/closed, speed, frames
 cargo xtask mem-bench --scenario links        # 100k lines with an OSC 8 link each (< 15 MB)
+cargo xtask mem-bench --scenario history      # 10k history entries: load time and memory, lazy, dropped when minimized
 cargo clippy --workspace --all-targets
 cargo build --release --features alloc-count   # logs frames that allocate on the UI thread
 cargo xtask screenshot          # captures of the theme sample in both themes (target\screenshots)

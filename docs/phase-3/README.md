@@ -44,7 +44,7 @@ once done, its results.
 | 5 | [Block cards](m05-block-cards.md) | Done 2026-11-30 |
 | 6 | [Block navigation and actions](m06-block-actions.md) | Done 2026-11-30 |
 | 7 | [Input editor](m07-input-editor.md) | Done 2026-11-30 |
-| 8 | [Command history](m08-history.md) | Proposed |
+| 8 | [Command history](m08-history.md) | Done 2026-12-01 |
 | 9 | [Scrollback search](m09-search.md) | Proposed |
 | 10 | [Command palette](m10-command-palette.md) | Proposed |
 | 11 | [Hyperlinks](m11-hyperlinks.md) | Proposed |
