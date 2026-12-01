@@ -105,6 +105,11 @@ const BLOCK_BUDGET_B: f64 = 64.0;
 const SEARCH_OPEN_BUDGET_MB: f64 = 1.0;
 const SEARCH_BUDGET_MS: u64 = 250;
 const PALETTE_BUDGET_MB: f64 = 0.5;
+/// The history (milestone 8): 10k entries loaded take less than this, in
+/// less than `HISTORY_LOAD_BUDGET_MS`.
+const HISTORY_BUDGET_MB: f64 = 1.0;
+const HISTORY_LOAD_BUDGET_MS: u64 = 20;
+const HISTORY_ENTRIES: usize = 10_000;
 /// Search and palette memory back within this of before they opened.
 const CLOSED_SLACK_MB: f64 = 0.2;
 /// No frame while searching longer than this (up to the present).
@@ -140,7 +145,7 @@ usage: cargo xtask <task>
 
 tasks:
   mem-bench [--scenario idle|scrollback|tabs|minimized|windows|fallback|
-                        blocks|search|links]
+                        blocks|search|links|history]
             [--lines <n>] [--no-build] [--settle <secs>] [--exe <path>]
             [--budget <MB>]
       Launch the terminal and check its RAM against the budget.
@@ -167,6 +172,8 @@ tasks:
       palette (< 0.5 MB, back on close).
       links: <n> lines with an OSC 8 link each (< 15 MB), and whether a
       clear gives it back.
+      history: 10000 entries loaded as by the first Up (< 1 MB, < 20 ms),
+      nothing read before it, and dropped when every window is minimized.
       Ops a later milestone answers are reported as skipped.
   screenshot [--theme dark|light] [--sample themes|glyphs|ui|editor|blocks]
              [--line-height <x>] [--fallback <family>] [--no-build]
@@ -194,7 +201,7 @@ tasks:
       Internal: the shell used by the scrollback scenario.
   bench-shell <dir> [ascii]
       Internal: the shell used by the tabs, minimized, windows, fallback,
-      blocks, search and links scenarios.
+      blocks, search, links and history scenarios.
 ";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -208,6 +215,7 @@ enum Scenario {
     Blocks,
     Search,
     Links,
+    History,
 }
 
 struct Opts {
@@ -241,9 +249,10 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                     Some("blocks") => Scenario::Blocks,
                     Some("search") => Scenario::Search,
                     Some("links") => Scenario::Links,
+                    Some("history") => Scenario::History,
                     _ => {
                         return Err("--scenario needs idle, scrollback, tabs, minimized, windows, fallback, blocks, \
-                                    search or links"
+                                    search, links or history"
                             .into());
                     }
                 }
@@ -428,6 +437,11 @@ impl Launched {
         cmd.env("BRIZNA_BENCH", "1").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
         for (k, v) in envs {
             cmd.env(k, v);
+            // Commands submitted in a scenario go to its own history, not
+            // the user's.
+            if *k == "APPDATA" {
+                cmd.env("BRIZNA_HISTORY", v.join("brizna").join("history"));
+            }
         }
         let mut child = cmd.spawn().map_err(|e| format!("launch {}: {e}", exe.display()))?;
         let pid = child.id();
@@ -1954,6 +1968,86 @@ fn bench_links(o: &Opts) -> Result<bool, String> {
     Ok(ok && returned)
 }
 
+/// Writes a history file of `n` distinct commands of typical length
+/// (~40 B), one in fifty multi-line, in the app's format (`\` as `\`, a
+/// line break as `\n`).
+fn write_history(path: &Path, n: usize) -> Result<usize, String> {
+    let mut out = String::with_capacity(n * 48);
+    let mut text = 0;
+    for i in 0..n {
+        let cmd = match i % 5 {
+            0 => format!("git checkout -b feature/history-{i}"),
+            1 => format!("cargo test -p brizna-term grid_{i} -- --nocapture"),
+            2 => format!(r"cd C:\Users\me\src\project-{i}"),
+            3 => format!("ls -la /var/log/app{i} | grep error"),
+            _ if i % 50 == 4 => format!("for f in *.log; do\n  gzip \"$f\" # {i}\ndone"),
+            _ => format!("ssh deploy@host{i} 'systemctl restart app'"),
+        };
+        text += cmd.len();
+        out.push_str(&cmd.replace('\\', r"\\").replace('\n', r"\n"));
+        out.push('\n');
+    }
+    std::fs::write(path, out).map_err(|e| format!("write {}: {e}", path.display()))?;
+    Ok(text)
+}
+
+fn bench_history(o: &Opts) -> Result<bool, String> {
+    let exe = terminal_exe(o)?;
+    let dir = bench_setup("history", "bench-shell", &[], "")?;
+    let text = write_history(&dir.join("brizna").join("history"), HISTORY_ENTRIES)?;
+    let mut cmds = Commands { dir: dir.clone(), next: 0 };
+    let mut t = Launched::spawn(&exe, &[("APPDATA", &dir)])?;
+    let first_frame = t.first_frame_ms()?;
+    std::thread::sleep(Duration::from_secs(o.settle));
+    let idle = sample(t.pid);
+    let at_idle = bench_step(&mut t, &mut cmds, "history")?;
+    // What the first Up does.
+    let load = bench_try(&mut t, &mut cmds, "history", "load", Duration::from_secs(10))?
+        .ok_or("no ack for bench:history load")?;
+    let loaded = sample_stable(t.pid, Duration::from_secs(30));
+    // Every window minimized: dropped.
+    let Some(hwnd) = window_of(t.pid) else {
+        let (_, log) = t.finish();
+        print_log(&log);
+        return Err("no visible window found for the terminal".into());
+    };
+    show(hwnd, SW_MINIMIZE);
+    let minimized = t.wait_line("bench op=minimized", Duration::from_secs(10))?;
+    let after_minimize = bench_step(&mut t, &mut cmds, "history")?;
+    show(hwnd, SW_RESTORE);
+    t.wait_line("bench op=restored ", Duration::from_secs(10))?;
+    let (kids, log) = t.finish();
+
+    let name = exe_name(&exe);
+    println!("mem-bench: history, {HISTORY_ENTRIES} entries ({:.2} MB of text) (settle {} s)", mb(text), o.settle);
+    print_header();
+    print_mem(&format!("{name} idle"), idle, "");
+    print_mem(&format!("{name} history loaded"), loaded, "");
+    print_children(&kids);
+    print_first_frame(first_frame);
+    print_log(&log);
+    let get = |line: &str, k| field(line, k).unwrap_or(u64::MAX);
+    let lazy = get(&at_idle, "loaded") == 0;
+    println!("  nothing read before the first Up: {}", verdict(lazy));
+    let entries = get(&load, "entries") as usize;
+    let entries_ok = entries == HISTORY_ENTRIES;
+    println!("  entries loaded {entries}: {}", verdict(entries_ok));
+    let load_ms = get(&load, "load_us") as f64 / 1000.0;
+    let load_ok = load_ms < HISTORY_LOAD_BUDGET_MS as f64;
+    println!("  load {load_ms:.1} ms, budget {HISTORY_LOAD_BUDGET_MS} ms: {}", verdict(load_ok));
+    let budget = o.budget.unwrap_or(HISTORY_BUDGET_MB);
+    let heap = mb(get(&load, "bytes") as usize);
+    let added = delta_mb(idle, loaded);
+    let mem_ok = added < budget && heap < budget;
+    println!(
+        "  loaded private delta {added:+.2} MB ({heap:.2} MB of heap by its own accounting), budget {budget:.0} MB: {}",
+        verdict(mem_ok)
+    );
+    let dropped = minimized.is_some() && get(&after_minimize, "loaded") == 0;
+    println!("  dropped with every window minimized: {}", verdict(dropped));
+    Ok(lazy && entries_ok && load_ok && mem_ok && dropped)
+}
+
 /// The shell of the scrollback scenario: draws and erases one screen of
 /// corpus text (warming the renderer for the idle sample), waits for
 /// `<dir>/start`, prints
@@ -2004,6 +2098,7 @@ fn main() -> ExitCode {
             Scenario::Blocks => bench_blocks(&o),
             Scenario::Search => bench_search(&o),
             Scenario::Links => bench_links(&o),
+            Scenario::History => bench_history(&o),
         }),
         Some("emit-corpus") => emit_corpus(&args[1..]).map(|()| true),
         Some("bench-shell") => bench_shell(&args[1..]).map(|()| true),
