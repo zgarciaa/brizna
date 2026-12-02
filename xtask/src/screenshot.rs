@@ -319,18 +319,18 @@ pub(crate) const NERD_FONT: &str = "Symbols Nerd Font Mono";
 
 /// Chars Hack lacks, on three lines: ♦, the vttest menu 3 control
 /// pictures (DEC special graphics `` ` `` and `b`–`e`, `h`, `i`: ◆ ␉ ␌ ␍
-/// ␊ ␤ ␋), symbols, Japanese, Chinese and Korean text, an emoji, and Nerd
-/// Font icons (Private Use Area: only a configured family has them). The
-/// glyph sample puts them beside the DEC graphics; `bench-shell`'s
-/// `fallback` prints them.
+/// ␊ ␤ ␋), symbols (Claude Code's ⏵⏵ ✳ ◐ among them), Japanese, Chinese
+/// and Korean text, an emoji, and Nerd Font icons (Private Use Area: only
+/// a configured family has them). The glyph sample puts them beside the
+/// DEC graphics; `bench-shell`'s `fallback` prints them.
 pub(crate) const FALLBACK: [&str; 3] = [
-    "fallback  ♦  \x1b(0`bcdehi\x1b(B  ✓ ✗ ★ → ⏎",
+    "fallback  ♦  \x1b(0`bcdehi\x1b(B  ✓ ✗ ★ → ⏎ ⏵⏵ ✳ ◐",
     "日本語のテキスト 中文文本 한국어 텍스트 😀",
     "nerd font  \u{e0a0} \u{f115} \u{e7a8} \u{f07b}",
 ];
 
 /// A CJK tab title (the glyph sample's and the fallback scenario's).
-pub(crate) const FALLBACK_TITLE: &str = "漢字タブ";
+pub(crate) const FALLBACK_TITLE: &str = "漢字タブ ✳ ◐";
 
 /// Box drawing, block elements, Powerline, DEC special graphics, the
 /// fallback block and the underline styles, laid out to show how
