@@ -168,14 +168,31 @@ sample types one line), 100 and 150 %.
   line. Only while a command runs (`C` without `D`) on the primary
   screen; at the prompt PSReadLine keeps its `AddLine`, and full-screen
   apps get the key as is.
-  Then also on the alternate screen for an app that set kitty keyboard
-  flags (`Term::keyboard_flags`): Claude Code draws there, and sends
-  `CSI < u CSI > 5 u` on each screen (pop, then push "disambiguate" and
-  "alternate keys"), which vim does not. brizna only tracks the flags,
-  one stack per screen (a fresh alternate screen starts with none); it
-  does not answer the protocol's query nor encode keys with it. Checked
-  live on Claude Code 2.1 in a ConPTY: `ESC CR`, LF and a Ctrl+J record
-  each add a line to its empty prompt.
+  That stays the fallback for apps without the kitty keyboard protocol
+  (next item); for one with it, Shift+Enter is `CSI 13;2u`.
+- **Kitty keyboard protocol** (https://sw.kovidgoyal.net/kitty/keyboard-protocol/).
+  `brizna-term` keeps the flags an app sets (`CSI > n u` push, `CSI < n u`
+  pop, `CSI = n ; m u` set), one stack per screen as Ghostty does (a ring
+  of 8; a fresh alternate screen starts with none; RIS clears both), and
+  answers the query `CSI ? u` with them. A command's `D` mark drops the
+  primary screen's flags, so an app that dies without popping them does
+  not leave the shell's keys encoded (Ctrl+C would no longer be ^C).
+  `kitty.rs` encodes keys for them, all five enhancements: disambiguate
+  (Esc, Ctrl/Alt+key, modified Enter/Tab/Backspace as `CSI u`; the
+  keypad's non-typing keys by their own numbers), event types (repeat
+  `:2`, release `:3`), alternate keys (the shifted key with Shift held,
+  the US key at the same place when it differs), all keys as escape
+  codes (typing keys and modifiers too) and associated text. ConPTY
+  passes the bytes untouched to an app reading VT input, mixed with
+  win32-input-mode records (checked with node in raw mode); the keys an
+  app leaves legacy (typing, plain Enter, releases it did not ask for)
+  still go as records. Two choices where the spec leaves room: lock bits
+  (CapsLock, NumLock) only under "all keys", since below it NumLock, on
+  by default on Windows, would make every plain arrow `CSI 1;129A`; and
+  the keypad's Enter keeps its legacy byte when plain, like Enter. Claude
+  Code sets 5 (disambiguate, alternate keys): checked live on 2.1 in a
+  ConPTY, fed by the encoder, Shift+Enter adds a line, Ctrl+C clears the
+  input, Ctrl+A / Ctrl+E / Alt+B move as in readline, Esc twice clears.
 - **Paste with an image on the clipboard** (a screenshot: Print Screen,
   Win+Shift+S) sends Alt+V (`ESC v`) to a running or full-screen app:
   Claude Code's image paste key on Windows (Ctrl+V only in WSL), after
