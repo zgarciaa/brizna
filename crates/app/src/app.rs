@@ -2779,6 +2779,7 @@ impl App {
         pane.walk = None;
         pane.dock.preedit.clear();
         pane.dock.parked = Some(prompt);
+        pane.dock.handover = false;
         pane.session.term.lock().scroll_to_bottom();
         let n = buf.len();
         pane.session.write(buf);
@@ -2921,6 +2922,7 @@ impl App {
         pane.editor.reset();
         pane.dock.preedit.clear();
         pane.dock.parked = Some(prompt);
+        pane.dock.handover = true;
         if !buf.is_empty() {
             pane.session.write(buf);
         }

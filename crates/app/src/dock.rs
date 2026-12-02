@@ -33,6 +33,10 @@ pub struct Dock {
     /// The prompt (`Term::prompt_count`) at which the editor stepped aside,
     /// after a submit or a handover: keys go to the shell until the next.
     pub parked: Option<u64>,
+    /// The editor stepped aside for a handover (Tab, Ctrl+R), not a
+    /// submit: while the shell edits its line at that prompt, the dock
+    /// mirrors the live prompt's rows, so the line does not jump.
+    pub handover: bool,
     /// The IME's composition, drawn underlined at the cursor.
     pub preedit: String,
     /// What the last frame drew.
@@ -55,6 +59,19 @@ struct Shown {
     hidden: Option<(usize, usize)>,
 }
 
+/// After a handover, the shell's own line: the screen rows from the live
+/// prompt's first row down to the cursor's (or to the last one written
+/// below it, a completion list or a search line), drawn at the bottom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Mirror {
+    /// The absolute line of the first of those rows.
+    line: u64,
+    /// Its row in the view (the view is at the bottom).
+    start: usize,
+    /// How many rows.
+    len: usize,
+}
+
 impl Dock {
     /// The dock's first frame row at the last frame, if it was shown.
     pub fn top(&self) -> Option<usize> {
@@ -70,6 +87,42 @@ pub fn active_prompt(term: &Term, enabled: bool, parked: Option<u64>) -> Option<
         return None;
     }
     term.at_prompt().filter(|p| p.input.is_some())
+}
+
+/// The live prompt's first line: its `A` line, or the next one when `A`
+/// came after output with nothing of the prompt on that row (zsh's
+/// PROMPT_SP).
+fn first_line(term: &Term, p: PromptInfo) -> u64 {
+    let input_line = p.input.map_or(p.prompt.line, |i| i.line);
+    let a = p.prompt;
+    let a_row_empty = term.screen_line(a.line).is_some_and(|(cells, _)| trimmed_len(cells) <= a.col as usize);
+    if a.line < input_line && a_row_empty { a.line + 1 } else { a.line }
+}
+
+/// The rows to mirror after a handover, if the shell still edits its line
+/// at the prompt the editor handed over at and the view is at the bottom.
+fn mirror_rows(term: &Term, enabled: bool, dock: &Dock) -> Option<Mirror> {
+    if !enabled
+        || !dock.handover
+        || dock.parked != Some(term.prompt_count())
+        || term.modes().mouse != MouseMode::Off
+        || term.display_offset() != 0
+    {
+        return None;
+    }
+    let p = term.at_prompt().filter(|p| p.input.is_some())?;
+    let first = first_line(term, p);
+    let start = term.view_row(first)?;
+    let input_row = term.view_row(p.input.map_or(p.prompt.line, |i| i.line)).unwrap_or(start);
+    let cursor_row = term.cursor().map_or(input_row, |(r, _)| r).max(input_row);
+    let rows = term.lines();
+    let mut last = cursor_row;
+    for r in cursor_row + 1..rows {
+        if term.screen_line(first + (r - start) as u64).is_some_and(|(cells, _)| trimmed_len(cells) > 0) {
+            last = r;
+        }
+    }
+    Some(Mirror { line: first, start, len: last.min(rows - 1) + 1 - start })
 }
 
 /// Places cells left to right, wrapping at `cols`.
@@ -225,9 +278,7 @@ pub fn update(
         // after output with nothing of the prompt on that row) down to the
         // cursor's.
         let input_line = p.input.map_or(p.prompt.line, |i| i.line);
-        let a = p.prompt;
-        let a_row_empty = term.screen_line(a.line).is_some_and(|(cells, _)| trimmed_len(cells) <= a.col as usize);
-        let first = if a.line < input_line && a_row_empty { a.line + 1 } else { a.line };
+        let first = first_line(term, p);
         let hidden = term.view_row(input_line).map(|end| {
             let end = term.cursor().map_or(end, |(r, _)| r.max(end));
             let start = term.view_row(first).unwrap_or(0);
@@ -237,7 +288,10 @@ pub fn update(
     } else {
         dock.scroll = 0;
     }
-    let shown = plan.map(|(.., s)| s);
+    let mirror = if plan.is_none() { mirror_rows(term, enabled, dock) } else { None };
+    let shown = plan
+        .map(|(.., s)| s)
+        .or_else(|| mirror.map(|m| Shown { top: rows - m.len, hidden: Some((m.start, rows - m.len)) }));
     if shown != dock.shown {
         // Rows the dock covered (or will not cover any more) come back
         // from the terminal.
@@ -246,6 +300,10 @@ pub fn update(
     }
     snapshot::update(frame, term, theme, cursor_cfg, focused, &mut dock.hits);
     dock.caret = None;
+    if let (Some(m), Some(shown)) = (mirror, shown) {
+        draw_mirror(frame, term, theme, reverse, m, shown.top);
+        return false;
+    }
     let Some((p, lines, caret, shown)) = plan else { return false };
     if frame.rows != rows || frame.cols != cols || cols == 0 {
         return false;
@@ -276,6 +334,41 @@ pub fn update(
         frame.cursor = None;
     }
     true
+}
+
+/// Draws the shell's own line (`Mirror`) from frame row `top` down, on
+/// `block_header`, with the rows it came from blank and the grid's cursor
+/// moved along.
+fn draw_mirror(frame: &mut Frame, term: &Term, theme: &Theme, reverse: bool, m: Mirror, top: usize) {
+    let (rows, cols) = (term.lines(), term.cols());
+    if frame.rows != rows || frame.cols != cols || top < m.start {
+        return;
+    }
+    let bg = theme.block_header.0;
+    let blank = FrameCell { bg: frame.default_bg, ..Default::default() };
+    for r in m.start..top {
+        frame.row_mut(r).fill(blank);
+    }
+    let empty = FrameCell { bg, fg: theme.foreground.0, ..Default::default() };
+    for i in 0..m.len {
+        let row = frame.row_mut(top + i);
+        row.fill(empty);
+        let Some((cells, tables)) = term.screen_line(m.line + i as u64) else { continue };
+        for (out, &c) in row.iter_mut().zip(&cells[..trimmed_len(cells)]) {
+            let mut fc = snapshot::frame_cell(c, tables, theme, reverse);
+            if fc.bg == theme.background.0 {
+                fc.bg = bg;
+            }
+            *out = fc;
+        }
+    }
+    if let Some(c) = frame.cursor.as_mut() {
+        if c.row >= m.start && c.row < m.start + m.len {
+            c.row += top - m.start;
+        } else if c.row >= m.start {
+            frame.cursor = None;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -347,6 +440,44 @@ mod tests {
         e.reset();
         assert!(draw(&mut dock, &e, &mut t, &mut f));
         assert_eq!(row_text(&mut f, 5), "$");
+    }
+
+    #[test]
+    fn a_handover_keeps_the_shell_line_at_the_bottom() {
+        let mut t = at_prompt();
+        let (mut dock, mut e, mut f) = (Dock::default(), Editor::default(), Frame::default());
+        e.type_text("cd ");
+        assert!(draw(&mut dock, &e, &mut t, &mut f));
+        // Tab: the editor steps aside and the shell completes in its line.
+        dock.parked = Some(t.prompt_count());
+        dock.handover = true;
+        t.advance(b"cd src/");
+        assert!(!draw(&mut dock, &e, &mut t, &mut f));
+        assert_eq!(dock.top(), Some(5));
+        assert_eq!((row_text(&mut f, 2), row_text(&mut f, 5)), ("".into(), "$ cd src/".into()));
+        assert!(f.row_mut(5).iter().all(|c| c.bg == DARK.block_header.0));
+        assert_eq!(f.cursor.map(|c| (c.row, c.col)), Some((5, 9)));
+        // A list written below the line comes along with it.
+        t.advance(b"\x1b7\r\na  b\x1b8");
+        draw(&mut dock, &e, &mut t, &mut f);
+        assert_eq!(dock.top(), Some(4));
+        assert_eq!((row_text(&mut f, 4), row_text(&mut f, 5)), ("$ cd src/".into(), "a  b".into()));
+        assert_eq!(f.cursor.map(|c| (c.row, c.col)), Some((4, 9)));
+        // The list goes away.
+        t.advance(b"\x1b[J");
+        draw(&mut dock, &e, &mut t, &mut f);
+        assert_eq!((dock.top(), row_text(&mut f, 4)), (Some(5), "".into()));
+        // The command runs: the grid comes back whole.
+        t.advance(b"\r\n\x1b]133;C\x07");
+        draw(&mut dock, &e, &mut t, &mut f);
+        assert_eq!(dock.top(), None);
+        assert_eq!(row_text(&mut f, 2), "$ cd src/");
+        // After a submit there is no mirror.
+        let mut t = at_prompt();
+        let mut dock = Dock { parked: Some(t.prompt_count()), ..Dock::default() };
+        t.advance(b"ls");
+        draw(&mut dock, &e, &mut t, &mut f);
+        assert_eq!((dock.top(), row_text(&mut f, 2)), (None, "$ ls".into()));
     }
 
     #[test]
