@@ -5,7 +5,35 @@
 use brizna_config::CursorShape as CfgCursor;
 use brizna_render::{CursorShape, Frame, FrameCell, FrameCursor, cell_flags};
 use brizna_term::{Attrs, Cell, Color, CursorStyle, SearchHit, Tables, Term};
-use brizna_theme::{Rgba, Theme};
+use brizna_theme::{MIN_CONTRAST, Rgba, Theme, readable};
+use std::cell::Cell as StdCell;
+
+/// Chars drawn as shapes, whose color is part of the drawing (box drawing,
+/// blocks, braille, sextants, Powerline and Nerd Font icons in the Private
+/// Use Area): `readable` leaves them as the app set them, so a Powerline
+/// arrow keeps the color of the segment it closes.
+fn is_graphic(ch: u32) -> bool {
+    matches!(ch, 0x2500..=0x259f | 0x2800..=0x28ff | 0xe000..=0xf8ff | 0x1fb00..=0x1fbff | 0xf0000..)
+}
+
+thread_local! {
+    /// The last `readable` answer, `(fg, bg, result)`: runs of cells share
+    /// their colors, so most cells of a colored row skip the luminances.
+    static READABLE: StdCell<(u32, u32, u32)> = const { StdCell::new((0, 0, 0)) };
+}
+
+/// `fg` made readable on `bg` (`brizna_theme::readable`), remembered.
+fn readable_fg(fg: Rgba, bg: Rgba, theme: &Theme) -> Rgba {
+    READABLE.with(|memo| {
+        let (f, b, r) = memo.get();
+        if (f, b) == (fg.0, bg.0) && r != 0 {
+            return Rgba(r);
+        }
+        let out = readable(fg, bg, theme.background, theme.foreground, MIN_CONTRAST);
+        memo.set((fg.0, bg.0, out.0));
+        out
+    })
+}
 
 fn resolve(color: Color, default: Rgba, theme: &Theme) -> Rgba {
     match color {
@@ -25,6 +53,13 @@ pub(crate) fn frame_cell(cell: Cell, tables: Tables<'_>, theme: &Theme, reverse_
     // Windows Terminal both XOR the two).
     if a.has(Attrs::INVERSE) != reverse_screen {
         std::mem::swap(&mut fg, &mut bg);
+    }
+    // Text on a background the app chose stays readable (`ls`'s blue on
+    // green); text on the terminal's own background is left as set, dim
+    // hints included, and so are hidden text (fg = bg) and drawings.
+    let ch = if a.has(Attrs::HIDDEN) { 0 } else { tables.base(cell) };
+    if bg != theme.background && fg != bg && ch > 0x20 && !is_graphic(ch) {
+        fg = readable_fg(fg, bg, theme);
     }
     // An explicit underline color (SGR 58) is not swapped by SGR 7 or
     // DECSCNM; the default one is the final foreground.
@@ -66,8 +101,8 @@ pub(crate) fn frame_cell(cell: Cell, tables: Tables<'_>, theme: &Theme, reverse_
     if cell.is_spacer() {
         flags |= cell_flags::SPACER;
     }
-    // Grapheme clusters draw their base char until complex shaping lands.
-    let ch = if a.has(Attrs::HIDDEN) { 0 } else { tables.base(cell) };
+    // Grapheme clusters draw their base char until complex shaping lands
+    // (`ch` above).
     FrameCell { ch, fg: fg.0, bg: bg.0, ul: ul.0, flags }
 }
 
@@ -145,6 +180,24 @@ mod tests {
         let mut frame = Frame::default();
         update(&mut frame, &mut term, &DARK, CfgCursor::Bar, true, &mut Vec::new());
         frame.row_mut(0).to_vec()
+    }
+
+    #[test]
+    fn text_on_an_app_background_stays_readable() {
+        use brizna_theme::contrast;
+        let green = DARK.indexed(2);
+        // `ls`'s other-writable directory: blue on green.
+        let r = row(b"\x1b[34;42mapi\x1b[0m");
+        let fg = Rgba(r[0].fg);
+        assert_eq!(r[0].bg, green.0);
+        assert!(contrast(fg, green) >= MIN_CONTRAST, "{fg:?}");
+        // The underline follows the readable color.
+        let r = row(b"\x1b[4;34;42mx");
+        assert_eq!(r[0].ul, r[0].fg);
+        // On the terminal's background, hidden (fg = bg) and drawings: as set.
+        assert_eq!(row(b"\x1b[90mx")[0].fg, DARK.indexed(8).0);
+        assert_eq!(row(b"\x1b[32;42mx")[0].fg, green.0);
+        assert_eq!(row("\x1b[34;42m\u{e0b0}\u{2588}".as_bytes())[..2].iter().map(|c| c.fg).collect::<Vec<_>>(), [DARK.indexed(4).0; 2]);
     }
 
     #[test]
