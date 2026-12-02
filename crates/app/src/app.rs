@@ -46,9 +46,9 @@ use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
-use winit::platform::windows::{Color, EventLoopBuilderExtWindows, WindowExtWindows};
+use winit::platform::windows::{Color, EventLoopBuilderExtWindows, IconExtWindows, WindowExtWindows};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use winit::window::{CursorIcon, Window, WindowId};
+use winit::window::{CursorIcon, Icon, Window, WindowId};
 
 /// A window's HWND in a `UserEvent` (an `HWND` is not `Send`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -659,6 +659,18 @@ fn set_border(window: &Window, t: &Theme) {
     window.set_border_color(Some(Color::from_rgb(d.r(), d.g(), d.b())));
 }
 
+/// The exe's icon (resource 1, embedded by `build.rs`) at the small and
+/// large sizes for `scale`: Windows then picks the hand-drawn image for
+/// the taskbar and Alt+Tab instead of scaling another one.
+fn set_icons(window: &Window, scale: f64) {
+    let at = |px: f64| {
+        let s = (px * scale).round() as u32;
+        Icon::from_resource(1, Some(PhysicalSize::new(s, s))).ok()
+    };
+    window.set_window_icon(at(16.0));
+    window.set_taskbar_icon(at(32.0));
+}
+
 /// Sends a focus report (DECSET 1004) if the pane asked for them.
 fn report_focus(pane: &Pane, focused: bool) {
     if pane.session.term.lock().modes().focus_events {
@@ -1025,6 +1037,7 @@ impl App {
         let cloaked = cloak::is_cloaked(hwnd);
         mark("chrome installed");
         let scale = window.scale_factor();
+        set_icons(&window, scale);
         let size = window.inner_size();
         let layout = chrome::layout(size.width, scale, chrome::frame_px(hwnd), 1, None);
         chrome.layout.set(layout);
@@ -3814,6 +3827,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Resized(size) => self.on_resize(w, size),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.windows[w].scale = scale_factor;
+                set_icons(&self.windows[w].window, scale_factor);
                 self.relayout(w, true);
             }
             WindowEvent::ModifiersChanged(m) => self.windows[w].modifiers = m.state(),

@@ -47,6 +47,7 @@
 //! reported as skipped, not as a failure.
 
 mod chrome;
+mod icon;
 mod screenshot;
 mod window_check;
 
@@ -2113,6 +2114,7 @@ fn main() -> ExitCode {
         }),
         Some("emit-corpus") => emit_corpus(&args[1..]).map(|()| true),
         Some("bench-shell") => bench_shell(&args[1..]).map(|()| true),
+        Some("icon") => icon::icon().map(|()| true),
         Some("screenshot") => screenshot::screenshot(&args[1..]),
         Some("chrome-check") => chrome::chrome_check(&args[1..]),
         Some("window-check") => window_check::window_check(&args[1..]),
