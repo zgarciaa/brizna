@@ -57,6 +57,40 @@ pub fn contrast(a: Rgba, b: Rgba) -> f64 {
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
 
+/// The least contrast the terminal keeps between text and a background
+/// color an app chose (`readable`): WCAG AA for normal text. Blue on
+/// green (`ls`'s `ow=34;42`) is 1.45:1 in the dark theme.
+pub const MIN_CONTRAST: f64 = 4.5;
+
+/// `fg` if it has `min` contrast with `bg`; else `fg` moved toward
+/// whichever of `a` and `b` contrasts more with `bg` (the theme's
+/// background and foreground), just far enough to reach `min`, so it keeps
+/// its hue. If even that color does not reach it, that color.
+pub fn readable(fg: Rgba, bg: Rgba, a: Rgba, b: Rgba, min: f64) -> Rgba {
+    if contrast(fg, bg) >= min {
+        return fg;
+    }
+    let target = if contrast(a, bg) >= contrast(b, bg) { a } else { b };
+    if contrast(target, bg) < min {
+        return target.with_alpha(fg.a());
+    }
+    let mix = |t: f32| {
+        let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+        Rgba::new(m(fg.r(), target.r()), m(fg.g(), target.g()), m(fg.b(), target.b()), fg.a())
+    };
+    // The least mix that reaches `min`.
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..8 {
+        let mid = (lo + hi) / 2.0;
+        if contrast(mix(mid), bg) >= min {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    mix(hi)
+}
+
 #[derive(Clone, Debug)]
 pub struct Theme {
     pub name: &'static str,
@@ -237,6 +271,24 @@ pub const LIGHT: Theme = Theme {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readable_text_on_an_app_background() {
+        for t in [&DARK, &LIGHT] {
+            let (blue, green) = (t.indexed(4), t.indexed(2));
+            let r = readable(blue, green, t.background, t.foreground, MIN_CONTRAST);
+            assert!(contrast(r, green) >= MIN_CONTRAST, "{}: {r:?}", t.name);
+            // Still blue: moved toward black or white, not to another hue.
+            assert!(r.b() >= r.r() && r.b() >= r.g().saturating_sub(8), "{}: {r:?}", t.name);
+            // Just enough: a smaller step would not do.
+            assert!(contrast(r, green) < MIN_CONTRAST + 1.0, "{}: {r:?}", t.name);
+            // Text that reads is left alone.
+            assert_eq!(readable(t.foreground, t.background, t.background, t.foreground, MIN_CONTRAST), t.foreground);
+        }
+        // Alpha (dim) is kept.
+        let dim = DARK.indexed(4).with_alpha(0x99);
+        assert_eq!(readable(dim, DARK.indexed(2), DARK.background, DARK.foreground, MIN_CONTRAST).a(), 0x99);
+    }
 
     #[test]
     fn packing() {
