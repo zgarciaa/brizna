@@ -227,6 +227,55 @@ pub fn reload() -> Result<Config, String> {
     }
 }
 
+/// The last closed window's size, kept between runs in
+/// `%APPDATA%\<APP_NAME>\window.toml` (written by brizna, not part of the
+/// config): new windows open with it instead of `[window]`'s size.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct WindowState {
+    /// Inner size in logical px when not maximized.
+    pub width: f32,
+    pub height: f32,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+/// Sizes outside it are not a window someone left: the file is ignored.
+const WINDOW_STATE_RANGE: std::ops::RangeInclusive<f32> = 100.0..=20000.0;
+
+pub fn window_state_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join(APP_NAME).join("window.toml"))
+}
+
+/// The saved window state; `None` when there is none or it is invalid.
+pub fn load_window_state() -> Option<WindowState> {
+    parse_window_state(&std::fs::read_to_string(window_state_path()?).ok()?)
+}
+
+pub fn parse_window_state(text: &str) -> Option<WindowState> {
+    let s: WindowState = toml::from_str(text).ok()?;
+    (WINDOW_STATE_RANGE.contains(&s.width) && WINDOW_STATE_RANGE.contains(&s.height)).then_some(s)
+}
+
+/// `s` as the file's text (`toml` is built without its serializer).
+pub fn window_state_text(s: WindowState) -> String {
+    format!(
+        "# Written by {APP_NAME} when a window closes: the size new windows open\n\
+         # with. Delete this file to use config.toml's [window] size again.\n\
+         width = {:.1}\nheight = {:.1}\nmaximized = {}\n",
+        s.width, s.height, s.maximized
+    )
+}
+
+/// Writes `s` to `window_state_path()`, creating its folder.
+pub fn save_window_state(s: WindowState) -> Result<(), String> {
+    let path = window_state_path().ok_or("APPDATA is not set")?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    std::fs::write(&path, window_state_text(s)).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 pub fn parse(text: &str) -> Result<Config, String> {
     let mut cfg: Config = toml::from_str(text).map_err(|e| e.to_string())?;
     cfg.font.size = cfg.font.size.clamp(6.0, 72.0);
@@ -238,6 +287,21 @@ pub fn parse(text: &str) -> Result<Config, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_state_round_trip() {
+        let s = WindowState { width: 1234.4, height: 777.0, maximized: true };
+        let back = parse_window_state(&window_state_text(s)).unwrap();
+        assert_eq!((back.width.round(), back.height, back.maximized), (1234.0, 777.0, true));
+        // Older or hand-written files: maximized is optional.
+        assert_eq!(parse_window_state("width = 900.0\nheight = 500.0\n").map(|s| s.maximized), Some(false));
+        // Not a size a window had, not the format, or not a file at all.
+        assert_eq!(parse_window_state("width = 0.0\nheight = 500.0\n"), None);
+        assert_eq!(parse_window_state("width = 900.0\nheight = nan\n"), None);
+        assert_eq!(parse_window_state("width = 900.0\n"), None);
+        assert_eq!(parse_window_state("width = 900.0\nheight = 500.0\ncols = 3\n"), None);
+        assert_eq!(parse_window_state("\u{0}garbage"), None);
+    }
 
     #[test]
     fn empty_is_default() {
