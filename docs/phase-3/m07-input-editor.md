@@ -168,6 +168,19 @@ sample types one line), 100 and 150 %.
   line. Only while a command runs (`C` without `D`) on the primary
   screen; at the prompt PSReadLine keeps its `AddLine`, and full-screen
   apps get the key as is.
+  Then also on the alternate screen for an app that set kitty keyboard
+  flags (`Term::keyboard_flags`): Claude Code draws there, and sends
+  `CSI < u CSI > 5 u` on each screen (pop, then push "disambiguate" and
+  "alternate keys"), which vim does not. brizna only tracks the flags,
+  one stack per screen (a fresh alternate screen starts with none); it
+  does not answer the protocol's query nor encode keys with it. Checked
+  live on Claude Code 2.1 in a ConPTY: `ESC CR`, LF and a Ctrl+J record
+  each add a line to its empty prompt.
+- **Paste with an image on the clipboard** (a screenshot: Print Screen,
+  Win+Shift+S) sends Alt+V (`ESC v`) to a running or full-screen app:
+  Claude Code's image paste key on Windows (Ctrl+V only in WSL), after
+  which it reads the clipboard itself. Text on the clipboard still wins;
+  at the prompt an image pastes nothing.
 - **A dropped file pastes its path** into the focused pane (the editor
   while it is active): quoted when it has a space or a char a shell takes,
   followed by a space; in wsl as `/mnt/<drive>/…` (a
