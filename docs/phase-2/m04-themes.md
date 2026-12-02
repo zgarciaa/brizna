@@ -157,3 +157,19 @@ Screenshot review (`cargo xtask screenshot`, `target\screenshots`):
 The other scenarios are unchanged: `minimized` passes every check (GPU
 21.5 → 1.9 MB, 0 frames, restore 2 ms), Private Bytes 9.3–9.6 MB. First
 frame 183–301 ms, over 150 ms at startup as before this milestone.
+
+## Later changes
+
+2026-12-02: **minimum contrast on app backgrounds.** `ls` draws an
+other-writable directory (`ow=34;42`, every directory on a Windows drive
+in WSL) as blue on green: 1.45:1 in the dark theme, unreadable.
+`brizna_theme::readable` moves a cell's text toward the theme's
+background or foreground, whichever contrasts more with the cell's
+background, just far enough to reach `MIN_CONTRAST` (4.5:1, WCAG AA), so
+it keeps its hue. `snapshot::frame_cell` applies it only where the app
+chose a background (not the terminal's own, so dim hints and gray
+suggestions stay as set), not to hidden text (fg = bg) and not to chars
+drawn as shapes (box drawing, blocks, braille, sextants, the Private Use
+Area: a Powerline arrow keeps its segment's color). The last answer is
+memoized, so a colored row computes it once per color pair. The theme
+sample's `ls` line ends with such a directory (`shared`).
