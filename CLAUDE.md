@@ -29,9 +29,9 @@ milestones it cites, not the whole phase.
 
 | Path | Package | Purpose |
 |---|---|---|
-| `crates/app` | `brizna-app` (bin `brizna`) | event loop, windows, input → PTY, wiring, manifest, shell integration injection (`shell.rs`), input editor (`editor.rs`, `dock.rs`), command history (`history.rs`), block cards and prompt jumps (`blocks.rs`) |
+| `crates/app` | `brizna-app` (bin `brizna`) | event loop, windows, input → PTY, wiring, manifest, shell integration injection (`shell.rs`), input editor (`editor.rs`, `dock.rs`), command history (`history.rs`), block cards and prompt jumps (`blocks.rs`), scrollback search bar (`search.rs`) |
 | `crates/pty` | `brizna-pty` | ConPTY spawn/read/write/resize/exit notification |
-| `crates/term` | `brizna-term` | `Cell` (u64), `StyleTable`, grid, scrollback, VT (`vte::Perform`), OSC 133 `BlockList`, cwd |
+| `crates/term` | `brizna-term` | `Cell` (u64), `StyleTable`, grid, scrollback, VT (`vte::Perform`), OSC 133 `BlockList`, cwd, scrollback search (`search.rs`, `term/search.rs`) |
 | `crates/render` | `brizna-render` | `Renderer` trait, D3D11 backend (shared `Gpu`, per-window `Surface`, font sets per scale), `Scene`, glyph atlas, HLSL (`fxc` in `build.rs`) |
 | `crates/theme` | `brizna-theme` | color tokens, dark and light themes, 256-color palette |
 | `crates/config` | `brizna-config` | TOML config at `%APPDATA%\brizna\config.toml` |
@@ -66,6 +66,7 @@ cargo xtask screenshot --sample glyphs [--line-height 1.5]   # box drawing, bloc
 cargo xtask screenshot --sample ui   # rounded rects, segments, UI text, the pane scissor
 cargo xtask screenshot --sample editor   # the input editor dock at a prompt
 cargo xtask screenshot --sample blocks   # block cards: success, failure, a pinned header, colored output
+cargo xtask screenshot --sample search   # the search bar and its matches (colored, wide, across a wrap)
 cargo test -p brizna-app -- --ignored live_   # shell integration + editor bytes on real pwsh, PowerShell 5.1, WSL bash
 cargo xtask screenshot --sample glyphs --fallback "<Nerd Font family>"   # the fallback block with an installed Nerd Font
 cargo xtask chrome-check        # title bar: hit tests, hover, buttons, maximize (moves the mouse)
