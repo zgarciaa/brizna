@@ -301,7 +301,7 @@ fn sample(s: &mut String) {
 
     s.push_str(
         "\x1b[1;34mcrates\x1b[0m  \x1b[1;34mdocs\x1b[0m  \x1b[1;32mbuild.ps1\x1b[0m  \x1b[36mlatest -> v0.1\x1b[0m  \
-         Cargo.toml  README.md  \x1b[31marchive.zip\x1b[0m\r\n\r\n",
+         Cargo.toml  README.md  \x1b[31marchive.zip\x1b[0m  \x1b[34;42mshared\x1b[0m\r\n\r\n",
     );
 
     // PSReadLine's default token colors, then its inline prediction.
