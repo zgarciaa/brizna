@@ -141,8 +141,68 @@ impl Default for ScrollbackConfig {
     }
 }
 
+/// The file `create_default` writes: every key with its default value,
+/// the optional ones commented out. It parses to `Config::default()`.
+pub const DEFAULT_TOML: &str = r#"# brizna's config. Saved changes apply while brizna runs, except the
+# gpu, the shell and the window size (on the next start).
+
+# "dark", "light" or "system" (follows the Windows app mode).
+theme = "dark"
+# "low-power", "high-performance" or "system".
+gpu = "low-power"
+
+[font]
+# Logical px, multiplied by the monitor's scale.
+size = 17.0
+line_height = 1.2
+# Families asked, in order, for a char Hack lacks (e.g. a Nerd Font).
+fallback = []
+
+[window]
+padding = 12.0
+width = 1000.0
+height = 640.0
+
+[cursor]
+# "bar", "block" or "underline".
+shape = "bar"
+
+[shell]
+# program = "pwsh.exe"
+args = []
+# cwd = 'C:\Users\you'
+# OSC 133 marks and the cwd from pwsh, Windows PowerShell and WSL shells.
+integration = true
+
+[scrollback]
+lines = 10000
+
+[editor]
+# brizna's own line editor at the prompt (needs the shell integration).
+enabled = true
+"#;
+
 pub fn config_path() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join(APP_NAME).join("config.toml"))
+}
+
+/// The config file's path, written with `DEFAULT_TOML` (and its folder
+/// created) when it does not exist yet. An existing file is never touched.
+pub fn create_default() -> Result<PathBuf, String> {
+    let path = config_path().ok_or("APPDATA is not set")?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path);
+    match file {
+        Ok(mut f) => {
+            use std::io::Write;
+            f.write_all(DEFAULT_TOML.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    }
+    Ok(path)
 }
 
 /// Loads the config. Returns the effective config and, if something went wrong, the error.
@@ -223,6 +283,16 @@ mod tests {
         let c = parse("[shell]\nintegration = false\n[editor]\nenabled = false\n").unwrap();
         assert!(!c.shell.integration && !c.editor.enabled);
         assert!(parse("[editor]\nenable = true\n").is_err());
+    }
+
+    #[test]
+    fn the_default_file_is_the_defaults() {
+        assert_eq!(parse(DEFAULT_TOML).unwrap(), Config::default());
+        // Uncommenting the optional keys gives a valid file too.
+        let open = DEFAULT_TOML.replace("# program", "program").replace("# cwd", "cwd");
+        let c = parse(&open).unwrap();
+        assert_eq!(c.shell.program.as_deref(), Some("pwsh.exe"));
+        assert!(c.shell.cwd.is_some());
     }
 
     #[test]
