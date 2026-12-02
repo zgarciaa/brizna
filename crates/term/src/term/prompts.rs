@@ -112,6 +112,10 @@ impl State {
                 self.blocks.output(pos, now);
             }
             b"D" => {
+                // The command is over: kitty keyboard flags it left behind
+                // (it died without popping them) would leave the shell's
+                // keys encoded, Ctrl+C no longer ^C.
+                self.kitty[0] = Default::default();
                 let exit = params[1..].iter().find_map(|p| std::str::from_utf8(p).ok()?.parse::<i64>().ok());
                 let now = self.now_ms();
                 self.blocks.end(pos, exit.map(|e| e as i32), now);

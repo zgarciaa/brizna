@@ -305,10 +305,9 @@ impl Term {
     }
 
     /// The kitty keyboard protocol flags the app set on the current
-    /// screen (`CSI > flags u` and the rest); 0 when it set none. Only
-    /// tracked: keys are not encoded with the protocol, and its query
-    /// (`CSI ? u`) is not answered, so apps keep the legacy encoding. An
-    /// app that sets them wants keys told apart, Shift+Enter from Enter.
+    /// screen (`CSI > flags u` and the rest; `CSI ? u` reports them); 0
+    /// when it set none. The app encodes keys with them (`kitty.rs` in
+    /// brizna-app).
     pub fn keyboard_flags(&self) -> u8 {
         self.s.kitty[self.s.alt as usize].current()
     }
@@ -1369,8 +1368,11 @@ impl Perform for State {
             }
             's' if plain => self.save_cursor(),
             'u' if plain => self.restore_cursor(),
-            // Kitty keyboard protocol: push, pop and set the flags. The
-            // query (`CSI ? u`) goes unanswered (see `Term::keyboard_flags`).
+            // Kitty keyboard protocol: push, pop, set and query the flags.
+            'u' if private => {
+                let flags = self.kitty[self.alt as usize].current();
+                let _ = std::io::Write::write_fmt(&mut self.responses, format_args!("\x1b[?{flags}u"));
+            }
             'u' if intermediates == b">" => self.kitty[self.alt as usize].push(arg(0, 0).min(255) as u8),
             'u' if intermediates == b"<" => self.kitty[self.alt as usize].pop(arg(0, 1)),
             'u' if intermediates == b"=" => self.kitty[self.alt as usize].set(arg(0, 0).min(255) as u8, arg(1, 1)),
@@ -1532,7 +1534,7 @@ mod tests {
         assert_eq!(t.keyboard_flags(), 5);
         let mut out = Vec::new();
         t.take_responses(&mut out);
-        assert!(out.is_empty(), "the query is not answered");
+        assert_eq!(out, b"\x1b[?5u", "the query reports the current screen's flags");
         t.advance(b"\x1b[<u\x1b[?1049l");
         assert_eq!(t.keyboard_flags(), 5, "the primary screen's flags are kept");
         t.advance(b"\x1b[<u");
@@ -1554,6 +1556,16 @@ mod tests {
         // A flag left on the alternate screen does not reach the next app.
         t.advance(b"\x1b[?1049h\x1b[>1u\x1b[?1049l\x1b[?1049h");
         assert_eq!(t.keyboard_flags(), 0);
+        // A finished command (OSC 133 D) drops the flags it left on the
+        // primary screen; the alternate screen's are not touched.
+        t.advance(b"\x1b[?1049l\x1b[>5u\x1b]133;D;0\x07");
+        assert_eq!(t.keyboard_flags(), 0);
+        t.advance(b"\x1b[?1049h\x1b[>5u\x1b]133;D;0\x07");
+        assert_eq!(t.keyboard_flags(), 5);
+        t.advance(b"\x1b[?1049l\x1b[?u");
+        let mut out = Vec::new();
+        t.take_responses(&mut out);
+        assert_eq!(out, b"\x1b[?0u");
         // RIS clears both screens; plain CSI u still restores the cursor.
         t.advance(b"\x1b[>1u\x1bc");
         assert_eq!(t.keyboard_flags(), 0);
