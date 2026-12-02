@@ -169,3 +169,14 @@ The user's WSL `~/.bashrc` takes about 70 s to start an interactive shell,
 in brizna or anywhere: it runs `source <(ng completion script)` twice, and
 the Angular CLI takes 30 s each time when interactive. Nothing in brizna's
 script adds to it measurably.
+
+## Later changes
+
+2026-12-02: **every shell gets `COLORTERM=truecolor`**, injected or not,
+and wsl through `WSLENV` (with `BRIZNA_SHELL_DIR/p` when injected; a name
+the inherited `WSLENV` already has is not added twice). Without it Claude
+Code fell back to the 256-color palette: its diff lines came out as
+palette 22 / 28 / 52 (`#005f00`, `#008700`, `#5f0000`) instead of its
+24-bit `rgb(2,40,0)`, `rgb(4,71,0)` and `rgb(61,1,0)`, the colors Warp
+(which sets the variable) shows. The live tests check it in pwsh,
+PowerShell 5.1 and WSL bash.
