@@ -20,7 +20,7 @@ use crate::scrollbar::{self, ScrollInfo};
 use crate::palette::{self, Palette, PaletteAction};
 use crate::search::{self, SearchBar};
 use crate::dock;
-use crate::editor::{self, Multiline};
+use crate::editor::{self, Editor, Multiline};
 use crate::history::{self, History};
 use crate::session::Session;
 use crate::shell::{self, ShellKind, StartDir};
@@ -264,6 +264,28 @@ struct WindowState {
     palette: Option<Box<Palette>>,
     /// The palette took a press of this button: its release goes nowhere.
     palette_press: Option<MouseButton>,
+    /// A tab's name being edited in place.
+    rename: Option<Box<Rename>>,
+    /// The tab under the pointer and when its tooltip shows.
+    tip: Option<Tip>,
+}
+
+/// A tab's name being edited in place (a double click on it, or the
+/// palette): Enter or a press elsewhere keeps it, Esc drops it.
+struct Rename {
+    tab: usize,
+    editor: Editor,
+    /// The first byte shown (`search::query_line`).
+    scroll: usize,
+}
+
+/// The pointer rests on a tab: its whole title shows under it after
+/// `chrome::TOOLTIP_DELAY`, if the tab cuts it.
+#[derive(Clone, Copy, Debug)]
+struct Tip {
+    tab: usize,
+    at: Instant,
+    shown: bool,
 }
 
 impl WindowState {
@@ -580,7 +602,7 @@ impl Outbox {
         pane.title.push_str(&title);
         // The taskbar and Alt+Tab show the active tab.
         if focused && t == win.active {
-            win.window.set_title(&title);
+            win.window.set_title(tab.title());
         }
         self.stats.is_none()
     }
@@ -719,6 +741,8 @@ struct Mouse {
     bar_press: Option<(MouseButton, TabHit)>,
     /// A left press on a tab, held: a drag to reorder it once active.
     tab_drag: Option<TabDrag>,
+    /// The last left press on a tab, for a double click (a rename).
+    last_tab_press: Option<(usize, Instant)>,
 }
 
 /// A left press on a tab (the active one since the press). It becomes a
@@ -1131,6 +1155,8 @@ impl App {
             closing: false,
             palette: None,
             palette_press: None,
+            rename: None,
+            tip: None,
         });
         let w = self.windows.len() - 1;
         self.draw(w);
@@ -1295,8 +1321,25 @@ impl App {
             active: win.active,
             tab_hover: win.tab_hover,
             drag: win.mouse.tab_drag.filter(|d| d.active).map(|d| (d.index, layout.drag_x(pointer_x, d.grab_dx))),
+            renaming: win.rename.as_ref().map(|r| r.tab),
         };
         chrome::build(&mut win.scene, &layout, theme, win.ui, win.scale, &bar, win.tabs.iter().map(Tab::title));
+        if let Some(r) = win.rename.as_deref_mut() {
+            let (field, x, y) = chrome::rename_field(&layout, win.ui, win.scale, r.tab);
+            let room = ((field.x + field.w - x) / win.ui.advance.max(1) as f32).floor().max(1.0) as usize;
+            let f = search::Field {
+                x,
+                y,
+                room: room.saturating_sub(1).max(1),
+                bg: theme.block_header,
+                placeholder: "Tab name",
+                placeholder_color: theme.block_meta,
+                focused: win.focused,
+            };
+            win.scene.over.push(Prim::Clip(Some(layout.strip())));
+            search::query_line(&mut win.scene, &r.editor, &mut r.scroll, &f, theme, win.ui, win.scale);
+            win.scene.over.push(Prim::Clip(None));
+        }
         // Block cards, under the panes (which draw nothing over their
         // default background) and under the dock bands.
         let tab = &win.tabs[t];
@@ -1350,6 +1393,13 @@ impl App {
                 let focused = win.focused && p.id == focus && !palette_open;
                 search::build(&mut win.scene, bar, p.frame.rect, theme, win.ui, win.scale, focused);
             }
+        }
+        // A tab's tooltip, over the panes.
+        if let Some(tip) = win.tip.filter(|t| t.shown && win.rename.is_none() && !palette_open)
+            && let Some(tab) = win.tabs.get(tip.tab)
+            && chrome::title_cut(&layout, win.ui, tip.tab, tab.title())
+        {
+            chrome::tooltip(&mut win.scene, &layout, theme, win.ui, win.scale, tip.tab, tab.title());
         }
         // The palette, over everything.
         if let Some(p) = win.palette.as_deref_mut() {
@@ -2038,6 +2088,8 @@ impl App {
         win.tab_hover = TabHover::default();
         win.mouse.bar_press = None;
         win.mouse.tab_drag = None;
+        win.mouse.last_tab_press = None;
+        (win.rename, win.tip) = (None, None);
         // With frozen widths (a close with the ✕) the strip only keeps its
         // scroll in range, so the next tab's ✕ stays under the pointer.
         let size = win.window.inner_size();
@@ -2153,6 +2205,10 @@ impl App {
                 pane.editor_flip = !pane.editor_flip;
                 pane.session.term.lock().mark_all_dirty();
                 win.window.request_redraw();
+            }
+            PaletteAction::RenameTab => {
+                let active = self.windows[w].active;
+                self.start_rename(w, active);
             }
             PaletteAction::CopyLastCommand | PaletteAction::CopyLastOutput => {
                 self.copy_last(w, action == PaletteAction::CopyLastOutput);
@@ -2944,6 +3000,11 @@ impl App {
             }
             Ime::Commit(text) => {
                 let win = &mut self.windows[w];
+                if let Some(r) = win.rename.as_deref_mut() {
+                    r.editor.type_text(&text);
+                    win.window.request_redraw();
+                    return;
+                }
                 if let Some(p) = win.palette.as_deref_mut() {
                     p.editor.type_text(&text);
                     p.refilter();
@@ -3033,6 +3094,141 @@ impl App {
         win.window.request_redraw();
     }
 
+    /// Starts editing tab `i`'s name in window `w`, its title selected.
+    fn start_rename(&mut self, w: usize, i: usize) {
+        self.close_palette(w);
+        let win = &mut self.windows[w];
+        if i >= win.tabs.len() {
+            return;
+        }
+        win.mouse.tab_drag = None;
+        win.tip = None;
+        // The tab whole in the strip, so its field is.
+        let l = win.chrome.layout.get();
+        win.strip_scroll = l.ensure_visible(i) as f64;
+        let size = win.window.inner_size();
+        win.layout_chrome(size, self.bench, false);
+        let mut editor = Editor::default();
+        editor.insert(win.tabs[i].title());
+        editor.select_all();
+        win.rename = Some(Box::new(Rename { tab: i, editor, scroll: 0 }));
+        win.window.request_redraw();
+    }
+
+    /// Ends window `w`'s rename: `keep` gives the tab the typed name (an
+    /// empty one gives it its own title back), else nothing changes.
+    fn end_rename(&mut self, w: usize, keep: bool) {
+        let win = &mut self.windows[w];
+        let Some(r) = win.rename.take() else { return };
+        if keep && let Some(tab) = win.tabs.get_mut(r.tab) {
+            tab.name = tabs::tab_name(r.editor.text());
+            if r.tab == win.active {
+                win.window.set_title(tab.title());
+            }
+        }
+        win.window.request_redraw();
+    }
+
+    /// The pointer is on window `w`'s rename field.
+    fn in_rename_field(&self, w: usize) -> bool {
+        let win = &self.windows[w];
+        let Some(r) = win.rename.as_deref() else { return false };
+        let (f, ..) = chrome::rename_field(&win.chrome.layout.get(), win.ui, win.scale, r.tab);
+        let (x, y) = (win.mouse.pos.x as f32, win.mouse.pos.y as f32);
+        x >= f.x && x < f.x + f.w && y >= f.y && y < f.y + f.h
+    }
+
+    /// A key for window `w`'s rename, if one is going on: it takes every
+    /// key, releases too.
+    fn rename_key(&mut self, w: usize, event: &KeyEvent, mods: Mods) -> bool {
+        let hwnd = self.windows[w].hwnd;
+        let win = &mut self.windows[w];
+        let Some(r) = win.rename.as_deref_mut() else { return false };
+        let key = &event.logical_key;
+        if event.state != ElementState::Pressed || is_modifier(key) {
+            return true;
+        }
+        let (shift, ctrl, alt) = (mods.shift, mods.ctrl, mods.alt);
+        let ch = |c: &str| matches!(key, Key::Character(s) if s.eq_ignore_ascii_case(c));
+        let e = &mut r.editor;
+        match key {
+            Key::Named(NamedKey::Enter | NamedKey::Escape) => {
+                let keep = matches!(key, Key::Named(NamedKey::Enter));
+                self.swallow = Some(event.physical_key);
+                self.end_rename(w, keep);
+                return true;
+            }
+            Key::Named(NamedKey::ArrowLeft) if !alt => e.left(ctrl, shift),
+            Key::Named(NamedKey::ArrowRight) if !alt => e.right(ctrl, shift),
+            Key::Named(NamedKey::Home) if !alt => e.home(true, shift),
+            Key::Named(NamedKey::End) if !alt => e.end(true, shift),
+            Key::Named(NamedKey::Backspace) if !alt => e.backspace(ctrl),
+            Key::Named(NamedKey::Delete) if !alt => e.delete(ctrl),
+            _ if ctrl && !alt && ch("a") => e.select_all(),
+            _ if ctrl && !alt && ch("z") => {
+                if shift {
+                    e.redo();
+                } else {
+                    e.undo();
+                }
+            }
+            _ if ctrl && !alt && ch("y") => {
+                e.redo();
+            }
+            _ if ctrl && !alt && ch("v") => {
+                if let Some(text) = clipboard::get_text(hwnd) {
+                    e.insert(&search::one_line(&text));
+                }
+            }
+            _ if ctrl && !alt && ch("c") => {
+                if let Some(text) = e.selected_text()
+                    && let Err(err) = clipboard::set_text(hwnd, text)
+                {
+                    eprintln!("copy: {err}");
+                }
+            }
+            // Other Ctrl and Alt keys do nothing here (AltGr types).
+            Key::Named(_) | Key::Character(_) if (ctrl || alt) && !(ctrl && alt) => {}
+            _ => {
+                if let Some(t) = event.text.as_deref().filter(|t| !t.is_empty() && !t.chars().any(char::is_control)) {
+                    e.type_text(t);
+                }
+            }
+        }
+        win.window.request_redraw();
+        true
+    }
+
+    /// Hides window `w`'s tooltip until the pointer moves to another tab.
+    fn hide_tip(&mut self, w: usize) {
+        let win = &mut self.windows[w];
+        if let Some(t) = win.tip.as_mut() {
+            if t.shown {
+                win.window.request_redraw();
+            }
+            // Not again over this tab: far in the future.
+            t.shown = false;
+            t.at = Instant::now() + Duration::from_secs(3600 * 24);
+        }
+    }
+
+    /// The tooltips' delays: one that passed shows its tooltip. Returns
+    /// the next one.
+    fn tip_deadline(&mut self) -> Option<Instant> {
+        let now = Instant::now();
+        let mut next = None::<Instant>;
+        for win in &mut self.windows {
+            let Some(t) = win.tip.as_mut().filter(|t| !t.shown) else { continue };
+            if now >= t.at {
+                t.shown = true;
+                win.window.request_redraw();
+            } else if t.at - now < Duration::from_secs(60) {
+                next = Some(next.map_or(t.at, |n| n.min(t.at)));
+            }
+        }
+        next
+    }
+
     fn on_key(&mut self, w: usize, event: &KeyEvent) {
         let msg = self.last_key.take();
         let key = &event.logical_key;
@@ -3041,6 +3237,10 @@ impl App {
         // The app's own keys, before any encoding (win32-input-mode too).
         if !pressed && self.swallow == Some(event.physical_key) {
             self.swallow = None;
+            return;
+        }
+        // A tab's rename, while it lasts, takes every key.
+        if self.rename_key(w, event, mods) {
             return;
         }
         // The palette, while it is open, takes every key.
@@ -3414,6 +3614,10 @@ impl App {
         if win.tab_hover == h {
             return;
         }
+        let tab = h.tab.filter(|_| !h.close && win.mouse.tab_drag.is_none_or(|d| !d.active));
+        if win.tip.map(|t| t.tab) != tab {
+            win.tip = tab.map(|tab| Tip { tab, at: Instant::now() + chrome::TOOLTIP_DELAY, shown: false });
+        }
         win.tab_hover = h;
         if self.bench {
             let tab = h.tab.map_or_else(|| "none".to_string(), |i| i.to_string());
@@ -3430,6 +3634,13 @@ impl App {
         match state {
             ElementState::Pressed => match (button, hit) {
                 (MouseButton::Left, Some(TabHit::Tab(i))) => {
+                    let now = Instant::now();
+                    let last = self.windows[w].mouse.last_tab_press.replace((i, now));
+                    if last.is_some_and(|(j, t)| j == i && now - t <= self.double_click) {
+                        self.windows[w].mouse.last_tab_press = None;
+                        self.start_rename(w, i);
+                        return;
+                    }
                     self.activate(w, i);
                     let win = &mut self.windows[w];
                     // After `activate`, which may have scrolled the tab whole.
@@ -3468,6 +3679,15 @@ impl App {
     }
 
     fn on_mouse_button(&mut self, w: usize, state: ElementState, button: MouseButton) {
+        if state == ElementState::Pressed {
+            self.hide_tip(w);
+            if self.windows[w].rename.is_some() {
+                if self.in_rename_field(w) {
+                    return;
+                }
+                self.end_rename(w, true);
+            }
+        }
         let m = &self.windows[w].mouse;
         // A press on a tab holds every button until the left one is released.
         if m.tab_drag.is_some() {
@@ -3862,6 +4082,11 @@ impl ApplicationHandler<UserEvent> for App {
                     eprintln!("bench op=focus focused={f} window={}", win.num);
                 }
                 if !f {
+                    win.tip = None;
+                    if win.rename.is_some() {
+                        self.end_rename(w, true);
+                    }
+                    let win = &mut self.windows[w];
                     // The button release may never arrive.
                     win.mouse.end_pane_drag();
                     win.mouse.bar_press = None;
@@ -3918,7 +4143,8 @@ impl ApplicationHandler<UserEvent> for App {
             el.set_control_flow(ControlFlow::Poll);
             return;
         }
-        let mut deadline = [self.hidden_deadline(), self.scrollbar_deadline()].into_iter().flatten().min();
+        let mut deadline =
+            [self.hidden_deadline(), self.scrollbar_deadline(), self.tip_deadline()].into_iter().flatten().min();
         for w in 0..self.windows.len() {
             let drag = self.autoscroll(w).or_else(|| self.strip_autoscroll(w));
             deadline = deadline.into_iter().chain(drag).min();

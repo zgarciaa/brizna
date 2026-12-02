@@ -116,12 +116,15 @@ pub struct Tab {
     /// The last layout, reused: each pane's rect and the dividers.
     pub rects: Vec<(PaneId, Rect)>,
     pub dividers: Vec<Divider>,
+    /// The name the user gave it (a rename), shown instead of the
+    /// focused pane's title.
+    pub name: Option<String>,
 }
 
 impl Tab {
     pub fn new(pane: Pane) -> Self {
         let rects = vec![(pane.id, pane.frame.rect)];
-        Self { focus: pane.id, tree: PaneTree::new(pane.id), rects, dividers: Vec::new(), panes: vec![pane] }
+        Self { focus: pane.id, tree: PaneTree::new(pane.id), rects, dividers: Vec::new(), name: None, panes: vec![pane] }
     }
 
     pub fn get(&self, id: PaneId) -> Option<&Pane> {
@@ -159,12 +162,22 @@ impl Tab {
         &mut self.panes[i]
     }
 
-    /// The focused pane's title; while it has none, its cwd's last part,
-    /// else its program.
+    /// Its name if it has one, else the focused pane's title; while that
+    /// has none, its cwd's last part, else its program.
     pub fn title(&self) -> &str {
+        if let Some(name) = &self.name {
+            return name;
+        }
         let p = self.focused();
         [&p.title, &p.cwd_name, &p.program].into_iter().find(|s| !s.is_empty()).map_or("", |s| s.as_str())
     }
+}
+
+/// A rename's text as the tab's name: trimmed, one line; empty gives the
+/// tab its automatic title back.
+pub fn tab_name(text: &str) -> Option<String> {
+    let name = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
+    (!name.is_empty()).then_some(name)
 }
 
 /// The active tab's index once tab `closed` of `len` (`len` > 1) is removed:
@@ -193,6 +206,14 @@ pub fn move_tab<T>(v: &mut Vec<T>, from: usize, to: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rename_text_to_a_name() {
+        assert_eq!(tab_name("  api  "), Some("api".into()));
+        assert_eq!(tab_name("a\r\nb"), Some("a b".into()));
+        assert_eq!(tab_name("   "), None);
+        assert_eq!(tab_name(""), None);
+    }
 
     #[test]
     fn move_a_tab() {

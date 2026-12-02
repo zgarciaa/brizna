@@ -760,6 +760,59 @@ pub struct Bar {
     /// While a tab is dragged: its index and the left edge it is drawn at
     /// (`ChromeLayout::drag_x`).
     pub drag: Option<(usize, f32)>,
+    /// The tab being renamed: its title gives way to the field
+    /// (`rename_field`), which the app draws over the bar.
+    pub renaming: Option<usize>,
+}
+
+/// Where tab `i`'s title goes when it is in its slot: from the title inset
+/// to the ✕ slot, over the pill's height.
+pub fn title_area(l: &ChromeLayout, i: usize) -> Rect {
+    let r = l.tab(i);
+    let c = l.close_in(r);
+    let tx = r.x + l.title_inset;
+    Rect::new(tx, r.y, (c.x - tx).max(0.0), r.h)
+}
+
+/// Tab `i`'s title does not fit its tab and is cut with an ellipsis.
+pub fn title_cut(l: &ChromeLayout, um: UiMetrics, i: usize, title: &str) -> bool {
+    let room = (title_area(l, i).w / um.advance.max(1) as f32).floor().max(0.0) as usize;
+    brizna_render::text::fit(title, room).1
+}
+
+/// The rename field of tab `i`: its box over the title area, and where
+/// its text starts.
+pub fn rename_field(l: &ChromeLayout, um: UiMetrics, scale: f64, i: usize) -> (Rect, f32, f32) {
+    let s = |v: f32| (v * scale as f32).round();
+    let a = title_area(l, i);
+    let h = (um.height as f32 + s(6.0)).min(a.h);
+    let r = Rect::new(a.x - s(6.0), (a.y + (a.h - h) / 2.0).round(), a.w + s(6.0), h);
+    let ty = a.y + ((a.h - um.height as f32) / 2.0).round();
+    (r, a.x, ty)
+}
+
+/// Delay before a tab's tooltip shows.
+pub const TOOLTIP_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Draws tab `i`'s whole title in a tooltip under it, inside the window's
+/// `width`, over the panes.
+pub fn tooltip(scene: &mut Scene, l: &ChromeLayout, theme: &Theme, um: UiMetrics, scale: f64, i: usize, title: &str) {
+    let s = |v: f32| (v * scale as f32).round();
+    let line = (scale as f32).round().max(1.0);
+    let adv = um.advance.max(1) as f32;
+    let (pad_x, pad_y) = (s(8.0), s(5.0));
+    let max_w = (l.width - 2.0 * s(8.0)).max(0.0);
+    let text_w = (title.chars().filter(|c| !c.is_control()).map(brizna_render::text::cols).sum::<usize>() as f32 * adv)
+        .min((max_w - 2.0 * pad_x).max(0.0));
+    let w = text_w + 2.0 * pad_x;
+    let h = um.height as f32 + 2.0 * pad_y;
+    let tab = l.tab(i);
+    let x = tab.x.max(s(8.0)).min((l.width - s(8.0) - w).max(0.0)).round();
+    let y = (l.bar + s(4.0)).round();
+    let rect = Rect::new(x, y, w, h);
+    scene.over.push(Prim::Rounded { rect, radius: s(6.0), fill: theme.block_header.0, border: theme.divider.0, border_width: line });
+    let p = scene.text(title, x + pad_x, y + pad_y, text_w, theme.foreground.0, false);
+    scene.over.push(p);
 }
 
 /// One tab with its pill's left edge at `x`: its fill (`tab_active` for the
@@ -805,7 +858,19 @@ fn tab(
     // does not move on hover.
     let c = l.close_in(r);
     let tx = r.x + l.title_inset;
-    label(scene, um, Rect::new(tx, r.y, (c.x - tx).max(0.0), r.h), 0.0, title, color.0, false);
+    // A tab is never dragged while it is renamed, so it is in its slot.
+    if bar.renaming == Some(i) && !on_top {
+        let (field, ..) = rename_field(l, um, scale, i);
+        scene.over.push(Prim::Rounded {
+            rect: field,
+            radius: (4.0 * scale as f32).round(),
+            fill: theme.block_header.0,
+            border: theme.accent.0,
+            border_width: line,
+        });
+    } else {
+        label(scene, um, Rect::new(tx, r.y, (c.x - tx).max(0.0), r.h), 0.0, title, color.0, false);
+    }
     if active || hovered {
         if hovered && bar.tab_hover.close {
             scene.over.push(Prim::Rounded {

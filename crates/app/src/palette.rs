@@ -31,6 +31,8 @@ pub enum PaletteAction {
     Theme(ThemeChoice),
     /// The input editor off in the focused pane, or on again.
     ToggleEditor,
+    /// The active tab's name, edited in place.
+    RenameTab,
     CopyLastCommand,
     CopyLastOutput,
     /// `config.toml` in its default app, created with the defaults first
@@ -68,6 +70,7 @@ pub const ITEMS: &[Item] = &[
     key("Next prompt", Action::NextPrompt),
     key("Next tab", Action::NextTab),
     key("Previous tab", Action::PrevTab),
+    cmd("Rename tab", PaletteAction::RenameTab),
     key("Go to tab 1", Action::GoToTab(0)),
     key("Go to tab 2", Action::GoToTab(1)),
     key("Go to tab 3", Action::GoToTab(2)),
@@ -592,8 +595,8 @@ mod tests {
         assert_eq!(filtered(""), all);
         // Word starts first; ties keep the table's order.
         let tabs = filtered("tab");
-        assert_eq!(&tabs[..3], ["New tab", "Next tab", "Go to tab 1"]);
-        assert!(tabs.contains(&"Previous tab") && tabs.contains(&"Go to last tab"));
+        assert_eq!(&tabs[..2], ["New tab", "Next tab"]);
+        assert!(["Previous tab", "Go to tab 1", "Go to last tab", "Rename tab"].iter().all(|t| tabs.contains(t)));
         assert_eq!(filtered("theme"), ["Theme: dark", "Theme: light", "Theme: system"]);
         assert_eq!(filtered("sd")[0], "Split pane down");
         assert_eq!(filtered("copy out"), ["Copy last output"]);
@@ -620,6 +623,7 @@ mod tests {
             PaletteAction::Theme(ThemeChoice::Light),
             PaletteAction::Theme(ThemeChoice::System),
             PaletteAction::ToggleEditor,
+            PaletteAction::RenameTab,
             PaletteAction::CopyLastCommand,
             PaletteAction::CopyLastOutput,
             PaletteAction::OpenConfig,
