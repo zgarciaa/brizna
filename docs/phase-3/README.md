@@ -72,6 +72,9 @@ shell as before.
 | Close the search or the palette | Esc | 9, 10 |
 | Command palette | Ctrl+Shift+P | 10 |
 | Open a link | Ctrl+click | 11 |
+| New line in a running CLI agent (sent as Alt+Enter) | Shift+Enter | [7, later](m07-input-editor.md#later-changes) |
+| Rename a tab (Enter keeps, Esc drops, empty restores its title) | double click on it, or the palette's "Rename tab" | after 10 |
+| Paste a file's path | drop the file on the window | [7, later](m07-input-editor.md#later-changes) |
 
 ## Budget
 

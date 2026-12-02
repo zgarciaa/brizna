@@ -174,3 +174,21 @@ Implementation notes, beyond *Design*:
   corpus has CJK words, so the `tabs`, `minimized` and `windows`
   scenarios now set the fallback up during their warm-up, which puts it in
   their idle sample but not in their deltas.
+
+## Later changes
+
+2026-12-02, from Claude Code's status line and tab titles:
+
+- **The ink box fits, not the advance.** Symbol fonts give their glyphs
+  wide side bearings: fitting the advance drew Claude Code's ⏵ at 5×9 px
+  in a 13×26 cell. Now only the ink box is fitted (8×14 px), and a glyph
+  scaled down keeps the middle of its ink where it was at full size,
+  instead of shrinking toward the baseline, so arrows and triangles stay
+  level with the text.
+- **Segoe UI Symbol before Segoe UI Emoji.** The system fallback gives
+  chars that are text by default but have an emoji form (✳ U+2733, ❤, ⚠)
+  to Segoe UI Emoji, whose outlines are layers meant for color: as one
+  mask ✳ became a filled box with the asterisk cut out. When the system
+  picks that font and Segoe UI Symbol has the char, Segoe UI Symbol draws
+  it. The glyph sample's fallback row and tab title show ⏵⏵ ✳ ◐.
+  `fallback` scenario: +1.48 MB on first use (budget 2 MB); idle 9.3 MB.

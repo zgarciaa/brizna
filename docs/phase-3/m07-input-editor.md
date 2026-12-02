@@ -148,3 +148,27 @@ drawn, `set_ime_allowed` follows the focused pane's editor and the IME
 window follows the caret, but no IME was driven), the right-click paste
 into the editor, the multi-line dock and a selection in a capture (the
 sample types one line), 100 and 150 %.
+
+## Later changes
+
+2026-12-02, from use with pwsh and Claude Code:
+
+- **Tab no longer moves the line to the top.** After a handover the dock
+  stays and mirrors the shell's own line: the screen rows from the live
+  prompt's first row down to the cursor's, or to the last row written
+  below it (a completion list, PSReadLine's search line), drawn at the
+  bottom on `block_header` with the grid's cursor moved along; the rows
+  they came from are blank. Only after a handover (`Dock::handover`), not
+  a submit, and only while the view is at the bottom; the next prompt or
+  the command's `C` gives the grid back. Test:
+  `a_handover_keeps_the_shell_line_at_the_bottom`.
+- **Shift+Enter in a running command** goes as Alt+Enter (`ESC CR`):
+  the key record's Shift is lost on ConPTY's way to an app's VT input, so
+  CLI agents (Claude Code) saw a plain Enter; they read Alt+Enter as a new
+  line. Only while a command runs (`C` without `D`) on the primary
+  screen; at the prompt PSReadLine keeps its `AddLine`, and full-screen
+  apps get the key as is.
+- **A dropped file pastes its path** into the focused pane (the editor
+  while it is active): quoted when it has a space or a char a shell takes,
+  followed by a space; in wsl as `/mnt/<drive>/…` (a
+  `\\wsl.localhost\<distro>\` path as the distro's own).
