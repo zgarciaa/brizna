@@ -268,6 +268,9 @@ struct WindowState {
     rename: Option<Box<Rename>>,
     /// The tab under the pointer and when its tooltip shows.
     tip: Option<Tip>,
+    /// Inner size in logical px when last not maximized: what
+    /// `window.toml` keeps when the window closes.
+    normal_size: LogicalSize<f64>,
 }
 
 /// A tab's name being edited in place (a double click on it, or the
@@ -816,6 +819,9 @@ const LINES_PER_NOTCH: f64 = 3.0;
 
 pub struct App {
     cfg: Config,
+    /// The size new windows open with: the last closed window's, kept in
+    /// `window.toml` (`None`: the config's, and always under `BRIZNA_BENCH`).
+    window_state: Option<brizna_config::WindowState>,
     theme: &'static Theme,
     proxy: EventLoopProxy<UserEvent>,
     /// Shared by every window; created with the first one.
@@ -1040,9 +1046,10 @@ impl App {
                 eprintln!("startup {what}: {} ms", t0.elapsed().as_millis());
             }
         };
+        let (open_size, maximized) = self.initial_size(el);
         let attrs = Window::default_attributes()
             .with_title("brizna")
-            .with_inner_size(LogicalSize::new(self.cfg.window.width, self.cfg.window.height))
+            .with_inner_size(open_size)
             .with_min_inner_size(MIN_SIZE)
             .with_visible(false)
             .with_theme(Some(winit_theme(self.theme)));
@@ -1056,6 +1063,11 @@ impl App {
         let size = window.inner_size();
         let chrome = chrome::install(hwnd, self.proxy.clone(), size.width, size.height);
         set_border(&window, self.theme);
+        // Maximized only now: maximizing before the subclass would leave a
+        // restore size a caption taller than the one saved.
+        if maximized {
+            window.set_maximized(true);
+        }
         // Once per process, for every window.
         cloak::watch(self.proxy.clone());
         let cloaked = cloak::is_cloaked(hwnd);
@@ -1157,10 +1169,44 @@ impl App {
             palette_press: None,
             rename: None,
             tip: None,
+            normal_size: open_size,
         });
         let w = self.windows.len() - 1;
         self.draw(w);
         Ok(w)
+    }
+
+    /// The inner size (logical px) and maximized state a new window opens
+    /// with: the saved state (`window_state`), kept within the primary
+    /// monitor, else the config's size.
+    fn initial_size(&self, el: &ActiveEventLoop) -> (LogicalSize<f64>, bool) {
+        let Some(s) = self.window_state else {
+            return (LogicalSize::new(self.cfg.window.width as f64, self.cfg.window.height as f64), false);
+        };
+        let max = el
+            .primary_monitor()
+            .map(|m| m.size().to_logical::<f64>(m.scale_factor()))
+            .unwrap_or(LogicalSize::new(f64::MAX, f64::MAX));
+        let w = (s.width as f64).min(max.width).max(MIN_SIZE.width);
+        let h = (s.height as f64).min(max.height).max(MIN_SIZE.height);
+        (LogicalSize::new(w, h), s.maximized)
+    }
+
+    /// Window `w`'s state for `window.toml`, saved as it closes.
+    fn save_window_state(&mut self, w: usize) {
+        if self.bench {
+            return;
+        }
+        let win = &self.windows[w];
+        let s = brizna_config::WindowState {
+            width: win.normal_size.width as f32,
+            height: win.normal_size.height as f32,
+            maximized: chrome::is_maximized(win.hwnd),
+        };
+        self.window_state = Some(s);
+        if let Err(e) = brizna_config::save_window_state(s) {
+            eprintln!("window state: {e}");
+        }
     }
 
     /// Opens the windows asked for since the last call (Ctrl+Shift+N,
@@ -1202,6 +1248,7 @@ impl App {
     /// last one ends the process; with no window visible left, the shared
     /// GPU state goes too.
     fn remove_window(&mut self, w: usize) {
+        self.save_window_state(w);
         let t0 = Instant::now();
         let win = self.windows.remove(w);
         self.bench_windows.retain(|&id| id != win.id);
@@ -1688,6 +1735,9 @@ impl App {
             return;
         }
         let win = &mut self.windows[w];
+        if !chrome::is_maximized(win.hwnd) {
+            win.normal_size = size.to_logical(win.scale);
+        }
         if win.visibility == Visibility::Minimized {
             if let Some(font) = win.pending_layout.take() {
                 win.apply_layout(self.gpu.as_mut(), &self.cfg, font, self.bench);
@@ -4253,6 +4303,7 @@ pub fn run(start: Instant) -> Result<(), String> {
     config_watch::spawn(event_loop.create_proxy());
     let mut app = App {
         theme: resolve_theme(cfg.theme),
+        window_state: if std::env::var_os("BRIZNA_BENCH").is_some() { None } else { brizna_config::load_window_state() },
         cfg,
         proxy: event_loop.create_proxy(),
         gpu: None,
