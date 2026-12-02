@@ -83,8 +83,19 @@ struct DWrite {
     fallback: IDWriteFontFallback,
     /// The configured families found in the system collection, in order.
     families: Vec<IDWriteFontFamily>,
+    /// Segoe UI Symbol, which draws what the system fallback gives to the
+    /// emoji font (`EMOJI_FILE`).
+    symbol: Option<IDWriteFontFamily>,
     locale: [u16; LOCALE_LEN],
 }
+
+/// Segoe UI Emoji's file. The system fallback picks it for chars that are
+/// text by default but have an emoji form (✳ U+2733, ❤, ⚠); its outlines
+/// are made to be drawn in layers of color, and as one mask an asterisk
+/// becomes a filled box with the asterisk cut out. Segoe UI Symbol draws
+/// the same chars as plain monochrome symbols, which is what a mask needs.
+const EMOJI_FILE: &str = "seguiemj.ttf";
+const SYMBOL_FAMILY: &str = "Segoe UI Symbol";
 
 impl DWrite {
     fn new(names: &[String]) -> windows::core::Result<Self> {
@@ -94,7 +105,14 @@ impl DWrite {
             let mut collection: Option<IDWriteFontCollection> = None;
             factory.GetSystemFontCollection(&mut collection, false)?;
             let mut families = Vec::new();
+            let mut symbol = None;
             if let Some(collection) = collection {
+                let (mut index, mut exists) = (0, Default::default());
+                if collection.FindFamilyName(&HSTRING::from(SYMBOL_FAMILY), &mut index, &mut exists).is_ok()
+                    && exists.as_bool()
+                {
+                    symbol = collection.GetFontFamily(index).ok();
+                }
                 for name in names {
                     let (mut index, mut exists) = (0, Default::default());
                     let found = collection.FindFamilyName(&HSTRING::from(name.as_str()), &mut index, &mut exists);
@@ -108,7 +126,7 @@ impl DWrite {
             if GetUserDefaultLocaleName(&mut locale) == 0 {
                 locale[..5].copy_from_slice(&[b'e' as u16, b'n' as u16, b'-' as u16, b'U' as u16, b'S' as u16]);
             }
-            Ok(Self { fallback, families, locale })
+            Ok(Self { fallback, families, symbol, locale })
         }
     }
 }
@@ -318,7 +336,15 @@ impl Fallback {
             .ok()?;
             font.filter(has)
         })?;
-        let (path, index) = font_file(&font)?;
+        let (mut path, mut index) = font_file(&font)?;
+        let emoji = path.file_name().is_some_and(|n| n.eq_ignore_ascii_case(EMOJI_FILE));
+        if emoji
+            && let Some(sym) = dw.symbol.as_ref()
+            && let Some(f) = unsafe { sym.GetFirstMatchingFont(weight, DWRITE_FONT_STRETCH_NORMAL, slant) }.ok().filter(has)
+            && let Some(file) = font_file(&f)
+        {
+            (path, index) = file;
+        }
         Some(self.face_id(path, index))
     }
 
@@ -440,6 +466,17 @@ mod tests {
         // Another style is another question.
         assert_eq!(fb.face_for('\u{f115}', 1), None);
         assert_eq!(fb.lookups(), n + 1);
+    }
+
+    #[test]
+    fn text_symbols_with_an_emoji_form_are_drawn_by_segoe_ui_symbol() {
+        let mut fb = Fallback::new(&[]);
+        for ch in ['\u{2733}', '\u{2764}', '\u{26a0}'] {
+            let id = fb.face_for(ch, 0).unwrap_or_else(|| panic!("no font has {ch:?}"));
+            let path = &fb.faces[id as usize].path;
+            let name = path.file_name().unwrap().to_string_lossy().to_ascii_lowercase();
+            assert_ne!(name, EMOJI_FILE, "{ch:?} drawn by {}", path.display());
+        }
     }
 
     #[test]
