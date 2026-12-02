@@ -116,6 +116,10 @@ pub fn encode_key(key: &Key, text: Option<&str>, mods: Mods, app_cursor: bool, o
 /// What Alt+Enter sends; ConPTY reads it back as Alt+Enter.
 pub const ALT_ENTER: &[u8] = b"\x1b\r";
 
+/// What Alt+V sends: the key Claude Code (and other CLI agents) paste an
+/// image from the clipboard with on Windows, where Ctrl+V pastes text.
+pub const ALT_V: &[u8] = b"\x1bv";
+
 /// Shift+Enter goes as Alt+Enter (`ALT_ENTER`) to CLI agents (Claude Code
 /// and the like), which read either as "new line": a console app only
 /// ever sees Alt, since a key record's Shift is lost on the way to VT

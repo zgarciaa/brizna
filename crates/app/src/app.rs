@@ -12,7 +12,7 @@ use crate::chrome::{self, Button as ChromeButton, ChromeLayout, ChromeState, Tab
 use crate::clipboard;
 use crate::cloak;
 use crate::config_watch;
-use crate::input::{ALT_ENTER, Mods, encode_key, encode_paste, encode_win32, is_modifier, shift_enter_as_alt};
+use crate::input::{ALT_ENTER, ALT_V, Mods, encode_key, encode_paste, encode_win32, is_modifier, shift_enter_as_alt};
 use crate::keymap::{self, Action as KeyAction};
 use crate::mouse::{self, Action, Button};
 use crate::panes::{self, Dir, Metrics, NodeIdx};
@@ -3052,8 +3052,36 @@ impl App {
 
     fn paste(&mut self, w: usize) {
         let hwnd = self.windows[w].hwnd;
-        let Some(text) = clipboard::get_text(hwnd).filter(|t| !t.is_empty()) else { return };
-        self.paste_text(w, &text);
+        match clipboard::get_text(hwnd).filter(|t| !t.is_empty()) {
+            Some(text) => self.paste_text(w, &text),
+            None if clipboard::has_image() => self.paste_image(w),
+            None => {}
+        }
+    }
+
+    /// Paste with only an image on the clipboard (a screenshot): a running
+    /// app (Claude Code) gets Alt+V, its key to paste an image, and reads
+    /// the clipboard itself. There is no text to give the shell's prompt.
+    fn paste_image(&mut self, w: usize) {
+        if self.editor_target(w).is_some() {
+            return;
+        }
+        let win = &self.windows[w];
+        let session = &win.pane().session;
+        let app = {
+            let mut term = session.term.lock();
+            let running = term.blocks().open().is_some_and(|b| b.is_running());
+            let app = running || term.is_alt_screen();
+            if app {
+                term.scroll_to_bottom();
+                term.clear_selection();
+            }
+            app
+        };
+        if app {
+            session.write(ALT_V.to_vec());
+            win.window.request_redraw();
+        }
     }
 
     /// A file dropped on window `w`: its path is pasted into the focused

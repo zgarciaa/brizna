@@ -1,13 +1,24 @@
-//! Win32 clipboard, Unicode text only (`CF_UNICODETEXT`).
+//! Win32 clipboard, Unicode text only (`CF_UNICODETEXT`), and whether it
+//! holds an image.
 
 use std::time::Duration;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
-use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
+};
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 
 /// `CF_UNICODETEXT` (lives in `Win32_System_Ole`, too big a feature for a
 /// constant).
 const CF_UNICODETEXT: u32 = 13;
+/// `CF_BITMAP`, `CF_DIB` and `CF_DIBV5`: what a screenshot (Print Screen,
+/// Win+Shift+S) or "Copy image" puts there.
+const IMAGE_FORMATS: [u32; 3] = [2, 8, 17];
+
+/// Whether the clipboard holds an image (it need not be opened for this).
+pub fn has_image() -> bool {
+    IMAGE_FORMATS.iter().any(|&f| unsafe { IsClipboardFormatAvailable(f) }.is_ok())
+}
 
 /// Opens the clipboard, retrying briefly: another process may hold it.
 fn open(hwnd: HWND) -> Result<Clipboard, String> {
