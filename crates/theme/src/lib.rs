@@ -346,6 +346,25 @@ mod tests {
     }
 
     #[test]
+    fn palette_contrast() {
+        for t in [&DARK, &LIGHT] {
+            // The panel is tab_active, the selected row tab_hover; labels in
+            // tab_text with the matched chars in the accent, keys and the
+            // placeholder in tab_text_inactive.
+            for (bg, name) in [(t.tab_active, "tab_active"), (t.tab_hover, "tab_hover")] {
+                at_least(t, &format!("tab_text on {name}"), t.tab_text, bg, 4.5);
+                at_least(t, &format!("tab_text_inactive on {name}"), t.tab_text_inactive, bg, 4.5);
+                at_least(t, &format!("accent on {name}"), t.accent, bg, 4.5);
+            }
+            // The query: its text over its selection, and the caret.
+            at_least(t, "foreground on selection over tab_active", t.foreground, t.selection.over(t.tab_active), 4.5);
+            at_least(t, "cursor on tab_active", t.cursor, t.tab_active, 3.0);
+            // The panel's border against the dimmed panes around it.
+            at_least(t, "divider against pane_dim", t.divider, t.pane_dim.over(t.background), 1.5);
+        }
+    }
+
+    #[test]
     fn chrome_contrast() {
         for t in [&DARK, &LIGHT] {
             at_least(t, "tab_text on tab_active", t.tab_text, t.tab_active, 4.5);
