@@ -103,6 +103,10 @@ pub struct Theme {
     pub success: Rgba,
     /// The stripe and the exit code of a block that failed.
     pub error: Rgba,
+    /// Translucent, over the cells of a scrollback search match.
+    pub search_match: Rgba,
+    /// Translucent, over the cells of the current match.
+    pub search_current: Rgba,
 }
 
 impl Theme {
@@ -172,6 +176,8 @@ pub const DARK: Theme = Theme {
     block_meta: Rgba::hex(0x8a909c),
     success: Rgba::hex(0x8ccf7e),
     error: Rgba::hex(0xef6b73),
+    search_match: Rgba::hex(0xe5c76b).with_alpha(0x38),
+    search_current: Rgba::hex(0xf0a050).with_alpha(0x70),
 };
 
 const LIGHT_BG: Rgba = Rgba::hex(0xf7f8fa);
@@ -224,6 +230,8 @@ pub const LIGHT: Theme = Theme {
     block_meta: Rgba::hex(0x60666f),
     success: Rgba::hex(0x2b7a2f),
     error: Rgba::hex(0xc4313b),
+    search_match: Rgba::hex(0xf2c94c).with_alpha(0x80),
+    search_current: Rgba::hex(0xf08c28).with_alpha(0xa0),
 };
 
 #[cfg(test)]
@@ -319,6 +327,21 @@ mod tests {
             // from the card.
             at_least(t, "block against background", t.block, t.background, 1.03);
             at_least(t, "block_header against block", t.block_header, t.block, 1.03);
+        }
+    }
+
+    #[test]
+    fn search_contrast() {
+        for t in [&DARK, &LIGHT] {
+            // Matches are blended over output on the background and on a
+            // block's card; the text keeps its color.
+            for (under, name) in [(t.background, "background"), (t.block, "block")] {
+                let (m, c) = (t.search_match.over(under), t.search_current.over(under));
+                at_least(t, &format!("foreground on search_match over {name}"), t.foreground, m, 4.5);
+                at_least(t, &format!("foreground on search_current over {name}"), t.foreground, c, 4.5);
+                at_least(t, &format!("search_match against {name}"), m, under, 1.2);
+                at_least(t, &format!("search_current against search_match over {name}"), c, m, 1.2);
+            }
         }
     }
 
