@@ -39,6 +39,7 @@
 use crate::cell::{Cell, GRAPHEME, SPACER, WIDE};
 use crate::grapheme::GraphemeTable;
 use crate::reflow::{Content, Spot, content_len, count_rows, offset_at, pos_at, row_end};
+use crate::search::{Layout, Sink};
 use crate::style::{Style, StyleId, StyleTable};
 use crate::tables::Tables;
 use std::collections::{HashMap, VecDeque};
@@ -438,6 +439,28 @@ fn decode(src: &Page, out: &mut Page) {
     }
 }
 
+/// The runs and the text of cold page content `c` (live segments
+/// `first..segs`) from segment `si` on: the earlier segments' runs and
+/// chars are skipped.
+fn cold_cursor(c: &Cold, first: usize, si: usize, segs: usize) -> (Varints<'_>, &str) {
+    let mut runs = Varints { bytes: &c.meta[(segs - first) * 8..], pos: 0 };
+    let mut chars = c.text.chars();
+    for k in 0..si - first {
+        let len = c.seg(k).len as usize;
+        let mut cells = 0;
+        while cells < len {
+            let n = runs.next() as usize;
+            let a = runs.next();
+            let w = 1 + (a & 1) as usize;
+            cells += if a & 2 != 0 { w } else { n * w };
+            for _ in 0..n {
+                chars.next();
+            }
+        }
+    }
+    (runs, chars.as_str())
+}
+
 fn hash(s: &str) -> u64 {
     let mut h = DefaultHasher::new();
     s.hash(&mut h);
@@ -599,7 +622,7 @@ impl Scrollback {
     }
 
     /// The newest line continues on the screen.
-    fn continues(&self) -> bool {
+    pub(crate) fn continues(&self) -> bool {
         self.pages.back().and_then(Page::last_seg).is_some_and(|s| s.wrapped)
     }
 
@@ -1194,6 +1217,148 @@ impl Scrollback {
             + self.enc_meta.capacity()
             + self.enc_text.capacity()
             + self.seg_rows.capacity() * size_of::<u16>()
+    }
+
+    /// The segment before segment `si` of page `pi`, if any is live.
+    fn prev_seg(&self, pi: usize, si: usize) -> Option<(usize, usize)> {
+        if si > self.pages[pi].first {
+            Some((pi, si - 1))
+        } else {
+            let pi = pi.checked_sub(1)?;
+            Some((pi, self.pages[pi].segs - 1))
+        }
+    }
+
+    /// The segment after segment `si` of page `pi`, if any.
+    fn next_seg(&self, pi: usize, si: usize) -> Option<(usize, usize)> {
+        if si + 1 < self.pages[pi].segs {
+            Some((pi, si + 1))
+        } else {
+            let pi = pi + 1;
+            self.pages.get(pi).map(|p| (pi, p.first))
+        }
+    }
+
+    /// First row of the logical line holding row `idx` (or of what is left
+    /// of it: its start may have been evicted).
+    pub(crate) fn line_start(&self, idx: usize) -> usize {
+        let Some((mut pi, mut si, j)) = self.locate(idx) else { return idx.min(self.rows) };
+        let mut row = idx - j;
+        while let Some((ppi, psi)) = self.prev_seg(pi, si) {
+            let s = self.pages[ppi].seg(psi);
+            if !s.wrapped {
+                break;
+            }
+            row -= s.rows as usize;
+            (pi, si) = (ppi, psi);
+        }
+        row
+    }
+
+    /// The row after the logical line holding row `idx`, and whether that
+    /// line continues on the screen (the newest one may).
+    pub(crate) fn line_end(&self, idx: usize) -> (usize, bool) {
+        let Some((mut pi, mut si, j)) = self.locate(idx) else { return (idx.min(self.rows), false) };
+        let mut s = self.pages[pi].seg(si);
+        let mut row = idx - j + s.rows as usize;
+        while s.wrapped {
+            let Some(next) = self.next_seg(pi, si) else { return (row, true) };
+            (pi, si) = next;
+            s = self.pages[pi].seg(si);
+            row += s.rows as usize;
+        }
+        (row, false)
+    }
+
+    /// Where a backward scan's next unit starts when it ends at row `end`
+    /// (a logical line's start, `> 0`): the start of the logical line
+    /// holding the first live row of row `end - 1`'s page. A unit is about
+    /// a page, so a cold page's runs are walked once per unit.
+    pub(crate) fn unit_start(&self, end: usize) -> usize {
+        let Some((pi, si, j)) = self.locate(end - 1) else { return 0 };
+        let p = &self.pages[pi];
+        let before: usize = (p.first..si).map(|i| p.seg(i).rows as usize).sum();
+        self.line_start(end - 1 - j - before)
+    }
+
+    /// Streams the text of the segments from the one holding row `start`
+    /// (from its first row) up to row `end` into `sink`, each char with its
+    /// line (`base` + row) and column at the current width, laid out as
+    /// `row`/`for_each_row` would. Cold pages are read in their compressed
+    /// form: nothing is decoded and the cache is not touched. Calls
+    /// `sink.brk` at the end of each logical line (not after a newest line
+    /// that continues on the screen). Returns the row after the last
+    /// segment streamed, and whether `sink.brk` stopped the scan there.
+    pub(crate) fn stream(&self, base: u64, start: usize, end: usize, sink: &mut impl Sink) -> (usize, bool) {
+        let Some((mut pi, mut si, j)) = self.locate(start) else { return (start.min(self.rows), false) };
+        let cols = self.cols;
+        let mut row = start - j;
+        // The runs and text of the cold page being read, from segment `si`.
+        let mut cold: Option<(Varints<'_>, &str)> = None;
+        while row < end {
+            let p = &self.pages[pi];
+            let s = p.seg(si);
+            let mut lay = Layout::new(cols, base + row as u64);
+            match &p.cold {
+                None => {
+                    let t = p.tables();
+                    for &c in p.cells(s) {
+                        if c.is_spacer() {
+                            continue;
+                        }
+                        let w = 1 + c.is_wide() as u16;
+                        let (line, col) = lay.place(w);
+                        if c.is_grapheme() {
+                            t.cluster(c).chars().for_each(|ch| sink.ch(ch, line, col, w));
+                        } else {
+                            let ch = match c.codepoint() {
+                                0 => ' ',
+                                cp => char::from_u32(cp).unwrap_or(' '),
+                            };
+                            sink.ch(ch, line, col, w);
+                        }
+                    }
+                }
+                Some(c) => {
+                    let (runs, text) = cold.get_or_insert_with(|| cold_cursor(c, p.first, si, p.segs));
+                    let mut chars = text.chars();
+                    let mut cells = 0;
+                    while cells < s.len as usize {
+                        let n = runs.next() as usize;
+                        let a = runs.next();
+                        let w = 1 + (a & 1) as u16;
+                        if a & 2 != 0 {
+                            let (line, col) = lay.place(w);
+                            for _ in 0..n {
+                                sink.ch(chars.next().unwrap_or(' '), line, col, w);
+                            }
+                            cells += w as usize;
+                        } else {
+                            for _ in 0..n {
+                                let (line, col) = lay.place(w);
+                                sink.ch(chars.next().unwrap_or(' '), line, col, w);
+                            }
+                            cells += n * w as usize;
+                        }
+                    }
+                    *text = chars.as_str();
+                }
+            }
+            row += s.rows as usize;
+            if !s.wrapped && !sink.brk(base + row as u64) {
+                return (row, true);
+            }
+            match self.next_seg(pi, si) {
+                Some((npi, nsi)) => {
+                    if npi != pi {
+                        cold = None;
+                    }
+                    (pi, si) = (npi, nsi);
+                }
+                None => break,
+            }
+        }
+        (row, false)
     }
 
     /// Tests: keeps only the newest pages holding `rows` rows hot.

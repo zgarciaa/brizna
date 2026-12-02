@@ -31,9 +31,11 @@ use vte::{Params, Perform};
 
 mod cwd;
 mod prompts;
+mod search;
 mod selection;
 pub use cwd::{Cwd, CwdKind};
 pub use prompts::PromptInfo;
+pub use search::{MATCH_CAP, SearchHit, SearchStatus, SearchStep};
 pub use selection::{SelectionKind, SelectionView, Side, WORD_SEPARATORS};
 
 /// Cursor shape requested by the application (DECSCUSR).
@@ -163,6 +165,11 @@ struct State {
     cwd: cwd::CwdState,
     /// Scratch: the blocks' marks while a resize lays rows out again.
     spots: Vec<reflow::Spot>,
+    /// The scrollback search, while one is open (see `search.rs`).
+    search: Option<Box<search::Search>>,
+    /// Bumped when lines are laid out again or cleared (resize, ED 3,
+    /// RIS): absolute lines no longer hold the same text.
+    layout_gen: u64,
     /// When the terminal was created: block times count from here.
     epoch: Instant,
     /// Tests: the clock `now_ms` reads instead of `epoch`.
@@ -210,6 +217,8 @@ impl Term {
                 blocks: BlockList::new(),
                 prompts: 0,
                 spots: Vec::new(),
+                search: None,
+                layout_gen: 0,
                 cwd: cwd::CwdState::new(),
                 epoch: Instant::now(),
                 #[cfg(test)]
@@ -352,6 +361,9 @@ impl Term {
         let s = &mut self.s;
         let before = s.scrollback.len();
         s.scrollback.set_max(lines);
+        if lines == 0 && before > 0 {
+            s.layout_gen += 1;
+        }
         if s.scrollback.len() != before {
             s.display_offset = s.display_offset.min(s.scrollback.len());
             s.check_selection();
@@ -397,6 +409,7 @@ impl Term {
         }
         // Rows are laid out again: selected coordinates would not hold.
         s.drop_selection();
+        s.layout_gen += 1;
 
         // The blocks' marks are followed through the relayout.
         let mut spots = s.block_spots();
@@ -835,6 +848,7 @@ impl State {
         self.screens = [Screen::new(cols, lines), Screen::new(cols, lines)];
         self.alt = false;
         self.scrollback.clear();
+        self.layout_gen += 1;
         self.drop_selection();
         self.blocks.clear();
         self.cursor = Cursor::default();
@@ -1200,6 +1214,7 @@ impl Perform for State {
                         self.drop_selection();
                         self.blocks.clear();
                         self.scrollback.clear();
+                        self.layout_gen += 1;
                         self.display_offset = 0;
                         self.full_damage = true;
                     }

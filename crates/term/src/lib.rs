@@ -9,15 +9,18 @@ pub mod grid;
 mod osc52;
 mod reflow;
 pub mod scrollback;
+pub mod search;
 pub mod style;
 mod tables;
 mod term;
 
+pub use search::Match;
 pub use blocks::{Block, BlockEvents, BlockList, LinePos, Mark};
 pub use cell::Cell;
 pub use grapheme::GraphemeTable;
 pub use style::{Attrs, Color, Style, StyleId, StyleTable};
 pub use tables::Tables;
 pub use term::{
-    CursorStyle, Cwd, CwdKind, Modes, MouseMode, PromptInfo, SelectionKind, SelectionView, Side, Term, WORD_SEPARATORS,
+    CursorStyle, Cwd, CwdKind, MATCH_CAP, Modes, MouseMode, PromptInfo, SearchHit, SearchStatus, SearchStep, SelectionKind,
+    SelectionView, Side, Term, WORD_SEPARATORS,
 };
