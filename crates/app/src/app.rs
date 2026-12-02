@@ -3307,7 +3307,7 @@ impl App {
         {
             let mut term = session.term.lock();
             let running = term.blocks().open().is_some_and(|b| b.is_running());
-            if pressed && shift_enter_as_alt(key, mods, running, term.is_alt_screen()) {
+            if pressed && shift_enter_as_alt(key, mods, running, term.is_alt_screen(), term.keyboard_flags()) {
                 // Its release goes nowhere either.
                 self.key_buf.extend_from_slice(ALT_ENTER);
                 self.swallow = Some(event.physical_key);
