@@ -183,3 +183,20 @@ Implementation notes, beyond *Design*:
 - Not exercised: a device loss (it now recreates every window's surface and
   font set) and a DPI change (one monitor). Left open as designed: tearing
   a tab off into a new window, remembering window positions.
+
+## Later changes
+
+2026-12-02: **windows open with the last closed window's size.** As a
+window closes, its inner size when not maximized (logical px, followed on
+every resize) and whether it was maximized go to
+`%APPDATA%\brizna\window.toml`, a file brizna writes beside the config
+(`brizna_config::WindowState`; the config watcher only reacts to
+`config.toml`). New windows open with it, kept within the primary monitor
+and above the minimum size, maximized after the title bar's subclass is
+installed: maximizing at creation (`with_maximized`) left a restore size a
+caption taller than the one saved. With no file, or one out of range or
+not in the format, `[window]`'s size applies; deleting the file goes back
+to it. `BRIZNA_BENCH` neither reads nor writes it, so the xtasks keep
+their sizes. Checked live on a temporary `APPDATA`: resized to
+1026×649, closed, reopened at 1026×649; closed maximized, reopened
+maximized, restored to 1026×649.
