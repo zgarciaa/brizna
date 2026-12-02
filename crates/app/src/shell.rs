@@ -15,6 +15,10 @@
 //!   Not when the args already name a program or a command.
 //! - Anything else: no injection; blocks appear if the shell emits OSC 133
 //!   itself.
+//!
+//! Every shell, injected or not, gets `COLORTERM=truecolor` (through
+//! `WSLENV` into wsl): brizna draws 24-bit color, and without it tools such
+//! as Claude Code fall back to the 256-color palette.
 
 use brizna_config::APP_NAME;
 use std::io;
@@ -73,6 +77,9 @@ pub struct Launch {
     pub injected: bool,
 }
 
+/// What every shell gets in its environment: brizna draws 24-bit color.
+const COLORTERM: (&str, &str) = ("COLORTERM", "truecolor");
+
 /// `%LOCALAPPDATA%\brizna\shell`.
 fn shell_dir() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join(APP_NAME).join("shell"))
@@ -111,6 +118,7 @@ pub fn launch(
     default_cwd: Option<PathBuf>,
 ) -> Launch {
     let mut l = Launch { args: args.to_vec(), cwd: default_cwd, ..Default::default() };
+    l.env.push((COLORTERM.0.into(), COLORTERM.1.into()));
     match start {
         Some(StartDir::Windows(p)) => l.cwd = Some(p.clone()),
         Some(StartDir::Posix(p)) if kind == ShellKind::Wsl && !wsl_has_start(args) => {
@@ -118,16 +126,39 @@ pub fn launch(
         }
         Some(StartDir::Posix(_)) | None => {}
     }
-    if !integration || kind == ShellKind::Other {
-        return l;
+    if integration && kind != ShellKind::Other
+        && let Some(dir) = shell_dir()
+    {
+        match install(&dir) {
+            Ok(()) => l.injected = inject(kind, &mut l.args, &mut l.env, &dir),
+            Err(e) => eprintln!("shell integration: {}: {e}", dir.display()),
+        }
     }
-    let Some(dir) = shell_dir() else { return l };
-    if let Err(e) = install(&dir) {
-        eprintln!("shell integration: {}: {e}", dir.display());
-        return l;
+    if kind == ShellKind::Wsl {
+        let wslenv = wslenv(std::env::var("WSLENV").ok().as_deref(), l.injected);
+        l.env.push(("WSLENV".into(), wslenv));
     }
-    l.injected = inject(kind, &mut l.args, &mut l.env, &dir);
     l
+}
+
+/// `WSLENV` for a wsl shell: the inherited one (`parent`) plus
+/// `COLORTERM` and, with the integration, `BRIZNA_SHELL_DIR` as a path.
+fn wslenv(parent: Option<&str>, injected: bool) -> String {
+    let mut v = parent.unwrap_or("").to_string();
+    let mut add = |name: &str| {
+        let key = name.split('/').next().unwrap_or(name);
+        if !v.split(':').any(|e| e.split('/').next() == Some(key)) {
+            if !v.is_empty() {
+                v.push(':');
+            }
+            v.push_str(name);
+        }
+    };
+    add(COLORTERM.0);
+    if injected {
+        add("BRIZNA_SHELL_DIR/p");
+    }
+    v
 }
 
 /// Adds the integration to `args` and `env` for a shell of `kind` whose
@@ -150,12 +181,8 @@ fn inject(kind: ShellKind, args: &mut Vec<String>, env: &mut Vec<(String, String
                 return false;
             }
             args.extend(["-e".into(), "sh".into(), "-c".into(), "exec sh \"$BRIZNA_SHELL_DIR/brizna.sh\"".into()]);
+            // `launch` passes it through `WSLENV`.
             env.push(("BRIZNA_SHELL_DIR".into(), dir.to_string_lossy().into_owned()));
-            let wslenv = match std::env::var("WSLENV") {
-                Ok(v) if !v.is_empty() => format!("{v}:BRIZNA_SHELL_DIR/p"),
-                _ => "BRIZNA_SHELL_DIR/p".into(),
-            };
-            env.push(("WSLENV".into(), wslenv));
             true
         }
         ShellKind::Other => false,
@@ -247,6 +274,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_shell_gets_colorterm() {
+        let ct = ("COLORTERM".to_string(), "truecolor".to_string());
+        for kind in [ShellKind::PowerShell, ShellKind::Wsl, ShellKind::Other] {
+            for integration in [false, true] {
+                let l = launch(kind, &[], integration, None, None);
+                assert!(l.env.contains(&ct), "{kind:?} {integration}");
+                let wslenv = l.env.iter().find(|(k, _)| k == "WSLENV");
+                assert_eq!(wslenv.is_some(), kind == ShellKind::Wsl, "{kind:?}");
+            }
+        }
+        // WSLENV keeps what it had and names each variable once.
+        assert_eq!(wslenv(None, false), "COLORTERM");
+        assert_eq!(wslenv(Some(""), true), "COLORTERM:BRIZNA_SHELL_DIR/p");
+        assert_eq!(wslenv(Some("USERPROFILE/p"), true), "USERPROFILE/p:COLORTERM:BRIZNA_SHELL_DIR/p");
+        assert_eq!(wslenv(Some("COLORTERM/u:X"), false), "COLORTERM/u:X");
+    }
+
+    #[test]
     fn dropped_paths() {
         let p = |s: &str, k| dropped_path(Path::new(s), k);
         assert_eq!(p(r"C:\Users\me\a.png", ShellKind::PowerShell), r"C:\Users\me\a.png ");
@@ -306,9 +351,7 @@ mod tests {
     fn wsl() {
         let (args, env) = injected(ShellKind::Wsl, &["-d", "Ubuntu"]).unwrap();
         assert_eq!(args, ["-d", "Ubuntu", "-e", "sh", "-c", "exec sh \"$BRIZNA_SHELL_DIR/brizna.sh\""]);
-        assert_eq!(env[0], ("BRIZNA_SHELL_DIR".into(), r"C:\Users\o'brien\AppData\Local\brizna\shell".into()));
-        assert_eq!(env[1].0, "WSLENV");
-        assert!(env[1].1.ends_with("BRIZNA_SHELL_DIR/p"));
+        assert_eq!(env, [("BRIZNA_SHELL_DIR".into(), r"C:\Users\o'brien\AppData\Local\brizna\shell".into())]);
         assert!(injected(ShellKind::Wsl, &[]).is_some());
         assert!(injected(ShellKind::Wsl, &["~", "--cd", "/tmp", "-u", "root", "--system"]).is_some());
         // A program or a command named: no injection.
@@ -428,6 +471,8 @@ mod tests {
         assert_eq!(s.run("cmd /c exit 3"), Some(3));
         assert_eq!(s.run("Get-Item C:\\does-not-exist"), Some(1));
         assert_eq!(s.run("Write-Output ok"), Some(0));
+        // brizna says it draws 24-bit color.
+        assert_eq!(s.run("cmd /c exit $(if ($env:COLORTERM -eq 'truecolor') { 0 } else { 5 })"), Some(0));
         assert_eq!(s.run("Set-Location C:\\Windows"), Some(0));
         assert_eq!(s.term.cwd().map(|c| (c.path().to_string(), c.kind())), Some(("C:\\Windows".into(), brizna_term::CwdKind::Windows)));
         s.editor(ShellKind::PowerShell);
@@ -540,6 +585,8 @@ mod tests {
         assert_eq!(s.run("false"), Some(1));
         assert_eq!(s.run("(exit 7)"), Some(7));
         assert_eq!(s.run("true"), Some(0));
+        // COLORTERM crosses into wsl through WSLENV.
+        assert_eq!(s.run("[ \"$COLORTERM\" = truecolor ]"), Some(0));
         assert_eq!(s.run("cd /tmp"), Some(0));
         assert_eq!(s.term.cwd().map(|c| (c.path().to_string(), c.kind())), Some(("/tmp".into(), brizna_term::CwdKind::Posix)));
         // A multi-line command is one block.
