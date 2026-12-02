@@ -23,7 +23,7 @@ use crate::dock;
 use crate::editor::{self, Multiline};
 use crate::history::{self, History};
 use crate::session::Session;
-use crate::shell::{ShellKind, StartDir};
+use crate::shell::{self, ShellKind, StartDir};
 use crate::system_theme;
 use crate::tabs::{self, Pane, PaneId, Tab};
 use crate::ui_sample;
@@ -2992,9 +2992,26 @@ impl App {
     fn paste(&mut self, w: usize) {
         let hwnd = self.windows[w].hwnd;
         let Some(text) = clipboard::get_text(hwnd).filter(|t| !t.is_empty()) else { return };
+        self.paste_text(w, &text);
+    }
+
+    /// A file dropped on window `w`: its path is pasted into the focused
+    /// pane (`shell::dropped_path`).
+    fn drop_file(&mut self, w: usize, path: &std::path::Path) {
+        if self.windows[w].palette.is_some() {
+            return;
+        }
+        let text = shell::dropped_path(path, self.windows[w].pane().session.kind);
+        self.paste_text(w, &text);
+        self.windows[w].window.focus_window();
+    }
+
+    /// Pastes `text` into window `w`'s focused pane: into its editor while
+    /// that is active, else to the PTY (bracketed when the app asked).
+    fn paste_text(&mut self, w: usize, text: &str) {
         // Into the editor, kept multi-line, while it is active.
         if let Some((pane, ..)) = self.editor_target(w) {
-            pane.editor.insert(&text);
+            pane.editor.insert(text);
             let mut term = pane.session.term.lock();
             term.scroll_to_bottom();
             term.clear_selection();
@@ -3011,7 +3028,7 @@ impl App {
             term.modes().bracketed_paste
         };
         let mut buf = Vec::with_capacity(text.len() + 12);
-        encode_paste(&text, bracketed, &mut buf);
+        encode_paste(text, bracketed, &mut buf);
         session.write(buf);
         win.window.request_redraw();
     }
@@ -3860,6 +3877,7 @@ impl ApplicationHandler<UserEvent> for App {
             // Synthetic events (keys held while focus changes) are not typed.
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => self.on_key(w, &event),
             WindowEvent::Ime(ime) => self.on_ime(w, ime),
+            WindowEvent::DroppedFile(path) => self.drop_file(w, &path),
             WindowEvent::MouseWheel { delta, .. } => self.on_wheel(w, delta),
             WindowEvent::MouseInput { state, button, .. } => self.on_mouse_button(w, state, button),
             WindowEvent::CursorMoved { position, .. } => self.on_cursor_moved(w, position),

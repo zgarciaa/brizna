@@ -200,9 +200,66 @@ fn wsl_has_start(args: &[String]) -> bool {
     args.iter().any(|a| a == "~" || a.eq_ignore_ascii_case("--cd"))
 }
 
+/// A file dropped on a pane, as text for its shell (or the program it
+/// runs), followed by a space so several drops line up: Windows Terminal's
+/// form. Quoted when it has a space or a char a shell would take
+/// (double quotes on Windows; single quotes in wsl, where a drive path
+/// becomes its `/mnt/<drive>` path).
+pub fn dropped_path(path: &Path, kind: ShellKind) -> String {
+    const SPECIAL: &[char] = &[' ', '&', '(', ')', '[', ']', '{', '}', '^', '=', ';', '!', '\'', '+', ',', '`', '~', '$', '#', '@', '"'];
+    let path = path.to_string_lossy();
+    let mut out = String::with_capacity(path.len() + 3);
+    if kind == ShellKind::Wsl {
+        let mut chars = path.chars();
+        // A distro's own files (`\\wsl.localhost\<distro>\…`) are its
+        // root's.
+        let distro = ["\\\\wsl.localhost\\", "\\\\wsl$\\"].iter().find_map(|p| {
+            let rest = path.get(p.len()..).filter(|_| path[..p.len()].eq_ignore_ascii_case(p))?;
+            Some(rest.find('\\').map_or("", |i| &rest[i..]))
+        });
+        let unix = match (distro, chars.next(), chars.next(), chars.next()) {
+            (Some(rest), ..) => format!("/{}", rest.trim_start_matches('\\').replace('\\', "/")),
+            (None, Some(d), Some(':'), Some('\\')) if d.is_ascii_alphabetic() => {
+                format!("/mnt/{}/{}", d.to_ascii_lowercase(), chars.as_str().replace('\\', "/"))
+            }
+            _ => path.replace('\\', "/"),
+        };
+        if unix.contains(SPECIAL) || unix.contains('\\') {
+            out.push('\'');
+            out.push_str(&unix.replace('\'', r"'\''"));
+            out.push('\'');
+        } else {
+            out.push_str(&unix);
+        }
+    } else if path.contains(SPECIAL) && !path.contains('"') {
+        out.push('"');
+        out.push_str(&path);
+        out.push('"');
+    } else {
+        out.push_str(&path);
+    }
+    out.push(' ');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropped_paths() {
+        let p = |s: &str, k| dropped_path(Path::new(s), k);
+        assert_eq!(p(r"C:\Users\me\a.png", ShellKind::PowerShell), r"C:\Users\me\a.png ");
+        assert_eq!(
+            p(r"C:\Users\me\Capturas de pantalla\b 1.png", ShellKind::PowerShell),
+            r#""C:\Users\me\Capturas de pantalla\b 1.png" "#
+        );
+        assert_eq!(p(r"C:\x\Imágenes\c.txt", ShellKind::Other), r"C:\x\Imágenes\c.txt ");
+        assert_eq!(p(r"C:\Users\me\a.png", ShellKind::Wsl), "/mnt/c/Users/me/a.png ");
+        assert_eq!(p(r"D:\it's here\a.png", ShellKind::Wsl), r"'/mnt/d/it'\''s here/a.png' ");
+        assert_eq!(p(r"\\wsl.localhost\Ubuntu\home\me", ShellKind::Wsl), "/home/me ");
+        assert_eq!(p(r"\\wsl$\Ubuntu", ShellKind::Wsl), "/ ");
+    }
 
     fn strings(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
