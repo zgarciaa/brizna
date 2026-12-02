@@ -12,7 +12,7 @@ use crate::editor::Editor;
 use brizna_render::text::cols;
 use brizna_render::{Prim, Rect, Scene, UiMetrics};
 use brizna_term::SearchStatus;
-use brizna_theme::Theme;
+use brizna_theme::{Rgba, Theme};
 use std::fmt::Write;
 use std::time::Instant;
 
@@ -102,7 +102,7 @@ pub fn status_text(out: &mut String, s: SearchStatus, empty: bool) {
 }
 
 /// Advances `s` takes in UI text.
-fn width(s: &str) -> usize {
+pub fn width(s: &str) -> usize {
     s.chars().filter(|c| !c.is_control()).map(cols).sum()
 }
 
@@ -151,20 +151,48 @@ pub fn build(scene: &mut Scene, bar: &mut SearchBar, pane: Rect, theme: &Theme, 
     // The query, scrolled to keep the caret in view.
     let qx = rect.x + s(10.0);
     let room = ((sx - s(8.0) - qx) / adv).floor().max(1.0) as usize;
-    let text = bar.editor.text();
+    let field = Field { x: qx, y: ty, room, bg, placeholder: "Search", placeholder_color: theme.block_meta, focused };
+    query_line(scene, &bar.editor, &mut bar.scroll, &field, theme, um, scale);
+}
+
+/// Where and how `query_line` draws a one-line field.
+pub struct Field<'a> {
+    /// The top-left of the text, physical px.
+    pub x: f32,
+    pub y: f32,
+    /// Advances the text may take.
+    pub room: usize,
+    /// The field's background, under its selection.
+    pub bg: Rgba,
+    /// Shown while the text is empty.
+    pub placeholder: &'a str,
+    pub placeholder_color: Rgba,
+    /// The caret shows.
+    pub focused: bool,
+}
+
+/// Draws `editor`'s single line into `field`, scrolled to keep the caret in
+/// view (`scroll` is the first byte shown, kept between frames), with its
+/// selection and the caret.
+pub fn query_line(scene: &mut Scene, editor: &Editor, scroll: &mut usize, field: &Field, theme: &Theme, um: UiMetrics, scale: f64) {
+    let line = (scale as f32).round().max(1.0);
+    let adv = um.advance.max(1) as f32;
+    let (qx, ty, room) = (field.x, field.y, field.room.max(1));
+    let text = editor.text();
     if text.is_empty() {
-        let p = scene.text("Search", qx, ty, room as f32 * adv, theme.block_meta.0, false);
+        let p = scene.text(field.placeholder, qx, ty, room as f32 * adv, field.placeholder_color.0, false);
         scene.over.push(p);
     }
-    let cursor = bar.editor.cursor();
-    bar.scroll = bar.scroll.min(cursor);
-    while width(&text[bar.scroll..cursor]) >= room {
-        let next = text[bar.scroll..].chars().next().map_or(0, char::len_utf8);
-        bar.scroll += next.max(1);
+    let cursor = editor.cursor();
+    *scroll = (*scroll).min(cursor);
+    while width(&text[*scroll..cursor]) >= room {
+        let next = text[*scroll..].chars().next().map_or(0, char::len_utf8);
+        *scroll += next.max(1);
     }
-    let mut end = bar.scroll;
+    let start = *scroll;
+    let mut end = start;
     let mut used = 0;
-    for c in text[bar.scroll..].chars() {
+    for c in text[start..].chars() {
         let cw = if c.is_control() { 0 } else { cols(c) };
         if used + cw > room {
             break;
@@ -172,19 +200,19 @@ pub fn build(scene: &mut Scene, bar: &mut SearchBar, pane: Rect, theme: &Theme, 
         used += cw;
         end += c.len_utf8();
     }
-    let x_of = |byte: usize| qx + width(&text[bar.scroll..byte.clamp(bar.scroll, end)]) as f32 * adv;
-    if let Some(sel) = bar.editor.selection() {
+    let x_of = |byte: usize| qx + width(&text[start..byte.clamp(start, end)]) as f32 * adv;
+    if let Some(sel) = editor.selection() {
         let (a, b) = (x_of(sel.start), x_of(sel.end));
         if b > a {
             let r = Rect::new(a, ty, b - a, um.height as f32);
-            scene.over.push(Prim::Rect { rect: r, color: theme.selection.over(bg).0 });
+            scene.over.push(Prim::Rect { rect: r, color: theme.selection.over(field.bg).0 });
         }
     }
-    if end > bar.scroll {
-        let p = scene.text(&text[bar.scroll..end], qx, ty, used as f32 * adv, theme.foreground.0, false);
+    if end > start {
+        let p = scene.text(&text[start..end], qx, ty, used as f32 * adv, theme.foreground.0, false);
         scene.over.push(p);
     }
-    if focused {
+    if field.focused {
         let caret = Rect::new(x_of(cursor).round(), ty, line, um.height as f32);
         scene.over.push(Prim::Rect { rect: caret, color: theme.cursor.0 });
     }
