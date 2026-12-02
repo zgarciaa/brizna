@@ -86,14 +86,14 @@ pub struct Slot {
     pub baseline: u32,
 }
 
-/// The size factor that fits a glyph into `slot`: 1 when its advance and
-/// its `w`×`h` ink box fit, else the largest ratio by which one is over.
-pub fn fit_scale(advance: f32, w: u32, h: u32, slot: Slot) -> f32 {
+/// The size factor that fits a glyph's `w`×`h` ink box into `slot`: 1 when
+/// it fits, else the largest ratio by which a side is over. The advance
+/// does not count: symbol fonts (Segoe UI Symbol) give their glyphs wide
+/// side bearings, and fitting those shrank a triangle to a third of the
+/// cell.
+pub fn fit_scale(w: u32, h: u32, slot: Slot) -> f32 {
     let (sw, sh) = (slot.width as f32, slot.height as f32);
     let mut s = 1.0f32;
-    if advance > sw {
-        s = s.min(sw / advance);
-    }
     if w as f32 > sw {
         s = s.min(sw / w as f32);
     }
@@ -344,17 +344,22 @@ fn rasterize_fallback(
     }
     let mut size = px;
     let mut r = render(ctx, image, face, gid, size)?;
+    // The ink's middle at full size, in px above the baseline (doubled).
+    let middle2 = 2 * r.top - r.h as i32;
     // Hinting can round the smaller glyph up by a pixel: try again.
     for _ in 0..4 {
-        let advance = face.glyph_metrics(&[]).scale(size).advance_width(gid);
-        let s = fit_scale(advance, r.w, r.h, slot);
+        let s = fit_scale(r.w, r.h, slot);
         if s >= 1.0 {
             break;
         }
         size *= s * 0.98;
         r = render(ctx, image, face, gid, size)?;
     }
-    let (left, top) = place(r.w, r.h, r.top, slot);
+    // A glyph scaled down keeps its middle where it was, instead of
+    // shrinking toward the baseline (an arrow or a triangle would sit low
+    // next to the text).
+    let top = if size < px { (middle2 + r.h as i32 + 1).div_euclid(2) } else { r.top };
+    let (left, top) = place(r.w, r.h, top, slot);
     Some(Raster { left, top, ..r })
 }
 
@@ -450,21 +455,21 @@ mod tests {
             // A narrow glyph that fits is not scaled, and is centered on
             // the baseline.
             let ink = (w - 2, h / 2);
-            assert_eq!(fit_scale(w as f32, ink.0, ink.1, one), 1.0);
+            assert_eq!(fit_scale(ink.0, ink.1, one), 1.0);
             let at = place(ink.0, ink.1, ink.1 as i32, one);
             assert_eq!(at.1, ink.1 as i32, "moved off the baseline");
             assert_inside(ink.0, ink.1, at, one);
-            // A CJK glyph: an advance of 1.7 cells and an ink box of 1.5
-            // fit two cells unscaled, one only scaled down.
-            let (adv, ink_w, ink_h) = (1.7 * w as f32, w * 3 / 2, h * 3 / 4);
-            assert_eq!(fit_scale(adv, ink_w, ink_h, two), 1.0);
+            // A CJK glyph: an ink box of 1.5 cells fits two cells
+            // unscaled, one only scaled down.
+            let (ink_w, ink_h) = (w * 3 / 2, h * 3 / 4);
+            assert_eq!(fit_scale(ink_w, ink_h, two), 1.0);
             assert_inside(ink_w, ink_h, place(ink_w, ink_h, ink_h as i32 * 7 / 8, two), two);
-            let s = fit_scale(adv, ink_w, ink_h, one);
-            assert!((s - w as f32 / adv).abs() < 1e-6, "{s}");
+            let s = fit_scale(ink_w, ink_h, one);
+            assert!((s - w as f32 / ink_w as f32).abs() < 1e-6, "{s}");
             let (sw, sh) = ((ink_w as f32 * s) as u32, (ink_h as f32 * s) as u32);
             assert_inside(sw, sh, place(sw, sh, sh as i32, one), one);
             // Taller than the cell: scaled by the height.
-            let s = fit_scale(w as f32, w, h + h / 2, one);
+            let s = fit_scale(w, h + h / 2, one);
             assert!((s - h as f32 / (h + h / 2) as f32).abs() < 1e-6, "{s}");
             // A glyph that fits but sits too high or too low is moved
             // inside, never past the cell.
