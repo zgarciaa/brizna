@@ -129,9 +129,58 @@ pub struct Term {
     s: State,
 }
 
+/// The kitty keyboard protocol's flags stack of one screen
+/// (https://sw.kovidgoyal.net/kitty/keyboard-protocol/), as Ghostty keeps
+/// it: a ring of 8 entries; `stack[idx]` holds the current flags and
+/// entry 0 the flags before any push.
+#[derive(Clone, Copy, Default)]
+struct KittyFlags {
+    stack: [u8; 8],
+    idx: u8,
+}
+
+impl KittyFlags {
+    /// The five flags the protocol defines.
+    const MASK: u8 = 0b1_1111;
+
+    fn current(&self) -> u8 {
+        self.stack[self.idx as usize]
+    }
+
+    /// `CSI > flags u`; past 8 entries the oldest is dropped.
+    fn push(&mut self, flags: u8) {
+        self.idx = (self.idx + 1) % self.stack.len() as u8;
+        self.stack[self.idx as usize] = flags & Self::MASK;
+    }
+
+    /// `CSI < n u`; popping every entry resets the flags to 0.
+    fn pop(&mut self, n: usize) {
+        if n >= self.idx as usize {
+            *self = Self::default();
+            return;
+        }
+        for _ in 0..n {
+            self.stack[self.idx as usize] = 0;
+            self.idx -= 1;
+        }
+    }
+
+    /// `CSI = flags ; mode u`: 1 sets the flags, 2 adds them, 3 removes them.
+    fn set(&mut self, flags: u8, mode: usize) {
+        let (cur, flags) = (self.current(), flags & Self::MASK);
+        self.stack[self.idx as usize] = match mode {
+            2 => cur | flags,
+            3 => cur & !flags,
+            _ => flags,
+        };
+    }
+}
+
 struct State {
     screens: [Screen; 2],
     alt: bool,
+    /// Kitty keyboard flags of the primary and the alternate screen.
+    kitty: [KittyFlags; 2],
     scrollback: Scrollback,
     cursor: Cursor,
     saved: [Option<SavedCursor>; 2],
@@ -206,6 +255,7 @@ impl Term {
                 bottom: lines - 1,
                 tabs: default_tabs(cols),
                 modes: Modes::default(),
+                kitty: [KittyFlags::default(); 2],
                 cursor_style: CursorStyle::Default,
                 charset: Charset::Ascii,
                 last_char: None,
@@ -252,6 +302,15 @@ impl Term {
 
     pub fn modes(&self) -> &Modes {
         &self.s.modes
+    }
+
+    /// The kitty keyboard protocol flags the app set on the current
+    /// screen (`CSI > flags u` and the rest); 0 when it set none. Only
+    /// tracked: keys are not encoded with the protocol, and its query
+    /// (`CSI ? u`) is not answered, so apps keep the legacy encoding. An
+    /// app that sets them wants keys told apart, Shift+Enter from Enter.
+    pub fn keyboard_flags(&self) -> u8 {
+        self.s.kitty[self.s.alt as usize].current()
     }
 
     pub fn styles(&self) -> &StyleTable {
@@ -822,6 +881,10 @@ impl State {
         }
         self.drop_selection();
         self.alt = true;
+        // A fresh alternate screen starts with no keyboard flags, so an app
+        // that died there without popping them does not hand them to the
+        // next one (Claude Code pushes its flags after `?1049h`).
+        self.kitty[1] = KittyFlags::default();
         if clear {
             self.screens[1].clear_all(Cell::EMPTY);
         }
@@ -860,6 +923,7 @@ impl State {
         self.bottom = lines - 1;
         self.tabs = default_tabs(cols);
         self.modes = Modes::default();
+        self.kitty = [KittyFlags::default(); 2];
         self.cursor_style = CursorStyle::Default;
         self.charset = Charset::Ascii;
         self.display_offset = 0;
@@ -1305,6 +1369,11 @@ impl Perform for State {
             }
             's' if plain => self.save_cursor(),
             'u' if plain => self.restore_cursor(),
+            // Kitty keyboard protocol: push, pop and set the flags. The
+            // query (`CSI ? u`) goes unanswered (see `Term::keyboard_flags`).
+            'u' if intermediates == b">" => self.kitty[self.alt as usize].push(arg(0, 0).min(255) as u8),
+            'u' if intermediates == b"<" => self.kitty[self.alt as usize].pop(arg(0, 1)),
+            'u' if intermediates == b"=" => self.kitty[self.alt as usize].set(arg(0, 0).min(255) as u8, arg(1, 1)),
             'q' if intermediates == b" " => {
                 self.cursor_style = match arg(0, 0) {
                     0 => CursorStyle::Default,
@@ -1448,6 +1517,48 @@ mod tests {
         assert!(!t.modes().win32_input);
         t.advance(b"\x1b[?9001h\x1bc");
         assert!(!t.modes().win32_input);
+    }
+
+    #[test]
+    fn kitty_keyboard_flags() {
+        let mut t = Term::new(10, 3, 100);
+        assert_eq!(t.keyboard_flags(), 0);
+        // What Claude Code sends: pop, push 5, on each screen.
+        t.advance(b"\x1b[<u\x1b[>5u");
+        assert_eq!(t.keyboard_flags(), 5);
+        t.advance(b"\x1b[?1049h");
+        assert_eq!(t.keyboard_flags(), 0, "the alternate screen has its own stack");
+        t.advance(b"\x1b[<u\x1b[>5u\x1b[?u");
+        assert_eq!(t.keyboard_flags(), 5);
+        let mut out = Vec::new();
+        t.take_responses(&mut out);
+        assert!(out.is_empty(), "the query is not answered");
+        t.advance(b"\x1b[<u\x1b[?1049l");
+        assert_eq!(t.keyboard_flags(), 5, "the primary screen's flags are kept");
+        t.advance(b"\x1b[<u");
+        assert_eq!(t.keyboard_flags(), 0);
+        // Push and pop nest; pop's default is 1; popping too many resets.
+        t.advance(b"\x1b[>1u\x1b[>3u");
+        assert_eq!(t.keyboard_flags(), 3);
+        t.advance(b"\x1b[<u");
+        assert_eq!(t.keyboard_flags(), 1);
+        t.advance(b"\x1b[<9u");
+        assert_eq!(t.keyboard_flags(), 0);
+        // Set: replace (default), add, remove; only the 5 defined flags.
+        t.advance(b"\x1b[=255u");
+        assert_eq!(t.keyboard_flags(), 31);
+        t.advance(b"\x1b[=1u\x1b[=4;2u");
+        assert_eq!(t.keyboard_flags(), 5);
+        t.advance(b"\x1b[=1;3u");
+        assert_eq!(t.keyboard_flags(), 4);
+        // A flag left on the alternate screen does not reach the next app.
+        t.advance(b"\x1b[?1049h\x1b[>1u\x1b[?1049l\x1b[?1049h");
+        assert_eq!(t.keyboard_flags(), 0);
+        // RIS clears both screens; plain CSI u still restores the cursor.
+        t.advance(b"\x1b[>1u\x1bc");
+        assert_eq!(t.keyboard_flags(), 0);
+        t.advance(b"ab\x1b[s\x1b[1;5H\x1b[u");
+        assert_eq!(t.cursor(), Some((0, 2)));
     }
 
     #[test]
