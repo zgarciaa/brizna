@@ -219,6 +219,25 @@ fn search(s: &mut String) {
     s.push_str("\x1b]0;bench:search error\x07");
 }
 
+/// The shell of `screenshot --sample palette`: a split of build output
+/// and a prompt, then the title `bench:palette pane`, which opens the
+/// command palette filtered by "pane" (matches at word starts and
+/// scattered, keys at the right, the selected row).
+pub fn palette_sample() -> Result<(), String> {
+    print_sample(palette)
+}
+
+fn palette(s: &mut String) {
+    use std::fmt::Write;
+    s.push_str("\x1b[H\x1b[2J");
+    for n in 0..14 {
+        let _ = write!(s, "\x1b[1;32m   Compiling\x1b[0m crate-{n:02} v0.{}.{}\r\n", n % 7, n % 13);
+    }
+    s.push_str("\x1b[1;32m    Finished\x1b[0m `release` profile [optimized] target(s) in 41.2s\r\n");
+    s.push_str("\x1b[34mPS C:\\src\\brizna>\x1b[0m ");
+    s.push_str("\x1b]0;bench:palette pane\x07");
+}
+
 fn print_sample(f: fn(&mut String)) -> Result<(), String> {
     let mut out = open_console().map_err(|e| format!("open CONOUT$: {e}"))?;
     let mut s = String::with_capacity(16 * 1024);
@@ -477,7 +496,10 @@ pub fn screenshot(args: &[String]) -> Result<bool, String> {
                     shot.dock = true;
                 }
                 Some("search") => (shot.shell, shot.prefix, shot.ready) = ("search-sample", "search-", "bench op=search "),
-                _ => return Err("--sample needs themes, glyphs, ui, editor, blocks or search".into()),
+                Some("palette") => {
+                    (shot.shell, shot.prefix, shot.ready) = ("palette-sample", "palette-", "bench op=palette ");
+                }
+                _ => return Err("--sample needs themes, glyphs, ui, editor, blocks, search or palette".into()),
             },
             "--fallback" => shot.fallback = it.next().ok_or("--fallback needs a font family")?.clone(),
             "--line-height" => {

@@ -36,7 +36,8 @@
 //!   `bench:prompt-prev` / `prompt-next` walk every prompt with the
 //!   Ctrl+Shift+Up / Down jumps.
 //! - `search`: 100k lines, then `bench:search`, `bench:search-next` and
-//!   `bench:search-close`, then `bench:palette` and `bench:palette-close`.
+//!   `bench:search-close`, then `bench:palette` (its filter typed a char
+//!   at a time) and `bench:palette-close`.
 //!   Esc leaves the view on the last match, in cold pages, whose decode
 //!   cache is the view's and not the search's: `bench:scroll-end` takes
 //!   the view back to the bottom before the closed sample.
@@ -178,12 +179,12 @@ tasks:
       history: 10000 entries loaded as by the first Up (< 1 MB, < 20 ms),
       nothing read before it, and dropped when every window is minimized.
       Ops a later milestone answers are reported as skipped.
-  screenshot [--theme dark|light] [--sample themes|glyphs|ui|editor|blocks|search]
+  screenshot [--theme dark|light] [--sample themes|glyphs|ui|editor|blocks|search|palette]
              [--line-height <x>] [--fallback <family>] [--no-build]
              [--exe <path>]
       Capture a sample in each theme (default: both, switched live through
       config.toml, plus a switch while minimized) into
-      target\\screenshots\\[glyphs-|ui-|editor-|blocks-|search-]<theme>[-lh<x>]-<scale>.bmp.
+      target\\screenshots\\[glyphs-|ui-|editor-|blocks-|search-|palette-]<theme>[-lh<x>]-<scale>.bmp.
   chrome-check [--theme dark|light] [--no-build] [--exe <path>] [--verbose]
       Drive the title bar with three tabs (hit tests, hover with the real
       cursor, the inactive state, clicks on tabs, the new-tab button, a ✕,
@@ -199,7 +200,7 @@ tasks:
       minimize, and Alt+F4, Ctrl+Shift+W and the close button closing only
       that window. Moves the mouse: leave the machine alone while it runs.
   theme-sample, glyph-sample, ui-sample, editor-sample, blocks-sample,
-  search-sample
+  search-sample, palette-sample
       Internal: the shells used by screenshot.
   emit-corpus <dir> <lines>
       Internal: the shell used by the scrollback scenario.
@@ -1822,6 +1823,10 @@ fn bench_search(o: &Opts) -> Result<bool, String> {
     bench_step(&mut t, &mut cmds, "scroll-end")?;
     let closed = sample_stable(t.pid, Duration::from_secs(30));
 
+    // Typed one char at a time, as from the keyboard: each a filter frame.
+    for n in 1..PALETTE_FILTER.len() {
+        bench_try(&mut t, &mut cmds, "palette", &PALETTE_FILTER[..n], SKIP_AFTER)?;
+    }
     let palette = bench_try(&mut t, &mut cmds, "palette", PALETTE_FILTER, SKIP_AFTER)?;
     let palette_open = palette.as_ref().map(|_| sample_stable(t.pid, Duration::from_secs(30)));
     let palette_close = bench_try(&mut t, &mut cmds, "palette-close", "", SKIP_AFTER)?;
@@ -2117,6 +2122,7 @@ fn main() -> ExitCode {
         Some("editor-sample") => screenshot::editor_sample().map(|()| true),
         Some("blocks-sample") => screenshot::blocks_sample().map(|()| true),
         Some("search-sample") => screenshot::search_sample().map(|()| true),
+        Some("palette-sample") => screenshot::palette_sample().map(|()| true),
         _ => {
             eprint!("{USAGE}");
             return ExitCode::from(2);
