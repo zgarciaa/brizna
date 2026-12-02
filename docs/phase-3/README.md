@@ -46,7 +46,7 @@ once done, its results.
 | 7 | [Input editor](m07-input-editor.md) | Done 2026-11-30 |
 | 8 | [Command history](m08-history.md) | Done 2026-12-01 |
 | 9 | [Scrollback search](m09-search.md) | Done 2026-12-01 |
-| 10 | [Command palette](m10-command-palette.md) | Proposed |
+| 10 | [Command palette](m10-command-palette.md) | Done 2026-12-02 |
 | 11 | [Hyperlinks](m11-hyperlinks.md) | Proposed |
 | 12 | [Gate round](m12-gate.md) | Proposed |
 
