@@ -16,6 +16,7 @@ mod history;
 mod input;
 mod keymap;
 mod mouse;
+mod palette;
 mod panes;
 mod scrollbar;
 mod search;

@@ -41,6 +41,87 @@ pub enum Action {
     /// Ctrl+Shift+F: the scrollback search bar (not on the alternate
     /// screen: there the key goes to the app).
     Search,
+    /// Ctrl+Shift+P: the command palette (closes it when open).
+    Palette,
+}
+
+/// The keys of `a` as the palette shows them. The `labels_round_trip` test
+/// reads each label back through `action`, so they cannot drift from it.
+pub fn keys(a: Action) -> Option<&'static str> {
+    const TABS: [&str; 8] = ["Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+4", "Ctrl+5", "Ctrl+6", "Ctrl+7", "Ctrl+8"];
+    Some(match a {
+        Action::NewTab => "Ctrl+Shift+T",
+        Action::ClosePane => "Ctrl+Shift+W",
+        Action::NextTab => "Ctrl+Tab",
+        Action::PrevTab => "Ctrl+Shift+Tab",
+        Action::GoToTab(i) => TABS.get(i)?,
+        Action::LastTab => "Ctrl+9",
+        Action::CancelDrag => "Esc",
+        Action::SplitRight => "Ctrl+Shift+D",
+        Action::SplitDown => "Ctrl+Shift+E",
+        Action::FocusPane(Toward::Left) => "Ctrl+Alt+Left",
+        Action::FocusPane(Toward::Right) => "Ctrl+Alt+Right",
+        Action::FocusPane(Toward::Up) => "Ctrl+Alt+Up",
+        Action::FocusPane(Toward::Down) => "Ctrl+Alt+Down",
+        Action::NewWindow => "Ctrl+Shift+N",
+        Action::PrevPrompt => "Ctrl+Shift+Up",
+        Action::NextPrompt => "Ctrl+Shift+Down",
+        Action::Search => "Ctrl+Shift+F",
+        Action::Palette => "Ctrl+Shift+P",
+    })
+}
+
+/// Every action, for the tests that walk the enum (`keys`, the palette's
+/// table). A new variant fails to compile in `_every_variant` until it is
+/// added here.
+#[cfg(test)]
+pub const ALL: [Action; 25] = [
+    Action::NewTab,
+    Action::ClosePane,
+    Action::NextTab,
+    Action::PrevTab,
+    Action::GoToTab(0),
+    Action::GoToTab(1),
+    Action::GoToTab(2),
+    Action::GoToTab(3),
+    Action::GoToTab(4),
+    Action::GoToTab(5),
+    Action::GoToTab(6),
+    Action::GoToTab(7),
+    Action::LastTab,
+    Action::CancelDrag,
+    Action::SplitRight,
+    Action::SplitDown,
+    Action::FocusPane(Toward::Left),
+    Action::FocusPane(Toward::Right),
+    Action::FocusPane(Toward::Up),
+    Action::FocusPane(Toward::Down),
+    Action::NewWindow,
+    Action::PrevPrompt,
+    Action::NextPrompt,
+    Action::Search,
+    Action::Palette,
+];
+
+#[cfg(test)]
+fn _every_variant(a: Action) {
+    match a {
+        Action::NewTab
+        | Action::ClosePane
+        | Action::NextTab
+        | Action::PrevTab
+        | Action::GoToTab(_)
+        | Action::LastTab
+        | Action::CancelDrag
+        | Action::SplitRight
+        | Action::SplitDown
+        | Action::FocusPane(_)
+        | Action::NewWindow
+        | Action::PrevPrompt
+        | Action::NextPrompt
+        | Action::Search
+        | Action::Palette => {}
+    }
 }
 
 /// The action of a key press. `dragging`: a tab drag is active, so Esc
@@ -83,6 +164,9 @@ pub fn action(logical: &Key, physical: PhysicalKey, mods: Mods, dragging: bool) 
             }
             if s.eq_ignore_ascii_case("f") {
                 return Some(Action::Search);
+            }
+            if s.eq_ignore_ascii_case("p") {
+                return Some(Action::Palette);
             }
         }
         _ => {}
@@ -144,6 +228,7 @@ mod tests {
             (ch("n"), code(KeyCode::KeyN), CTRL_SHIFT, Action::NewWindow),
             (ch("F"), code(KeyCode::KeyF), CTRL_SHIFT, Action::Search),
             (ch("f"), code(KeyCode::KeyF), CTRL_SHIFT, Action::Search),
+            (ch("P"), code(KeyCode::KeyP), CTRL_SHIFT, Action::Palette),
             (arrow(NamedKey::ArrowLeft), code(KeyCode::ArrowLeft), CTRL_ALT, Action::FocusPane(Toward::Left)),
             (arrow(NamedKey::ArrowRight), code(KeyCode::ArrowRight), CTRL_ALT, Action::FocusPane(Toward::Right)),
             (arrow(NamedKey::ArrowUp), code(KeyCode::ArrowUp), CTRL_ALT, Action::FocusPane(Toward::Up)),
@@ -214,6 +299,66 @@ mod tests {
         for (logical, physical, mods) in none {
             assert_eq!(action(&logical, physical, mods, false), None, "{logical:?} {mods:?}");
         }
+    }
+
+    /// A label from `keys` as a key press: its modifiers and its key.
+    fn press(label: &str) -> (Key, PhysicalKey, Mods) {
+        let mut mods = Mods::default();
+        let mut parts = label.split('+').peekable();
+        let mut last = "";
+        while let Some(p) = parts.next() {
+            if parts.peek().is_none() {
+                last = p;
+                break;
+            }
+            match p {
+                "Ctrl" => mods.ctrl = true,
+                "Shift" => mods.shift = true,
+                "Alt" => mods.alt = true,
+                other => panic!("unknown modifier {other} in {label}"),
+            }
+        }
+        let named = |k, c| (Key::Named(k), code(c));
+        let (key, physical) = match last {
+            "Tab" => named(NamedKey::Tab, KeyCode::Tab),
+            "Esc" => named(NamedKey::Escape, KeyCode::Escape),
+            "Left" => named(NamedKey::ArrowLeft, KeyCode::ArrowLeft),
+            "Right" => named(NamedKey::ArrowRight, KeyCode::ArrowRight),
+            "Up" => named(NamedKey::ArrowUp, KeyCode::ArrowUp),
+            "Down" => named(NamedKey::ArrowDown, KeyCode::ArrowDown),
+            d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() => {
+                let codes = [
+                    KeyCode::Digit0,
+                    KeyCode::Digit1,
+                    KeyCode::Digit2,
+                    KeyCode::Digit3,
+                    KeyCode::Digit4,
+                    KeyCode::Digit5,
+                    KeyCode::Digit6,
+                    KeyCode::Digit7,
+                    KeyCode::Digit8,
+                    KeyCode::Digit9,
+                ];
+                (ch(d), code(codes[(d.as_bytes()[0] - b'0') as usize]))
+            }
+            l if l.len() == 1 && l.as_bytes()[0].is_ascii_uppercase() => {
+                // The physical key does not matter for letters.
+                (ch(&l.to_ascii_lowercase()), code(KeyCode::KeyA))
+            }
+            other => panic!("unknown key {other} in {label}"),
+        };
+        (key, physical, mods)
+    }
+
+    #[test]
+    fn labels_round_trip() {
+        for a in ALL {
+            let label = keys(a).unwrap_or_else(|| panic!("{a:?} has no keys"));
+            let (key, physical, mods) = press(label);
+            let dragging = a == Action::CancelDrag;
+            assert_eq!(action(&key, physical, mods, dragging), Some(a), "{label}");
+        }
+        assert_eq!(keys(Action::GoToTab(8)), None);
     }
 
     #[test]

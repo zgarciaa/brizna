@@ -17,6 +17,7 @@ use crate::keymap::{self, Action as KeyAction};
 use crate::mouse::{self, Action, Button};
 use crate::panes::{self, Dir, Metrics, NodeIdx};
 use crate::scrollbar::{self, ScrollInfo};
+use crate::palette::{self, Palette, PaletteAction};
 use crate::search::{self, SearchBar};
 use crate::dock;
 use crate::editor::{self, Multiline};
@@ -84,8 +85,8 @@ pub enum UserEvent {
 /// `mem-bench` and `chrome-check` operations, from `bench:<op>[#<n>][ <args>]`
 /// titles (`BRIZNA_BENCH` only). Queued while a frame or a tick takes a
 /// pane's outbox and run after it, since they change the tab list. Ops
-/// nobody answers yet (`palette`, ...: Phase 3) are not parsed and get no
-/// ack; `mem-bench` reports them as skipped.
+/// nobody answers are not parsed and get no ack; `mem-bench` reports them
+/// as skipped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BenchOp {
     TabNew,
@@ -111,6 +112,8 @@ enum BenchOp {
     Search,
     SearchNext,
     SearchClose,
+    Palette,
+    PaletteClose,
 }
 
 impl BenchOp {
@@ -144,6 +147,8 @@ impl BenchOp {
             "search" => Self::Search,
             "search-next" => Self::SearchNext,
             "search-close" => Self::SearchClose,
+            "palette" => Self::Palette,
+            "palette-close" => Self::PaletteClose,
             _ => return None,
         })
     }
@@ -173,6 +178,8 @@ impl BenchOp {
             Self::Search => "search",
             Self::SearchNext => "search-next",
             Self::SearchClose => "search-close",
+            Self::Palette => "palette",
+            Self::PaletteClose => "palette-close",
         }
     }
 }
@@ -253,6 +260,10 @@ struct WindowState {
     /// The close button, Alt+F4 or its last tab closing: the window goes at
     /// the next `about_to_wait`, and handles nothing until then.
     closing: bool,
+    /// The command palette, while it is open.
+    palette: Option<Box<Palette>>,
+    /// The palette took a press of this button: its release goes nowhere.
+    palette_press: Option<MouseButton>,
 }
 
 impl WindowState {
@@ -814,6 +825,9 @@ pub struct App {
     /// Commands submitted in the editors, shared by every pane; loaded on
     /// the first Up.
     history: History,
+    /// The palette's theme for this run, over the config's until the
+    /// config's theme changes.
+    theme_override: Option<ThemeChoice>,
 }
 
 /// The focused pane of window `w`, if its editor is active: how a
@@ -824,6 +838,7 @@ fn editor_target(windows: &mut [WindowState], enabled: bool, w: usize) -> Option
     let win = &mut windows[w];
     let t = win.active;
     let pane = win.tabs[t].focused_mut();
+    let enabled = enabled != pane.editor_flip;
     let (mode, prompt, grid_sel) = {
         let term = pane.session.term.lock();
         dock::active_prompt(&term, enabled, pane.dock.parked)?;
@@ -1101,6 +1116,8 @@ impl App {
             shown: false,
             frames: 0,
             closing: false,
+            palette: None,
+            palette_press: None,
         });
         let w = self.windows.len() - 1;
         self.draw(w);
@@ -1205,7 +1222,7 @@ impl App {
                 }
                 pane.scroll = scroll;
                 let cursor = self.cfg.cursor.shape;
-                let enabled = self.cfg.editor.enabled;
+                let enabled = self.cfg.editor.enabled != pane.editor_flip;
                 // The visible block cards; a pinned header that comes, goes
                 // or changes gives the top row back to the terminal first.
                 pane.view = blocks::collect(&term, pane.block_sel, &mut pane.cards);
@@ -1287,13 +1304,15 @@ impl App {
             }
         }
         // The splits: dividers (the dragged one in the accent) and a dim
-        // over every pane but the focused one.
+        // over every pane but the focused one; with the palette open, over
+        // every pane (once).
         for d in &tab.dividers {
             let color = if win.mouse.divider == Some(d.node) { theme.accent } else { theme.divider };
             win.scene.over.push(Prim::Rect { rect: d.rect, color: color.0 });
         }
-        if tab.panes.len() > 1 {
-            for p in tab.panes.iter().filter(|p| p.id != tab.focus) {
+        let palette_open = win.palette.is_some();
+        if tab.panes.len() > 1 || palette_open {
+            for p in tab.panes.iter().filter(|p| palette_open || p.id != tab.focus) {
                 win.scene.over.push(Prim::Rect { rect: p.frame.rect, color: theme.pane_dim.0 });
             }
         }
@@ -1315,9 +1334,15 @@ impl App {
         let focus = win.tabs[t].focus;
         for p in &mut win.tabs[t].panes {
             if let Some(bar) = p.search.as_deref_mut() {
-                let focused = win.focused && p.id == focus;
+                let focused = win.focused && p.id == focus && !palette_open;
                 search::build(&mut win.scene, bar, p.frame.rect, theme, win.ui, win.scale, focused);
             }
+        }
+        // The palette, over everything.
+        if let Some(p) = win.palette.as_deref_mut() {
+            let size = win.window.inner_size();
+            let area = Rect::new(0.0, 0.0, size.width as f32, size.height as f32);
+            palette::build(&mut win.scene, p, area, theme, win.ui, win.scale, win.focused);
         }
         if win.ui_sample {
             let (m, um) = (win.cell, win.ui);
@@ -1675,6 +1700,8 @@ impl App {
         let theme = new.theme != old.theme;
         self.cfg = new;
         if theme {
+            // A theme saved in the config wins over the palette's.
+            self.theme_override = None;
             self.apply_theme();
         }
         if scrollback {
@@ -1715,7 +1742,7 @@ impl App {
     /// hidden tabs and minimized windows are marked when shown. A no-op when
     /// the theme did not change.
     fn apply_theme(&mut self) {
-        let theme = resolve_theme(self.cfg.theme);
+        let theme = resolve_theme(self.theme_choice());
         // Compared by name: each use of a `const` may be a different address.
         if theme.name == self.theme.name {
             return;
@@ -2057,7 +2084,174 @@ impl App {
             KeyAction::Search => {
                 self.open_search(w);
             }
+            KeyAction::Palette => {
+                if self.windows[w].palette.is_some() {
+                    self.close_palette(w);
+                } else {
+                    self.open_palette(w);
+                }
+            }
         }
+    }
+
+    /// The theme the app shows: the palette's for this run, else the
+    /// config's.
+    fn theme_choice(&self) -> ThemeChoice {
+        self.theme_override.unwrap_or(self.cfg.theme)
+    }
+
+    /// Ctrl+Shift+P in window `w`: the palette opens with an empty query.
+    fn open_palette(&mut self, w: usize) {
+        let win = &mut self.windows[w];
+        if win.palette.is_none() {
+            win.palette = Some(Palette::new());
+            palette::reserve(&mut win.scene);
+        }
+        win.window.request_redraw();
+    }
+
+    /// Esc, a click outside or a run: the palette closes and its state is
+    /// freed.
+    fn close_palette(&mut self, w: usize) {
+        let win = &mut self.windows[w];
+        if win.palette.take().is_some() {
+            win.window.request_redraw();
+        }
+    }
+
+    /// Runs the palette's selected item in window `w` after closing it.
+    fn run_palette(&mut self, w: usize) {
+        let Some(action) = self.windows[w].palette.as_ref().and_then(|p| p.chosen()) else { return };
+        self.close_palette(w);
+        self.palette_action(w, action);
+    }
+
+    /// What a palette item does, in window `w`.
+    fn palette_action(&mut self, w: usize, action: PaletteAction) {
+        match action {
+            PaletteAction::Key(a) => self.key_action(w, a),
+            PaletteAction::Theme(choice) => {
+                self.theme_override = Some(choice);
+                self.apply_theme();
+            }
+            PaletteAction::ToggleEditor => {
+                let win = &mut self.windows[w];
+                let pane = win.tabs[win.active].focused_mut();
+                pane.editor_flip = !pane.editor_flip;
+                pane.session.term.lock().mark_all_dirty();
+                win.window.request_redraw();
+            }
+            PaletteAction::CopyLastCommand | PaletteAction::CopyLastOutput => {
+                self.copy_last(w, action == PaletteAction::CopyLastOutput);
+            }
+            PaletteAction::OpenConfig | PaletteAction::OpenConfigFolder => {
+                if let Err(e) = palette::open_config(action == PaletteAction::OpenConfigFolder) {
+                    eprintln!("config: {e}");
+                }
+            }
+        }
+    }
+
+    /// A key for window `w`'s palette, if it is open: it takes every key,
+    /// releases too, so nothing reaches the shell under it.
+    fn palette_key(&mut self, w: usize, event: &KeyEvent, mods: Mods) -> bool {
+        let hwnd = self.windows[w].hwnd;
+        let win = &mut self.windows[w];
+        let Some(p) = win.palette.as_deref_mut() else { return false };
+        let key = &event.logical_key;
+        if event.state != ElementState::Pressed || is_modifier(key) {
+            return true;
+        }
+        let (shift, ctrl, alt) = (mods.shift, mods.ctrl, mods.alt);
+        let ch = |c: &str| matches!(key, Key::Character(s) if s.eq_ignore_ascii_case(c));
+        match key {
+            Key::Named(NamedKey::Escape) => {
+                self.close_palette(w);
+                self.swallow = Some(event.physical_key);
+                return true;
+            }
+            _ if ctrl && shift && !alt && ch("p") => {
+                self.close_palette(w);
+                self.swallow = Some(event.physical_key);
+                return true;
+            }
+            Key::Named(NamedKey::Enter) if !alt => {
+                self.swallow = Some(event.physical_key);
+                self.run_palette(w);
+                return true;
+            }
+            Key::Named(NamedKey::ArrowUp) if !alt => p.move_by(-1, false),
+            Key::Named(NamedKey::ArrowDown) if !alt => p.move_by(1, false),
+            _ if ctrl && !shift && !alt && ch("p") => p.move_by(-1, false),
+            _ if ctrl && !shift && !alt && ch("n") => p.move_by(1, false),
+            Key::Named(NamedKey::PageUp) if !alt => p.move_by(-1, true),
+            Key::Named(NamedKey::PageDown) if !alt => p.move_by(1, true),
+            Key::Named(NamedKey::ArrowLeft) if !alt => p.editor.left(ctrl, shift),
+            Key::Named(NamedKey::ArrowRight) if !alt => p.editor.right(ctrl, shift),
+            Key::Named(NamedKey::Home) if !alt => p.editor.home(true, shift),
+            Key::Named(NamedKey::End) if !alt => p.editor.end(true, shift),
+            Key::Named(NamedKey::Backspace) if !alt => p.editor.backspace(ctrl),
+            Key::Named(NamedKey::Delete) if !alt => p.editor.delete(ctrl),
+            _ if ctrl && !alt && ch("a") => p.editor.select_all(),
+            _ if ctrl && !alt && ch("z") => {
+                if shift {
+                    p.editor.redo();
+                } else {
+                    p.editor.undo();
+                }
+            }
+            _ if ctrl && !alt && ch("y") => {
+                p.editor.redo();
+            }
+            _ if ctrl && !alt && ch("v") => {
+                if let Some(text) = clipboard::get_text(hwnd) {
+                    p.editor.insert(&search::one_line(&text));
+                }
+            }
+            _ if ctrl && !alt && ch("c") => {
+                if let Some(text) = p.editor.selected_text()
+                    && let Err(err) = clipboard::set_text(hwnd, text)
+                {
+                    eprintln!("copy: {err}");
+                }
+            }
+            // Other Ctrl and Alt keys do nothing here (AltGr types).
+            Key::Named(_) | Key::Character(_) if (ctrl || alt) && !(ctrl && alt) => {}
+            _ => {
+                if let Some(t) = event.text.as_deref().filter(|t| !t.is_empty() && !t.chars().any(char::is_control)) {
+                    p.editor.type_text(t);
+                }
+            }
+        }
+        p.refilter();
+        win.window.request_redraw();
+        true
+    }
+
+    /// A button in window `w` while its palette is open: a left press on a
+    /// row runs it, a press outside the panel closes it, and the press and
+    /// its release go nowhere else. `false` without a palette.
+    fn palette_button(&mut self, w: usize, state: ElementState, button: MouseButton) -> bool {
+        let win = &mut self.windows[w];
+        if state == ElementState::Released {
+            if win.palette_press == Some(button) {
+                win.palette_press = None;
+                return true;
+            }
+            return false;
+        }
+        let Some(p) = win.palette.as_deref_mut() else { return false };
+        let (x, y) = (win.mouse.pos.x as f32, win.mouse.pos.y as f32);
+        win.palette_press = Some(button);
+        if !p.contains(x, y) {
+            self.close_palette(w);
+        } else if button == MouseButton::Left
+            && let Some(i) = p.row_at(x, y)
+        {
+            p.select(i);
+            self.run_palette(w);
+        }
+        true
     }
 
     /// Ctrl+Shift+F in window `w`: opens the focused pane's search bar
@@ -2518,6 +2712,26 @@ impl App {
                 eprintln!("bench op=search-close pane={} heap={heap}", pane.id.0);
                 return;
             }
+            // The palette with this filter; acked with the matches and the
+            // heap it holds.
+            BenchOp::Palette => {
+                self.open_palette(w);
+                let win = &mut self.windows[w];
+                let (matches, heap) = win.palette.as_deref_mut().map_or((0, 0), |p| {
+                    p.editor.reset();
+                    p.editor.type_text(args);
+                    p.refilter();
+                    (p.len(), p.heap_bytes())
+                });
+                eprintln!("bench op=palette window={} matches={matches} heap={heap}", win.num);
+                return;
+            }
+            BenchOp::PaletteClose => {
+                self.close_palette(w);
+                let win = &self.windows[w];
+                eprintln!("bench op=palette-close window={} open={}", win.num, u8::from(win.palette.is_some()));
+                return;
+            }
             BenchOp::WindowNew => {
                 self.open_requests.push((true, None));
                 return;
@@ -2715,6 +2929,12 @@ impl App {
             }
             Ime::Commit(text) => {
                 let win = &mut self.windows[w];
+                if let Some(p) = win.palette.as_deref_mut() {
+                    p.editor.type_text(&text);
+                    p.refilter();
+                    win.window.request_redraw();
+                    return;
+                }
                 let t = win.active;
                 if let Some(bar) = win.tabs[t].focused_mut().search.as_deref_mut() {
                     bar.editor.type_text(&text);
@@ -2789,6 +3009,10 @@ impl App {
         // The app's own keys, before any encoding (win32-input-mode too).
         if !pressed && self.swallow == Some(event.physical_key) {
             self.swallow = None;
+            return;
+        }
+        // The palette, while it is open, takes every key.
+        if self.palette_key(w, event, mods) {
             return;
         }
         let dragging = self.windows[w].mouse.tab_drag.is_some_and(|d| d.active);
@@ -3231,6 +3455,10 @@ impl App {
             }
             return;
         }
+        if !m.dragging() && self.palette_button(w, state, button) {
+            return;
+        }
+        let m = &self.windows[w].mouse;
         if (state, button) == (ElementState::Pressed, MouseButton::Left) && !m.dragging() && self.search_click(w) {
             return;
         }
@@ -3476,6 +3704,20 @@ impl App {
 
     fn on_wheel(&mut self, w: usize, delta: MouseScrollDelta) {
         let win = &mut self.windows[w];
+        // The palette's list scrolls; nothing under it does.
+        if let Some(p) = win.palette.as_deref_mut() {
+            win.mouse.wheel += match delta {
+                MouseScrollDelta::LineDelta(_, y) => y as f64,
+                MouseScrollDelta::PixelDelta(d) => d.y / win.cell.height as f64,
+            };
+            let rows = win.mouse.wheel.trunc();
+            win.mouse.wheel -= rows;
+            if rows != 0.0 {
+                p.scroll_by(rows as isize);
+                win.window.request_redraw();
+            }
+            return;
+        }
         // Over the bar the wheel scrolls the strip (nothing when it fits).
         // Its gaps and drag area are non-client, so the last client position
         // may be stale: ask where the cursor is.
@@ -3671,7 +3913,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if self.bench {
                     eprintln!("bench op=system-theme light={}", system_theme::apps_use_light());
                 }
-                if self.cfg.theme == ThemeChoice::System {
+                if self.theme_choice() == ThemeChoice::System {
                     self.apply_theme();
                 }
             }
@@ -3740,6 +3982,7 @@ pub fn run(start: Instant) -> Result<(), String> {
         error: None,
         config_report: String::new(),
         history: History::new(History::default_path(), Default::default()),
+        theme_override: None,
     };
     event_loop.run_app(&mut app).map_err(|e| e.to_string())?;
     match app.error.take() {

@@ -60,6 +60,9 @@ pub struct Pane {
     pub block_sel: Option<BlockSel>,
     /// The scrollback search bar, while it is open.
     pub search: Option<Box<SearchBar>>,
+    /// The palette's "Toggle the input editor in this pane": the editor is
+    /// on here when `[editor] enabled` differs from this.
+    pub editor_flip: bool,
 }
 
 impl Pane {
@@ -87,6 +90,7 @@ impl Pane {
             sticky: None,
             block_sel: None,
             search: None,
+            editor_flip: false,
         }
     }
 
