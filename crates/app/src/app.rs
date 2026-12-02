@@ -12,7 +12,7 @@ use crate::chrome::{self, Button as ChromeButton, ChromeLayout, ChromeState, Tab
 use crate::clipboard;
 use crate::cloak;
 use crate::config_watch;
-use crate::input::{Mods, encode_key, encode_paste, encode_win32, is_modifier};
+use crate::input::{ALT_ENTER, Mods, encode_key, encode_paste, encode_win32, is_modifier, shift_enter_as_alt};
 use crate::keymap::{self, Action as KeyAction};
 use crate::mouse::{self, Action, Button};
 use crate::panes::{self, Dir, Metrics, NodeIdx};
@@ -3089,7 +3089,12 @@ impl App {
         self.key_buf.clear();
         {
             let mut term = session.term.lock();
-            if term.modes().win32_input {
+            let running = term.blocks().open().is_some_and(|b| b.is_running());
+            if pressed && shift_enter_as_alt(key, mods, running, term.is_alt_screen()) {
+                // Its release goes nowhere either.
+                self.key_buf.extend_from_slice(ALT_ENTER);
+                self.swallow = Some(event.physical_key);
+            } else if term.modes().win32_input {
                 // Presses and releases, modifiers included.
                 match win32key::key_event(event, msg) {
                     Some(k) => encode_win32(k, &mut self.key_buf),

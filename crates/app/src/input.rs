@@ -113,6 +113,18 @@ pub fn encode_key(key: &Key, text: Option<&str>, mods: Mods, app_cursor: bool, o
     }
 }
 
+/// What Alt+Enter sends; ConPTY reads it back as Alt+Enter.
+pub const ALT_ENTER: &[u8] = b"\x1b\r";
+
+/// Shift+Enter goes as Alt+Enter (`ALT_ENTER`) to a command running on
+/// the primary screen: CLI agents (Claude Code and the like) read either
+/// as "new line", but a console app only ever sees Alt, since a key
+/// record's Shift is lost on the way to VT input. At the shell's prompt
+/// (PSReadLine's `AddLine`) and on the alternate screen it stays as is.
+pub fn shift_enter_as_alt(key: &Key, mods: Mods, running: bool, alt_screen: bool) -> bool {
+    matches!(key, Key::Named(NamedKey::Enter)) && mods.shift && !mods.ctrl && !mods.alt && running && !alt_screen
+}
+
 const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
 
@@ -346,6 +358,19 @@ mod tests {
         // AltGr+Q = '@' (Latin American layout): Windows reports LCtrl + RAlt.
         let k = Win32Key { vk: 0x51, sc: 0x10, uc: '@' as u16, down: true, cs: cs::LEFT_CTRL | cs::RIGHT_ALT };
         assert_eq!(win32(k), b"\x1b[81;16;64;1;9;1_");
+    }
+
+    #[test]
+    fn shift_enter_is_alt_enter_only_for_a_running_command() {
+        let enter = Key::Named(NamedKey::Enter);
+        let shift = Mods { shift: true, ..NONE };
+        assert!(shift_enter_as_alt(&enter, shift, true, false));
+        // At the prompt, on the alternate screen, plain Enter, other mods.
+        assert!(!shift_enter_as_alt(&enter, shift, false, false));
+        assert!(!shift_enter_as_alt(&enter, shift, true, true));
+        assert!(!shift_enter_as_alt(&enter, NONE, true, false));
+        assert!(!shift_enter_as_alt(&enter, Mods { ctrl: true, ..shift }, true, false));
+        assert!(!shift_enter_as_alt(&Key::Named(NamedKey::Tab), shift, true, false));
     }
 
     #[test]
