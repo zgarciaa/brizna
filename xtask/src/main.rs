@@ -37,6 +37,9 @@
 //!   Ctrl+Shift+Up / Down jumps.
 //! - `search`: 100k lines, then `bench:search`, `bench:search-next` and
 //!   `bench:search-close`, then `bench:palette` and `bench:palette-close`.
+//!   Esc leaves the view on the last match, in cold pages, whose decode
+//!   cache is the view's and not the search's: `bench:scroll-end` takes
+//!   the view back to the bottom before the closed sample.
 //! - `links`: 100k lines with an OSC 8 link each, like `scrollback`.
 //!
 //! The Phase 3 scenarios run on any build: an op nobody answers yet is
@@ -175,12 +178,12 @@ tasks:
       history: 10000 entries loaded as by the first Up (< 1 MB, < 20 ms),
       nothing read before it, and dropped when every window is minimized.
       Ops a later milestone answers are reported as skipped.
-  screenshot [--theme dark|light] [--sample themes|glyphs|ui|editor|blocks]
+  screenshot [--theme dark|light] [--sample themes|glyphs|ui|editor|blocks|search]
              [--line-height <x>] [--fallback <family>] [--no-build]
              [--exe <path>]
       Capture a sample in each theme (default: both, switched live through
       config.toml, plus a switch while minimized) into
-      target\\screenshots\\[glyphs-|ui-|editor-|blocks-]<theme>[-lh<x>]-<scale>.bmp.
+      target\\screenshots\\[glyphs-|ui-|editor-|blocks-|search-]<theme>[-lh<x>]-<scale>.bmp.
   chrome-check [--theme dark|light] [--no-build] [--exe <path>] [--verbose]
       Drive the title bar with three tabs (hit tests, hover with the real
       cursor, the inactive state, clicks on tabs, the new-tab button, a ✕,
@@ -195,7 +198,8 @@ tasks:
       Snap Layouts, the system menu, a theme change on both windows,
       minimize, and Alt+F4, Ctrl+Shift+W and the close button closing only
       that window. Moves the mouse: leave the machine alone while it runs.
-  theme-sample, glyph-sample, ui-sample, editor-sample, blocks-sample
+  theme-sample, glyph-sample, ui-sample, editor-sample, blocks-sample,
+  search-sample
       Internal: the shells used by screenshot.
   emit-corpus <dir> <lines>
       Internal: the shell used by the scrollback scenario.
@@ -1814,6 +1818,8 @@ fn bench_search(o: &Opts) -> Result<bool, String> {
     }
     let s1 = bench_stats(&mut t, &mut cmds)?;
     let close = bench_try(&mut t, &mut cmds, "search-close", "", SKIP_AFTER)?;
+    // The view back where the `full` sample saw it (see the module docs).
+    bench_step(&mut t, &mut cmds, "scroll-end")?;
     let closed = sample_stable(t.pid, Duration::from_secs(30));
 
     let palette = bench_try(&mut t, &mut cmds, "palette", PALETTE_FILTER, SKIP_AFTER)?;
@@ -2110,6 +2116,7 @@ fn main() -> ExitCode {
         Some("ui-sample") => screenshot::ui_sample().map(|()| true),
         Some("editor-sample") => screenshot::editor_sample().map(|()| true),
         Some("blocks-sample") => screenshot::blocks_sample().map(|()| true),
+        Some("search-sample") => screenshot::search_sample().map(|()| true),
         _ => {
             eprint!("{USAGE}");
             return ExitCode::from(2);

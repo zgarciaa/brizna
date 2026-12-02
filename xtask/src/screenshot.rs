@@ -192,6 +192,33 @@ fn blocks(s: &mut String, i: usize, end: bool) {
     }
 }
 
+/// The shell of `screenshot --sample search`: build output with matches of
+/// "error" in colored text, on a background cell, in a capitalized word,
+/// next to wide chars and across a soft wrap, then the title
+/// `bench:search error`, which opens the search bar with that query.
+pub fn search_sample() -> Result<(), String> {
+    print_sample(search)
+}
+
+fn search(s: &mut String) {
+    use std::fmt::Write;
+    s.push_str("\x1b[H\x1b[2J");
+    for n in 0..6 {
+        let _ = write!(s, "\x1b[1;32m   Compiling\x1b[0m crate-{n:02} v0.{}.{}\r\n", n % 7, n % 13);
+    }
+    s.push_str("\x1b[1;31merror[E0308]\x1b[0m: mismatched types\r\n");
+    s.push_str("  \x1b[34m-->\x1b[0m crates/term/src/search.rs:42:9\r\n");
+    s.push_str("\x1b[1;33mwarning\x1b[0m: unused variable: `error_count`\r\n");
+    s.push_str("\x1b[97;41m ERROR \x1b[0m the build failed; see the Error above\r\n");
+    s.push_str("日本語のエラー: error が二つ、文字 error\r\n");
+    // 130 columns, then a match the soft wrap at 132 cuts.
+    let _ = write!(s, "{}error after a soft wrap\r\n", "-".repeat(130));
+    for n in 0..8 {
+        let _ = write!(s, "2026-12-01 10:{n:02}:00 INFO request ok in {} ms\r\n", 3 + n * 7);
+    }
+    s.push_str("\x1b]0;bench:search error\x07");
+}
+
 fn print_sample(f: fn(&mut String)) -> Result<(), String> {
     let mut out = open_console().map_err(|e| format!("open CONOUT$: {e}"))?;
     let mut s = String::with_capacity(16 * 1024);
@@ -449,7 +476,8 @@ pub fn screenshot(args: &[String]) -> Result<bool, String> {
                     (shot.shell, shot.prefix, shot.ready) = ("blocks-sample", "blocks-", SAMPLE_TITLE);
                     shot.dock = true;
                 }
-                _ => return Err("--sample needs themes, glyphs, ui, editor or blocks".into()),
+                Some("search") => (shot.shell, shot.prefix, shot.ready) = ("search-sample", "search-", "bench op=search "),
+                _ => return Err("--sample needs themes, glyphs, ui, editor, blocks or search".into()),
             },
             "--fallback" => shot.fallback = it.next().ok_or("--fallback needs a font family")?.clone(),
             "--line-height" => {
