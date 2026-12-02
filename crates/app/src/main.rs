@@ -18,6 +18,7 @@ mod keymap;
 mod mouse;
 mod panes;
 mod scrollbar;
+mod search;
 mod session;
 mod shell;
 mod snapshot;

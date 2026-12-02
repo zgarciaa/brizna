@@ -21,7 +21,7 @@ use brizna_config::CursorShape as CfgCursor;
 use brizna_render::{CursorShape, Frame, FrameCell, FrameCursor, cell_flags};
 use brizna_term::cell::trimmed_len;
 use brizna_term::grapheme::next_cluster;
-use brizna_term::{MouseMode, PromptInfo, Term};
+use brizna_term::{MouseMode, PromptInfo, SearchHit, Term};
 use brizna_theme::{Rgba, Theme};
 
 /// Rows the dock takes at most: one plus six for a multi-line buffer.
@@ -41,6 +41,9 @@ pub struct Dock {
     scroll: usize,
     /// The caret's cell in the frame (row, col) at the last frame.
     pub caret: Option<(usize, usize)>,
+    /// Scratch: the search matches in view, copied for the snapshot
+    /// (freed when the search closes).
+    pub hits: Vec<SearchHit>,
 }
 
 /// The rows a frame gave the dock.
@@ -241,7 +244,7 @@ pub fn update(
         term.mark_all_dirty();
         dock.shown = shown;
     }
-    snapshot::update(frame, term, theme, cursor_cfg, focused);
+    snapshot::update(frame, term, theme, cursor_cfg, focused, &mut dock.hits);
     dock.caret = None;
     let Some((p, lines, caret, shown)) = plan else { return false };
     if frame.rows != rows || frame.cols != cols || cols == 0 {

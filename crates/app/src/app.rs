@@ -17,6 +17,7 @@ use crate::keymap::{self, Action as KeyAction};
 use crate::mouse::{self, Action, Button};
 use crate::panes::{self, Dir, Metrics, NodeIdx};
 use crate::scrollbar::{self, ScrollInfo};
+use crate::search::{self, SearchBar};
 use crate::dock;
 use crate::editor::{self, Multiline};
 use crate::history::{self, History};
@@ -83,8 +84,8 @@ pub enum UserEvent {
 /// `mem-bench` and `chrome-check` operations, from `bench:<op>[#<n>][ <args>]`
 /// titles (`BRIZNA_BENCH` only). Queued while a frame or a tick takes a
 /// pane's outbox and run after it, since they change the tab list. Ops
-/// nobody answers yet (`search`, `palette`, ...: Phase 3)
-/// are not parsed and get no ack; `mem-bench` reports them as skipped.
+/// nobody answers yet (`palette`, ...: Phase 3) are not parsed and get no
+/// ack; `mem-bench` reports them as skipped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BenchOp {
     TabNew,
@@ -107,6 +108,9 @@ enum BenchOp {
     CopyLastCommand,
     CopyLastOutput,
     History,
+    Search,
+    SearchNext,
+    SearchClose,
 }
 
 impl BenchOp {
@@ -137,6 +141,9 @@ impl BenchOp {
             "copy-last-command" => Self::CopyLastCommand,
             "copy-last-output" => Self::CopyLastOutput,
             "history" => Self::History,
+            "search" => Self::Search,
+            "search-next" => Self::SearchNext,
+            "search-close" => Self::SearchClose,
             _ => return None,
         })
     }
@@ -163,6 +170,9 @@ impl BenchOp {
             Self::CopyLastCommand => "copy-last-command",
             Self::CopyLastOutput => "copy-last-output",
             Self::History => "history",
+            Self::Search => "search",
+            Self::SearchNext => "search-next",
+            Self::SearchClose => "search-close",
         }
     }
 }
@@ -472,6 +482,11 @@ const AUTOSCROLL_EVERY: Duration = Duration::from_millis(40);
 const TICK_EVERY: Duration = Duration::from_millis(250);
 /// An occluded window asks whether it is visible again this often.
 const PROBE_EVERY: Duration = Duration::from_millis(500);
+/// A search scans this long per tick, holding its terminal's lock.
+const SEARCH_CHUNK: Duration = Duration::from_millis(2);
+/// While a search scans, its progress is redrawn at most this often (each
+/// present waits for the display, which would slow the scan down).
+const SEARCH_REDRAW_EVERY: Duration = Duration::from_millis(100);
 
 /// CPU time of the calling thread (kernel + user), in 100 ns units.
 fn thread_cpu() -> u64 {
@@ -1211,6 +1226,10 @@ impl App {
                 if focused && shown {
                     ime_caret = pane.dock.caret;
                 }
+                if let Some(bar) = pane.search.as_deref_mut() {
+                    bar.status = term.search_status().unwrap_or_default();
+                    bar.busy = term.search_pending();
+                }
                 term.clear_damage();
                 Outbox::take(&mut term, self.bench)
             };
@@ -1291,6 +1310,14 @@ impl App {
                 log_thumb(t, p.id, p.scroll, thumb);
             }
             p.thumb = thumb;
+        }
+        // Search bars, over everything in their panes.
+        let focus = win.tabs[t].focus;
+        for p in &mut win.tabs[t].panes {
+            if let Some(bar) = p.search.as_deref_mut() {
+                let focused = win.focused && p.id == focus;
+                search::build(&mut win.scene, bar, p.frame.rect, theme, win.ui, win.scale, focused);
+            }
         }
         if win.ui_sample {
             let (m, um) = (win.cell, win.ui);
@@ -2027,7 +2054,211 @@ impl App {
             KeyAction::PrevPrompt | KeyAction::NextPrompt => {
                 self.prompt_jump(w, a == KeyAction::PrevPrompt);
             }
+            KeyAction::Search => {
+                self.open_search(w);
+            }
         }
+    }
+
+    /// Ctrl+Shift+F in window `w`: opens the focused pane's search bar
+    /// (a one-line selection becomes its query), or selects its query when
+    /// it is open. `false` on the alternate screen, where the key goes to
+    /// the app.
+    fn open_search(&mut self, w: usize) -> bool {
+        let win = &mut self.windows[w];
+        let pane = win.tabs[win.active].focused_mut();
+        match pane.search.as_deref_mut() {
+            Some(bar) => bar.editor.select_all(),
+            None => {
+                let mut term = pane.session.term.lock();
+                if term.is_alt_screen() {
+                    return false;
+                }
+                let mut bar = Box::<SearchBar>::default();
+                if let Some(text) = term.selection_text().filter(|t| !t.is_empty() && !t.contains('\n') && t.len() <= 256) {
+                    bar.editor.insert(&text);
+                    bar.editor.select_all();
+                }
+                drop(term);
+                pane.search = Some(bar);
+            }
+        }
+        self.refresh_search(w);
+        true
+    }
+
+    /// Starts the focused pane's search again if its query or its case
+    /// changed, and redraws the bar.
+    fn refresh_search(&mut self, w: usize) {
+        let win = &mut self.windows[w];
+        let pane = win.tabs[win.active].focused_mut();
+        let Some(bar) = pane.search.as_deref_mut() else { return };
+        if let Some((text, case)) = bar.changed() {
+            pane.session.term.lock().search_start(text, case);
+            bar.busy = true;
+        }
+        win.window.request_redraw();
+    }
+
+    /// Esc in the focused pane's search bar: it closes, and the terminal
+    /// and the snapshot free what the search held.
+    fn close_search(&mut self, w: usize) {
+        let win = &mut self.windows[w];
+        let pane = win.tabs[win.active].focused_mut();
+        if pane.search.take().is_some() {
+            pane.session.term.lock().search_close();
+            pane.dock.hits = Vec::new();
+            win.window.request_redraw();
+        }
+    }
+
+    /// Enter / F3 (`older`) or Shift+Enter / Shift+F3 in the focused pane's
+    /// search bar: the next match, and the view to it.
+    fn search_move(&mut self, w: usize, older: bool) {
+        let win = &mut self.windows[w];
+        let pane = win.tabs[win.active].focused_mut();
+        let Some(bar) = pane.search.as_deref_mut() else { return };
+        pane.session.term.lock().search_move(older);
+        // Past the stored matches the next one is found by the ticks.
+        bar.busy = true;
+        win.window.request_redraw();
+    }
+
+    /// A key for the focused pane's search bar, if it is open. It takes
+    /// every key that is not the app's own (typing never reaches the
+    /// shell) except Shift+PageUp / PageDown (`false`).
+    fn search_key(&mut self, w: usize, event: &KeyEvent, mods: Mods) -> bool {
+        let hwnd = self.windows[w].hwnd;
+        let win = &mut self.windows[w];
+        let pane = win.tabs[win.active].focused_mut();
+        let Some(bar) = pane.search.as_deref_mut() else { return false };
+        let key = &event.logical_key;
+        if event.state != ElementState::Pressed || is_modifier(key) {
+            return true;
+        }
+        let (shift, ctrl, alt) = (mods.shift, mods.ctrl, mods.alt);
+        let ch = |c: &str| matches!(key, Key::Character(s) if s.eq_ignore_ascii_case(c));
+        let mut copy_grid = false;
+        let e = &mut bar.editor;
+        match key {
+            Key::Named(NamedKey::Escape) if !ctrl && !alt => {
+                self.close_search(w);
+                return true;
+            }
+            Key::Named(NamedKey::Enter | NamedKey::F3) if !ctrl && !alt => {
+                self.search_move(w, !shift);
+                return true;
+            }
+            Key::Named(NamedKey::PageUp | NamedKey::PageDown) if shift && !ctrl => return false,
+            _ if alt && !ctrl && ch("c") => bar.case_sensitive = !bar.case_sensitive,
+            Key::Named(NamedKey::ArrowLeft) if !alt => e.left(ctrl, shift),
+            Key::Named(NamedKey::ArrowRight) if !alt => e.right(ctrl, shift),
+            Key::Named(NamedKey::Home) if !alt => e.home(true, shift),
+            Key::Named(NamedKey::End) if !alt => e.end(true, shift),
+            Key::Named(NamedKey::Backspace) if !alt => e.backspace(ctrl),
+            Key::Named(NamedKey::Delete) if !alt => e.delete(ctrl),
+            _ if ctrl && !alt && ch("a") => e.select_all(),
+            _ if ctrl && !alt && ch("z") => {
+                if shift {
+                    e.redo();
+                } else {
+                    e.undo();
+                }
+            }
+            _ if ctrl && !alt && ch("y") => {
+                e.redo();
+            }
+            _ if ctrl && !alt && ch("v") => {
+                if let Some(text) = clipboard::get_text(hwnd) {
+                    e.insert(&search::one_line(&text));
+                }
+            }
+            // The query's selection, else the grid's; never ^C.
+            _ if ctrl && !alt && ch("c") => match e.selected_text() {
+                Some(text) => {
+                    if let Err(err) = clipboard::set_text(hwnd, text) {
+                        eprintln!("copy: {err}");
+                    }
+                }
+                None => copy_grid = true,
+            },
+            // Other Ctrl and Alt keys do nothing here (AltGr types).
+            Key::Named(_) | Key::Character(_) if (ctrl || alt) && !(ctrl && alt) => {}
+            _ => {
+                if let Some(t) = event.text.as_deref().filter(|t| !t.is_empty() && !t.chars().any(char::is_control)) {
+                    e.type_text(t);
+                }
+            }
+        }
+        if copy_grid {
+            self.copy_selection(w);
+        }
+        self.refresh_search(w);
+        true
+    }
+
+    /// A left press on a search bar in window `w`: the case toggle flips
+    /// (focusing the pane); anywhere else on the bar does nothing. Returns
+    /// whether the press was on a bar.
+    fn search_click(&mut self, w: usize) -> bool {
+        let win = &mut self.windows[w];
+        let (x, y) = (win.mouse.pos.x as f32, win.mouse.pos.y as f32);
+        let inside = |r: Rect| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+        let t = win.active;
+        let Some(p) = win.tabs[t].panes.iter().position(|p| p.search.as_ref().is_some_and(|b| inside(b.rect))) else {
+            return false;
+        };
+        let id = win.tabs[t].panes[p].id;
+        let on_toggle = win.tabs[t].panes[p].search.as_ref().is_some_and(|b| inside(b.toggle));
+        if win.tabs[t].focus != id {
+            self.focus_pane(w, id);
+        }
+        if on_toggle {
+            let win = &mut self.windows[w];
+            if let Some(bar) = win.tabs[t].focused_mut().search.as_deref_mut() {
+                bar.case_sensitive = !bar.case_sensitive;
+            }
+            self.refresh_search(w);
+        }
+        true
+    }
+
+    /// Runs a chunk of every visible pane's search that has work, and
+    /// redraws what it found (the progress at most every
+    /// `SEARCH_REDRAW_EVERY`). Returns whether any has work left.
+    fn search_ticks(&mut self) -> bool {
+        let mut running = false;
+        let now = Instant::now();
+        for win in &mut self.windows {
+            if !win.visible() {
+                continue;
+            }
+            let t = win.active;
+            let mut redraw = false;
+            for pane in &mut win.tabs[t].panes {
+                let Some(bar) = pane.search.as_deref_mut().filter(|b| b.busy) else { continue };
+                let mut term = pane.session.term.lock();
+                let step = term.search_step(SEARCH_CHUNK);
+                let total = term.search_status().map_or(0, |s| s.total);
+                drop(term);
+                bar.busy = step.running;
+                running |= step.running;
+                let due = bar.redraw_at.is_none_or(|at| now >= at + SEARCH_REDRAW_EVERY);
+                if step.moved || !step.running || (step.changed && due) {
+                    bar.redraw_at = Some(now);
+                    redraw = true;
+                }
+                if !step.running
+                    && let Some(since) = bar.bench_since.take()
+                {
+                    eprintln!("bench op=search pane={} matches={total} ms={}", pane.id.0, since.elapsed().as_millis());
+                }
+            }
+            if redraw {
+                win.window.request_redraw();
+            }
+        }
+        running
     }
 
     /// Ctrl+Shift+Up / Down in window `w`'s focused pane: the previous or
@@ -2255,6 +2486,38 @@ impl App {
             }
             // Opened at the end of the iteration (it needs the event loop),
             // acked there.
+            // The focused pane's search bar with this query; acked with the
+            // matches and the time once the scan ends (`search_ticks`).
+            BenchOp::Search => {
+                let win = &mut self.windows[w];
+                let bar = win.tabs[win.active].focused_mut().search.get_or_insert_with(Box::default);
+                bar.editor.reset();
+                bar.editor.type_text(args);
+                bar.case_sensitive = false;
+                bar.bench_since = Some(Instant::now());
+                self.refresh_search(w);
+                return;
+            }
+            // Enter in the bar: acked with where the current match is.
+            BenchOp::SearchNext => {
+                self.search_move(w, true);
+                let pane = self.windows[w].pane();
+                let term = pane.session.term.lock();
+                let st = term.search_status().unwrap_or_default();
+                let (offset, line) = (term.display_offset(), term.search_current().map_or(0, |m| m.line));
+                drop(term);
+                let current = st.current.unwrap_or(0);
+                eprintln!("bench op=search-next pane={} current={current} total={} line={line} offset={offset}", pane.id.0, st.total);
+                return;
+            }
+            // Esc in the bar: acked with what the search still holds.
+            BenchOp::SearchClose => {
+                self.close_search(w);
+                let pane = self.windows[w].pane();
+                let heap = pane.session.term.lock().search_heap_bytes();
+                eprintln!("bench op=search-close pane={} heap={heap}", pane.id.0);
+                return;
+            }
             BenchOp::WindowNew => {
                 self.open_requests.push((true, None));
                 return;
@@ -2451,6 +2714,13 @@ impl App {
                 win.window.request_redraw();
             }
             Ime::Commit(text) => {
+                let win = &mut self.windows[w];
+                let t = win.active;
+                if let Some(bar) = win.tabs[t].focused_mut().search.as_deref_mut() {
+                    bar.editor.type_text(&text);
+                    self.refresh_search(w);
+                    return;
+                }
                 if let Some((pane, ..)) = self.editor_target(w) {
                     pane.dock.preedit.clear();
                     pane.editor.type_text(&text);
@@ -2526,6 +2796,7 @@ impl App {
             // The prompt jumps leave the alternate screen's keys to the app.
             let taken = match a {
                 KeyAction::PrevPrompt | KeyAction::NextPrompt => self.prompt_jump(w, a == KeyAction::PrevPrompt).is_some(),
+                KeyAction::Search => self.open_search(w),
                 _ => {
                     self.key_action(w, a);
                     true
@@ -2535,6 +2806,10 @@ impl App {
                 self.swallow = Some(event.physical_key);
                 return;
             }
+        }
+        // The search bar, while it is open.
+        if self.search_key(w, event, mods) {
+            return;
         }
         // brizna's line editor, while the shell is at its prompt.
         if self.editor_key(w, event, mods) {
@@ -2956,6 +3231,10 @@ impl App {
             }
             return;
         }
+        if (state, button) == (ElementState::Pressed, MouseButton::Left) && !m.dragging() && self.search_click(w) {
+            return;
+        }
+        let m = &self.windows[w].mouse;
         let in_bar = self.windows[w].in_bar();
         if !m.dragging()
             && ((state == ElementState::Pressed && in_bar) || (state == ElementState::Released && m.bar_press.is_some()))
@@ -3351,6 +3630,11 @@ impl ApplicationHandler<UserEvent> for App {
         }
         if self.quit || self.windows.is_empty() {
             el.exit();
+            return;
+        }
+        // A search with work left polls until it is done.
+        if self.search_ticks() {
+            el.set_control_flow(ControlFlow::Poll);
             return;
         }
         let mut deadline = [self.hidden_deadline(), self.scrollbar_deadline()].into_iter().flatten().min();

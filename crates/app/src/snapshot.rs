@@ -4,7 +4,7 @@
 
 use brizna_config::CursorShape as CfgCursor;
 use brizna_render::{CursorShape, Frame, FrameCell, FrameCursor, cell_flags};
-use brizna_term::{Attrs, Cell, Color, CursorStyle, Tables, Term};
+use brizna_term::{Attrs, Cell, Color, CursorStyle, SearchHit, Tables, Term};
 use brizna_theme::{Rgba, Theme};
 
 fn resolve(color: Color, default: Rgba, theme: &Theme) -> Rgba {
@@ -71,7 +71,9 @@ pub(crate) fn frame_cell(cell: Cell, tables: Tables<'_>, theme: &Theme, reverse_
     FrameCell { ch, fg: fg.0, bg: bg.0, ul: ul.0, flags }
 }
 
-pub fn update(frame: &mut Frame, term: &mut Term, theme: &Theme, cursor_cfg: CfgCursor, focused: bool) {
+/// Copies the damaged rows into `frame`, with the search matches in view
+/// (copied into `hits`, reused) and the selection blended over them.
+pub fn update(frame: &mut Frame, term: &mut Term, theme: &Theme, cursor_cfg: CfgCursor, focused: bool, hits: &mut Vec<SearchHit>) {
     // Toggling DECSCNM damages the whole view in `Term`, so every row is
     // refilled below with the new colors.
     let reverse = term.modes().reverse_screen;
@@ -83,6 +85,9 @@ pub fn update(frame: &mut Frame, term: &mut Term, theme: &Theme, cursor_cfg: Cfg
     // Any change to the selection damages the whole view, so redrawn rows
     // are the only ones whose highlight can change.
     let selection = term.selection_view();
+    // So does any change to the search's matches.
+    term.search_hits(hits);
+    let hits = &*hits;
     term.for_each_dirty_row(|r, cells, tables| {
         let row = frame.row_mut(r);
         for (i, out) in row.iter_mut().enumerate() {
@@ -90,6 +95,13 @@ pub fn update(frame: &mut Frame, term: &mut Term, theme: &Theme, cursor_cfg: Cfg
                 Some(&c) => frame_cell(c, tables, theme, reverse),
                 None => empty,
             };
+        }
+        let first = hits.partition_point(|h| h.row < r);
+        for h in hits[first..].iter().take_while(|h| h.row == r) {
+            let color = if h.current { theme.search_current } else { theme.search_match };
+            for c in row.iter_mut().take(h.end).skip(h.start) {
+                c.bg = color.over(Rgba(c.bg)).0;
+            }
         }
         if let Some((a, b)) = selection.and_then(|s| s.cols(r)) {
             for c in row.iter_mut().take(b + 1).skip(a) {
@@ -131,7 +143,7 @@ mod tests {
         let mut term = Term::new(20, 2, 0);
         term.advance(bytes);
         let mut frame = Frame::default();
-        update(&mut frame, &mut term, &DARK, CfgCursor::Bar, true);
+        update(&mut frame, &mut term, &DARK, CfgCursor::Bar, true, &mut Vec::new());
         frame.row_mut(0).to_vec()
     }
 

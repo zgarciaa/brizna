@@ -38,6 +38,9 @@ pub enum Action {
     PrevPrompt,
     /// Ctrl+Shift+Down: the next prompt, or the bottom.
     NextPrompt,
+    /// Ctrl+Shift+F: the scrollback search bar (not on the alternate
+    /// screen: there the key goes to the app).
+    Search,
 }
 
 /// The action of a key press. `dragging`: a tab drag is active, so Esc
@@ -77,6 +80,9 @@ pub fn action(logical: &Key, physical: PhysicalKey, mods: Mods, dragging: bool) 
             }
             if s.eq_ignore_ascii_case("n") {
                 return Some(Action::NewWindow);
+            }
+            if s.eq_ignore_ascii_case("f") {
+                return Some(Action::Search);
             }
         }
         _ => {}
@@ -136,6 +142,8 @@ mod tests {
             (ch("e"), code(KeyCode::KeyE), CTRL_SHIFT, Action::SplitDown),
             (ch("N"), code(KeyCode::KeyN), CTRL_SHIFT, Action::NewWindow),
             (ch("n"), code(KeyCode::KeyN), CTRL_SHIFT, Action::NewWindow),
+            (ch("F"), code(KeyCode::KeyF), CTRL_SHIFT, Action::Search),
+            (ch("f"), code(KeyCode::KeyF), CTRL_SHIFT, Action::Search),
             (arrow(NamedKey::ArrowLeft), code(KeyCode::ArrowLeft), CTRL_ALT, Action::FocusPane(Toward::Left)),
             (arrow(NamedKey::ArrowRight), code(KeyCode::ArrowRight), CTRL_ALT, Action::FocusPane(Toward::Right)),
             (arrow(NamedKey::ArrowUp), code(KeyCode::ArrowUp), CTRL_ALT, Action::FocusPane(Toward::Up)),

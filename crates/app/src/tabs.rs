@@ -7,6 +7,7 @@ use crate::editor::Editor;
 use crate::history::Walk;
 use crate::panes::{self, Divider, Metrics, PaneTree};
 use crate::scrollbar::ScrollInfo;
+use crate::search::SearchBar;
 use crate::session::Session;
 use brizna_render::{Frame, Rect};
 use brizna_term::MouseMode;
@@ -57,6 +58,8 @@ pub struct Pane {
     pub sticky: Option<u64>,
     /// The block a click on its header selected.
     pub block_sel: Option<BlockSel>,
+    /// The scrollback search bar, while it is open.
+    pub search: Option<Box<SearchBar>>,
 }
 
 impl Pane {
@@ -83,6 +86,7 @@ impl Pane {
             view: View::default(),
             sticky: None,
             block_sel: None,
+            search: None,
         }
     }
 
