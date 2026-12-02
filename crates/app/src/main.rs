@@ -15,6 +15,7 @@ mod editor;
 mod history;
 mod input;
 mod keymap;
+mod kitty;
 mod mouse;
 mod palette;
 mod panes;

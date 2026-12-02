@@ -12,6 +12,7 @@ use crate::chrome::{self, Button as ChromeButton, ChromeLayout, ChromeState, Tab
 use crate::clipboard;
 use crate::cloak;
 use crate::config_watch;
+use crate::kitty;
 use crate::input::{ALT_ENTER, ALT_V, Mods, encode_key, encode_paste, encode_win32, is_modifier, shift_enter_as_alt};
 use crate::keymap::{self, Action as KeyAction};
 use crate::mouse::{self, Action, Button};
@@ -3385,7 +3386,13 @@ impl App {
         {
             let mut term = session.term.lock();
             let running = term.blocks().open().is_some_and(|b| b.is_running());
-            if pressed && shift_enter_as_alt(key, mods, running, term.is_alt_screen(), term.keyboard_flags()) {
+            // An app that asked for the kitty keyboard protocol; the keys it
+            // leaves legacy go on as below.
+            let flags = term.keyboard_flags();
+            let kitty = flags != 0
+                && kitty::key_in(event, win.modifiers).is_some_and(|k| kitty::encode(&k, flags, &mut self.key_buf));
+            if kitty {
+            } else if pressed && shift_enter_as_alt(key, mods, running, term.is_alt_screen()) {
                 // Its release goes nowhere either.
                 self.key_buf.extend_from_slice(ALT_ENTER);
                 self.swallow = Some(event.physical_key);

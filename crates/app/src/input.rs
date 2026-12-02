@@ -120,17 +120,15 @@ pub const ALT_ENTER: &[u8] = b"\x1b\r";
 /// image from the clipboard with on Windows, where Ctrl+V pastes text.
 pub const ALT_V: &[u8] = b"\x1bv";
 
-/// Shift+Enter goes as Alt+Enter (`ALT_ENTER`) to CLI agents (Claude Code
-/// and the like), which read either as "new line": a console app only
-/// ever sees Alt, since a key record's Shift is lost on the way to VT
-/// input. That is a command running on the primary screen, or an app that
-/// set kitty keyboard flags (`keyboard_flags`, asking for keys told apart:
-/// Claude Code draws on the alternate screen). At the shell's prompt
-/// (PSReadLine's `AddLine`) and in other alternate-screen apps (vim, where
+/// Shift+Enter goes as Alt+Enter (`ALT_ENTER`) to a command running on
+/// the primary screen that did not ask for the kitty keyboard protocol
+/// (which gets `CSI 13;2u`, `kitty.rs`): CLI agents read either as "new
+/// line", but a console app only ever sees Alt, since a key record's
+/// Shift is lost on the way to VT input. At the shell's prompt
+/// (PSReadLine's `AddLine`) and on the alternate screen (vim, where
 /// Esc+Enter would leave insert mode) it stays as is.
-pub fn shift_enter_as_alt(key: &Key, mods: Mods, running: bool, alt_screen: bool, keyboard_flags: u8) -> bool {
-    let wants = (running && !alt_screen) || (keyboard_flags != 0 && (running || alt_screen));
-    matches!(key, Key::Named(NamedKey::Enter)) && mods.shift && !mods.ctrl && !mods.alt && wants
+pub fn shift_enter_as_alt(key: &Key, mods: Mods, running: bool, alt_screen: bool) -> bool {
+    matches!(key, Key::Named(NamedKey::Enter)) && mods.shift && !mods.ctrl && !mods.alt && running && !alt_screen
 }
 
 const PASTE_START: &[u8] = b"\x1b[200~";
@@ -372,19 +370,13 @@ mod tests {
     fn shift_enter_is_alt_enter_only_for_a_running_command() {
         let enter = Key::Named(NamedKey::Enter);
         let shift = Mods { shift: true, ..NONE };
-        assert!(shift_enter_as_alt(&enter, shift, true, false, 0));
-        // Claude Code: the alternate screen with kitty flags, run from a
-        // shell or not (no shell integration).
-        assert!(shift_enter_as_alt(&enter, shift, true, true, 5));
-        assert!(shift_enter_as_alt(&enter, shift, false, true, 5));
-        // At the prompt (stale flags too), vim (alternate screen, no flags),
-        // plain Enter, other mods.
-        assert!(!shift_enter_as_alt(&enter, shift, false, false, 0));
-        assert!(!shift_enter_as_alt(&enter, shift, false, false, 5));
-        assert!(!shift_enter_as_alt(&enter, shift, true, true, 0));
-        assert!(!shift_enter_as_alt(&enter, NONE, true, true, 5));
-        assert!(!shift_enter_as_alt(&enter, Mods { ctrl: true, ..shift }, true, false, 0));
-        assert!(!shift_enter_as_alt(&Key::Named(NamedKey::Tab), shift, true, false, 0));
+        assert!(shift_enter_as_alt(&enter, shift, true, false));
+        // At the prompt, on the alternate screen, plain Enter, other mods.
+        assert!(!shift_enter_as_alt(&enter, shift, false, false));
+        assert!(!shift_enter_as_alt(&enter, shift, true, true));
+        assert!(!shift_enter_as_alt(&enter, NONE, true, false));
+        assert!(!shift_enter_as_alt(&enter, Mods { ctrl: true, ..shift }, true, false));
+        assert!(!shift_enter_as_alt(&Key::Named(NamedKey::Tab), shift, true, false));
     }
 
     #[test]
