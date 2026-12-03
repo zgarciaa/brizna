@@ -59,7 +59,9 @@ cargo xtask mem-bench --scenario blocks       # per-block cost of OSC 133 blocks
 cargo xtask mem-bench --scenario search       # scrollback search and palette: memory open/closed, speed, frames
 cargo xtask mem-bench --scenario links        # 100k lines with an OSC 8 link each (< 15 MB)
 cargo xtask mem-bench --scenario history      # 10k history entries: load time and memory, lazy, dropped when minimized
-cargo clippy --workspace --all-targets
+cargo fmt --all                 # rustfmt.toml: max_width 120 (CI checks it)
+cargo clippy --workspace --all-targets -- -D warnings
+cargo deny check                # licenses, bans (no async runtime), advisories
 cargo build --release --features alloc-count   # logs frames that allocate on the UI thread
 cargo xtask screenshot          # captures of the theme sample in both themes (target\screenshots)
 cargo xtask screenshot --sample glyphs [--line-height 1.5]   # box drawing, blocks, Powerline, underlines
@@ -87,5 +89,12 @@ under `C:\Program Files (x86)\Windows Kits\10\bin\<ver>\x64` or via `FXC`.
 - Colors cross crate boundaries as packed RGBA `u32` (`brizna_theme::Rgba`).
 - Theme colors (`DARK`, `LIGHT` in `crates/theme`) must keep passing the
   WCAG contrast tests there; review a change with `cargo xtask screenshot`.
-- Git: this is a personal repo (`zgarciaa/brizna`, private). Commits use the
-  repo-local identity; push over SSH. Create or manage the GitHub repo with `gh`.
+- Git: personal repo `zgarciaa/brizna`, public. Commits use the repo-local
+  identity (`zgarciaa`, GitHub noreply email, never a personal address);
+  push over SSH. `main` is protected
+  ([docs/repo-settings.md](docs/repo-settings.md)): no force push or
+  deletion for anyone; changes go through a PR with green CI (`check` on
+  Windows, `deny`), merged by rebase only. The owner can bypass the PR rule;
+  push straight to `main` only when the owner says so (e.g. a `docs:`
+  results commit), otherwise work on a branch and open a PR. Contributor
+  rules: [CONTRIBUTING.md](CONTRIBUTING.md). Create or manage the GitHub repo with `gh`.
