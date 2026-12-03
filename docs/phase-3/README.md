@@ -52,7 +52,7 @@ once done, its results.
 | 8 | [Command history](m08-history.md) | Done 2026-12-01 |
 | 9 | [Scrollback search](m09-search.md) | Done 2026-12-01 |
 | 10 | [Command palette](m10-command-palette.md) | Done 2026-12-02 |
-| 11 | [Hyperlinks](m11-hyperlinks.md) | Proposed |
+| 11 | [Hyperlinks](m11-hyperlinks.md) | Done 2026-12-03 |
 | 12 | [Suggestions and highlighting](m12-suggestions.md) | Done 2026-12-03 |
 | 13 | [Gate round](m13-gate.md) | Proposed |
 
