@@ -17,15 +17,15 @@
 //! back; the page is full when they meet, so an empty line costs one 8-byte
 //! header.
 //!
-//! Every page owns the styles and grapheme clusters of its cells (ids are
-//! remapped when a row is copied in): the terminal's tables never scan the
-//! scrollback, and recycling a page frees them all at once.
+//! Every page owns the styles, grapheme clusters and hyperlinks of its cells
+//! (ids are remapped when a row is copied in): the terminal's tables never
+//! scan the scrollback, and recycling a page frees them all at once.
 //!
 //! **Hot and cold pages.** The pages holding the newest `HOT_ROWS` rows are
 //! *hot* (cells as above). Older pages are *cold*: compressed in place into
 //! the page's text as UTF-8 plus `(len, attr)` varint runs and the segment
 //! headers (see `compress`), about 1–2 bytes per char instead of 8. The page
-//! keeps its style list and metadata, so rows are still counted and located
+//! keeps its style list, its links and metadata, so rows are still counted and located
 //! without touching the text. Reading a cold row decodes the whole page into
 //! a small LRU cache of hot pages (`CACHE_PAGES`), which is reused, so a
 //! warm cache scrolls without allocating. Evicting from a cold page, or
@@ -38,6 +38,7 @@
 
 use crate::cell::{Cell, GRAPHEME, SPACER, WIDE};
 use crate::grapheme::GraphemeTable;
+use crate::link::{LinkStore, LinkTable};
 use crate::reflow::{Content, Spot, content_len, count_rows, offset_at, pos_at, row_end};
 use crate::search::{Layout, Sink};
 use crate::style::{Style, StyleId, StyleTable};
@@ -177,6 +178,10 @@ struct Page {
     /// are in the text).
     clusters: String,
     cluster_ends: Vec<u32>,
+    /// Page-local links (see `link.rs`): link `id` is slot `links[id - 1]`
+    /// of the scrollback's `LinkStore`, which counts this page once for
+    /// it. Kept while cold.
+    links: Vec<u32>,
 }
 
 impl Page {
@@ -193,6 +198,7 @@ impl Page {
             styles: vec![Style::default()],
             clusters: String::new(),
             cluster_ends: vec![0],
+            links: Vec::new(),
         }
     }
 
@@ -235,10 +241,17 @@ impl Page {
         &self.buf[s.start as usize..s.start as usize + s.len as usize]
     }
 
-    /// Tables of the page's cells (hot pages only).
+    /// Tables of the page's cells (hot pages only), with its links in
+    /// `store`.
     #[inline]
-    fn tables(&self) -> Tables<'_> {
-        Tables::arena(&self.styles, &self.clusters, &self.cluster_ends)
+    fn tables<'a>(&'a self, store: &'a LinkStore) -> Tables<'a> {
+        Tables::arena(&self.styles, (&self.clusters, &self.cluster_ends), Some((store, &self.links)))
+    }
+
+    /// `tables` without the links (they resolve to none).
+    #[inline]
+    fn local_tables(&self) -> Tables<'_> {
+        Tables::arena(&self.styles, (&self.clusters, &self.cluster_ends), None)
     }
 
     /// Rows were evicted from it: it is the oldest page, being drained.
@@ -256,6 +269,7 @@ impl Page {
             + self.styles.capacity() * size_of::<Style>()
             + self.clusters.capacity()
             + self.cluster_ends.capacity() * size_of::<u32>()
+            + self.links.capacity() * size_of::<u32>()
     }
 }
 
@@ -364,7 +378,7 @@ fn compress(p: &mut Page, meta: &mut Vec<u8>, text: &mut String) -> Option<Box<[
     for i in p.first..p.segs {
         meta.extend_from_slice(&p.seg(i).pack().raw().to_le_bytes());
     }
-    let t = p.tables();
+    let t = p.local_tables();
     let mut wide = false;
     for i in p.first..p.segs {
         let s = p.seg(i);
@@ -375,6 +389,7 @@ fn compress(p: &mut Page, meta: &mut Vec<u8>, text: &mut String) -> Option<Box<[
     }
     p.cold = Some(Cold { meta: meta.as_slice().into(), text: text.as_str().into(), wide });
     p.styles.shrink_to_fit();
+    p.links.shrink_to_fit();
     p.clusters = String::new();
     p.cluster_ends = Vec::new();
     Some(std::mem::take(&mut p.buf))
@@ -395,6 +410,8 @@ fn decode(src: &Page, out: &mut Page) {
     out.rows = src.rows;
     out.styles.clear();
     out.styles.extend_from_slice(&src.styles);
+    out.links.clear();
+    out.links.extend_from_slice(&src.links);
     out.clusters.clear();
     out.cluster_ends.clear();
     out.cluster_ends.push(0);
@@ -474,6 +491,8 @@ struct Dedup {
     /// Cluster hash -> page id. On a (rare) collision the second cluster is
     /// stored again.
     clusters: HashMap<u64, u32>,
+    /// Store slot -> page id.
+    links: HashMap<u32, u16>,
 }
 
 impl Dedup {
@@ -503,9 +522,24 @@ impl Dedup {
         id
     }
 
+    /// The page id of store slot `slot`, taking a count on it for the page
+    /// the first time.
+    fn link(&mut self, page: &mut Page, slot: u32, store: &mut LinkStore) -> u16 {
+        if let Some(&id) = self.links.get(&slot) {
+            return id;
+        }
+        store.acquire(slot);
+        page.links.push(slot);
+        // A page holds at most PAGE_WORDS cells, so ids fit in 16 bits.
+        let id = page.links.len() as u16;
+        self.links.insert(slot, id);
+        id
+    }
+
     fn clear(&mut self) {
         self.styles.clear();
         self.clusters.clear();
+        self.links.clear();
     }
 
     /// Points the maps at `page` (when the page being written changes back).
@@ -518,15 +552,45 @@ impl Dedup {
             let (a, b) = (page.cluster_ends[id - 1] as usize, page.cluster_ends[id] as usize);
             self.clusters.entry(hash(&page.clusters[a..b])).or_insert(id as u32);
         }
+        for (i, &slot) in page.links.iter().enumerate() {
+            self.links.insert(slot, i as u16 + 1);
+        }
     }
 
     /// Appends `cells` (ids resolved through `src`) at the end of `page`'s
-    /// cells, remapping ids into the page.
-    fn copy_in(&mut self, page: &mut Page, cells: &[Cell], src: Tables<'_>) {
-        // Neighbor cells usually share a style: cache the last remap.
+    /// cells, remapping ids into the page. Their links are keys of `src`,
+    /// or with `slots` (cells from another page) slots of `store`: link `id`
+    /// is `slots[id - 1]`.
+    fn copy_in(
+        &mut self,
+        page: &mut Page,
+        cells: &[Cell],
+        src: Tables<'_>,
+        slots: Option<&[u32]>,
+        store: &mut LinkStore,
+    ) {
+        // Neighbor cells usually share a style and a link: cache the last
+        // remap of each.
         let mut last: Option<(StyleId, StyleId)> = None;
+        let mut last_link: Option<(u16, u16)> = None;
         for (k, &c) in cells.iter().enumerate() {
             let mut out = c;
+            let lid = match c.link() {
+                0 => 0,
+                id => match last_link {
+                    Some((a, b)) if a == id => b,
+                    _ => {
+                        let slot = match slots {
+                            Some(s) => s.get(id as usize - 1).copied(),
+                            None => Some(src.link_key(c)).filter(|k| !k.is_empty()).map(|k| store.intern(k)),
+                        };
+                        let pid = slot.map_or(0, |s| self.link(page, s, store));
+                        last_link = Some((id, pid));
+                        pid
+                    }
+                },
+            };
+            out = out.with_link(lid);
             let id = c.style();
             if id != 0 {
                 let pid = match last {
@@ -541,7 +605,7 @@ impl Dedup {
             }
             if c.is_grapheme() {
                 let gid = self.cluster(page, src.cluster(c));
-                out = Cell::cluster(gid, out.style()).with_flags(c.flags()).with_link(c.link());
+                out = Cell::cluster(gid, out.style()).with_flags(c.flags()).with_link(lid);
             }
             page.buf[page.used + k] = out;
         }
@@ -552,6 +616,7 @@ impl Dedup {
         // hashbrown: one control byte per bucket plus the entry.
         self.styles.capacity() * (size_of::<(Style, StyleId)>() + 1)
             + self.clusters.capacity() * (size_of::<(u64, u32)>() + 1)
+            + self.links.capacity() * (size_of::<(u32, u16)>() + 1)
     }
 }
 
@@ -584,6 +649,8 @@ pub struct Scrollback {
     compress_pending: bool,
     next_seq: u64,
     dedup: Dedup,
+    /// The pages' links (see `link.rs`).
+    links: LinkStore,
     /// Scratch for `compress` and `set_width`.
     enc_meta: Vec<u8>,
     enc_text: String,
@@ -604,6 +671,7 @@ impl Scrollback {
             compress_pending: false,
             next_seq: 0,
             dedup: Dedup::default(),
+            links: LinkStore::default(),
             enc_meta: Vec::new(),
             enc_text: String::new(),
             seg_rows: Vec::new(),
@@ -665,7 +733,7 @@ impl Scrollback {
         self.new_page();
         self.open_segment();
         let p = self.pages.back_mut().expect("the new page");
-        self.dedup.copy_in(p, old.cells(s), old.tables());
+        self.dedup.copy_in(p, old.cells(s), old.local_tables(), Some(&old.links), &mut self.links);
         p.set_seg(0, Seg { start: 0, ..s });
         p.rows = s.rows as usize;
         old.used = s.start as usize;
@@ -714,7 +782,7 @@ impl Scrollback {
         }
 
         let p = self.pages.back_mut().expect("the newest page holds the segment");
-        self.dedup.copy_in(p, cells, src);
+        self.dedup.copy_in(p, cells, src, None, &mut self.links);
         let i = p.segs - 1;
         let mut s = p.seg(i);
         debug_assert_eq!(s.start as usize + s.len as usize + n, p.used);
@@ -815,6 +883,9 @@ impl Scrollback {
     }
 
     fn recycle(&mut self, page: Page) {
+        for &slot in &page.links {
+            self.links.release(slot);
+        }
         if !page.buf.is_empty() && self.pool.len() < POOL_MAX {
             self.pool.push(page.buf);
         }
@@ -833,8 +904,13 @@ impl Scrollback {
     /// copy from the cache (decoded now on a miss, into the least recently
     /// used slot).
     fn view(&mut self, pi: usize) -> &Page {
+        self.view_links(pi).0
+    }
+
+    /// `view`, with the store its links resolve in.
+    fn view_links(&mut self, pi: usize) -> (&Page, &LinkStore) {
         if !self.pages[pi].is_cold() {
-            return &self.pages[pi];
+            return (&self.pages[pi], &self.links);
         }
         let seq = self.pages[pi].seq;
         let k = match self.cache.iter().position(|c| c.seq == seq) {
@@ -853,7 +929,7 @@ impl Scrollback {
             }
         };
         self.cache_mru = k;
-        &self.cache[k]
+        (&self.cache[k], &self.links)
     }
 
     /// Turns cold page `pi` back into a hot page (to change it).
@@ -974,6 +1050,7 @@ impl Scrollback {
         out: &mut Vec<Cell>,
         styles: &mut StyleTable,
         graphemes: &mut GraphemeTable,
+        screen_links: &mut LinkTable,
         spots: &mut [Spot],
     ) -> usize {
         let cols = self.cols;
@@ -989,18 +1066,20 @@ impl Scrollback {
                 *x = Spot::Head(offset_at(c, row - first_row, col, cols));
             }
         }
-        let t = p.tables();
+        let t = p.tables(&self.links);
         out.reserve(s.len as usize);
         for &c in p.cells(s) {
             // No collection while the cells live outside the screens.
             let sid = if c.style() == 0 { 0 } else { styles.intern(*t.style(c)) };
+            let key = t.link_key(c);
+            let lid = if key.is_empty() { 0 } else { screen_links.intern(key).unwrap_or(0) };
             out.push(if !c.is_grapheme() {
-                c.with_style(sid)
+                c.with_style(sid).with_link(lid)
             } else if let Some(g) = graphemes.intern(t.cluster(c)) {
-                Cell::cluster(g, sid).with_flags(c.flags()).with_link(c.link())
+                Cell::cluster(g, sid).with_flags(c.flags()).with_link(lid)
             } else {
                 let base = char::from_u32(t.base(c)).unwrap_or(' ');
-                Cell::new(base, sid).with_flags(c.flags() & !GRAPHEME).with_link(c.link())
+                Cell::new(base, sid).with_flags(c.flags() & !GRAPHEME).with_link(lid)
             });
         }
         let rows = s.rows as usize;
@@ -1074,11 +1153,11 @@ impl Scrollback {
     pub fn row_wrapped(&mut self, idx: usize) -> Option<(&[Cell], Tables<'_>, bool)> {
         let (pi, si, j) = self.locate(idx)?;
         let cols = self.cols;
-        let p = self.view(pi);
+        let (p, store) = self.view_links(pi);
         let s = p.seg(si);
         let cells = p.cells(s);
         let wrapped = j + 1 < s.rows as usize || s.wrapped;
-        Some((&cells[s.row(cells, j, cols)], p.tables(), wrapped))
+        Some((&cells[s.row(cells, j, cols)], p.tables(store), wrapped))
     }
 
     /// Visits up to `count` rows starting at `start` (`0` = the oldest), in
@@ -1088,8 +1167,8 @@ impl Scrollback {
         let cols = self.cols;
         let mut left = count.min(self.rows - start);
         while left > 0 && pi < self.pages.len() {
-            let p = self.view(pi);
-            let tables = p.tables();
+            let (p, store) = self.view_links(pi);
+            let tables = p.tables(store);
             while si < p.segs && left > 0 {
                 let s = p.seg(si);
                 let cells = p.cells(s);
@@ -1181,6 +1260,7 @@ impl Scrollback {
         self.pool = Vec::new();
         self.rows = 0;
         self.dedup = Dedup::default();
+        self.links = LinkStore::default();
         self.enc_meta = Vec::new();
         self.enc_text = String::new();
         self.seg_rows = Vec::new();
@@ -1214,6 +1294,7 @@ impl Scrollback {
             + self.pool.len() * PAGE_BYTES
             + self.pages.iter().chain(&self.cache).map(Page::heap_bytes).sum::<usize>()
             + self.dedup.heap_bytes()
+            + self.links.heap_bytes()
             + self.enc_meta.capacity()
             + self.enc_text.capacity()
             + self.seg_rows.capacity() * size_of::<u16>()
@@ -1301,7 +1382,7 @@ impl Scrollback {
             let mut lay = Layout::new(cols, base + row as u64);
             match &p.cold {
                 None => {
-                    let t = p.tables();
+                    let t = p.local_tables();
                     for &c in p.cells(s) {
                         if c.is_spacer() {
                             continue;
@@ -1382,15 +1463,16 @@ mod tests {
     struct Src {
         styles: StyleTable,
         graphemes: GraphemeTable,
+        links: LinkTable,
     }
 
     impl Src {
         fn new() -> Self {
-            Self { styles: StyleTable::new(), graphemes: GraphemeTable::new() }
+            Self { styles: StyleTable::new(), graphemes: GraphemeTable::new(), links: LinkTable::new() }
         }
 
         fn t(&self) -> Tables<'_> {
-            Tables::new(&self.styles, &self.graphemes)
+            Tables::new(&self.styles, &self.graphemes, &self.links)
         }
     }
 
@@ -1576,11 +1658,11 @@ mod tests {
         let mut out = Vec::new();
         let mut styles = StyleTable::new();
         let mut graphemes = GraphemeTable::new();
-        assert_eq!(sb.pop_wrapped_tail(&mut out, &mut styles, &mut graphemes, &mut []), 2);
+        assert_eq!(sb.pop_wrapped_tail(&mut out, &mut styles, &mut graphemes, &mut LinkTable::new(), &mut []), 2);
         assert_eq!(sb.len(), 1);
         assert_eq!(out.len(), 8);
         assert_eq!(styles.get(out[0].style()).fg, Color::Indexed(1));
-        assert_eq!(sb.pop_wrapped_tail(&mut out, &mut styles, &mut graphemes, &mut []), 0);
+        assert_eq!(sb.pop_wrapped_tail(&mut out, &mut styles, &mut graphemes, &mut LinkTable::new(), &mut []), 0);
         // Pushing continues from where it was.
         sb.push(&row("yz", 4), false, src.t());
         assert_eq!(all_text(&mut sb), ["x", "yz"]);
@@ -1607,7 +1689,7 @@ mod tests {
         sb.push(&b, true, src.t());
         let mut out = Vec::new();
         let (mut st, mut gr) = (StyleTable::new(), GraphemeTable::new());
-        while sb.pop_wrapped_tail(&mut out, &mut st, &mut gr, &mut []) > 0 {}
+        while sb.pop_wrapped_tail(&mut out, &mut st, &mut gr, &mut LinkTable::new(), &mut []) > 0 {}
         assert_eq!((sb.pages.len(), sb.len()), (1, 10));
         // In the first page id 1 is `red`: `blue` must not reuse it.
         sb.push(&b, false, src.t());
@@ -1807,6 +1889,50 @@ mod tests {
     }
 
     #[test]
+    fn links_are_stored_once_and_freed_with_their_last_page() {
+        let mut src = Src::new();
+        let ids: Vec<u16> = (0..3).map(|k| src.links.intern(&format!("id={k}\u{1f}https://e/{k}")).unwrap()).collect();
+        let cols = 100;
+        let mut sb = Scrollback::new(1000, cols);
+        sb.set_hot_rows(100);
+        for i in 0..1000 {
+            let mut r = row(&format!("line {i} {}", "x".repeat(80)), cols);
+            r[0] = r[0].with_link(ids[i % 3]);
+            sb.push(&r, false, src.t());
+        }
+        let (pages, cold) = sb.page_counts();
+        assert!(pages > 3 && cold > 0, "{pages} pages, {cold} cold");
+        // Three keys, whatever the number of pages that hold them.
+        assert_eq!(sb.links.len(), 3);
+        let first = sb_first(&mut sb);
+        for idx in [0, 1, 500, 999] {
+            let k = (idx + first) % 3;
+            let (cells, t) = sb.row(idx).unwrap();
+            assert_eq!(t.link(cells[0]).map(|l| l.uri.to_string()), Some(format!("https://e/{k}")));
+            assert_eq!(t.link(cells[1]), None);
+        }
+        // Rows of one link only from here on: the others go with the pages
+        // that held them (the one shared with the new rows too).
+        for _ in 0..1200 {
+            let mut r = row(&"y".repeat(90), cols);
+            r[0] = r[0].with_link(ids[0]);
+            sb.push(&r, false, src.t());
+        }
+        assert_eq!(sb.links.len(), 1);
+        sb.clear();
+        assert_eq!(sb.links.len(), 0);
+    }
+
+    /// The corpus index of the oldest row in
+    /// `links_are_stored_once_and_freed_with_their_last_page`.
+    fn sb_first(sb: &mut Scrollback) -> usize {
+        let (cells, t) = sb.row(0).unwrap();
+        let mut s = String::new();
+        cells.iter().for_each(|&c| t.push_text(c, &mut s));
+        s.split(' ').nth(1).and_then(|n| n.parse().ok()).unwrap_or(0)
+    }
+
+    #[test]
     fn clear_gives_every_page_back() {
         let src = Src::new();
         let mut sb = Scrollback::new(100_000, 100);
@@ -1875,7 +2001,7 @@ mod tests {
         }
     }
 
-    type Resolved = Vec<(String, Style, u8, u16)>;
+    type Resolved = Vec<(String, Style, u8, String)>;
 
     fn resolve(cells: &[Cell], t: Tables<'_>) -> Resolved {
         cells
@@ -1883,7 +2009,7 @@ mod tests {
             .map(|&c| {
                 let mut s = String::new();
                 t.push_text(c, &mut s);
-                (s, *t.style(c), c.flags(), c.link())
+                (s, *t.style(c), c.flags(), t.link_key(c).to_string())
             })
             .collect()
     }
@@ -1903,7 +2029,11 @@ mod tests {
         let mut i = 0;
         while i < n {
             let sid = ids[rng.below(ids.len())];
-            let link = if rng.below(20) == 0 { 7 } else { 0 };
+            let link = match rng.below(20) {
+                0 => src.links.intern(&format!("\u{1f}https://x/{}", rng.below(3))).unwrap(),
+                1 => src.links.intern("id=1\u{1f}file:///C:/a;b").unwrap(),
+                _ => 0,
+            };
             match rng.below(12) {
                 0 | 1 if i + 1 < cols => {
                     let c = if rng.below(2) == 0 {
@@ -2028,7 +2158,7 @@ mod tests {
         assert_eq!(sb.page_counts(), (2, 1));
         let mut out = Vec::new();
         let (mut st, mut gr) = (StyleTable::new(), GraphemeTable::new());
-        assert_eq!(sb.pop_wrapped_tail(&mut out, &mut st, &mut gr, &mut []), 1);
+        assert_eq!(sb.pop_wrapped_tail(&mut out, &mut st, &mut gr, &mut LinkTable::new(), &mut []), 1);
         assert_eq!(sb.page_counts(), (1, 0));
         sb.push(&row("tail", cols), false, src.t());
         let all = all_text(&mut sb);

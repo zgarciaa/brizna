@@ -70,7 +70,7 @@ const MIN_GC_AT: usize = 64;
 /// Indices must fit in the 21-bit codepoint field of a `Cell`.
 const CAPACITY: usize = 1 << 21;
 
-fn hash(s: &str) -> u64 {
+pub(crate) fn hash(s: &str) -> u64 {
     let mut h = DefaultHasher::new();
     s.hash(&mut h);
     h.finish()
@@ -85,6 +85,8 @@ pub struct GraphemeTable {
     lookup: HashMap<u64, u32>,
     free: Vec<u32>,
     gc_at: usize,
+    /// Most slots (ids must fit their cell field).
+    cap: usize,
 }
 
 impl Default for GraphemeTable {
@@ -95,7 +97,12 @@ impl Default for GraphemeTable {
 
 impl GraphemeTable {
     pub fn new() -> Self {
-        Self { entries: vec![Box::from("")], lookup: HashMap::new(), free: Vec::new(), gc_at: MIN_GC_AT }
+        Self::with_cap(CAPACITY)
+    }
+
+    /// A table of at most `cap` slots (slot 0 included).
+    pub(crate) fn with_cap(cap: usize) -> Self {
+        Self { entries: vec![Box::from("")], lookup: HashMap::new(), free: Vec::new(), gc_at: MIN_GC_AT, cap }
     }
 
     /// Index of `cluster`, inserting it if needed. `None` when full.
@@ -112,7 +119,7 @@ impl GraphemeTable {
                 self.entries[id as usize] = cluster.into();
                 id
             }
-            None if self.entries.len() < CAPACITY => {
+            None if self.entries.len() < self.cap => {
                 self.entries.push(cluster.into());
                 (self.entries.len() - 1) as u32
             }
@@ -172,7 +179,7 @@ impl GraphemeTable {
             self.free.shrink_to_fit();
         }
         self.lookup.shrink_to_fit();
-        self.gc_at = next_gc_at(self.len(), MIN_GC_AT, CAPACITY);
+        self.gc_at = next_gc_at(self.len(), MIN_GC_AT, self.cap);
     }
 }
 

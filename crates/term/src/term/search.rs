@@ -298,7 +298,7 @@ impl State {
         }
         let scr = &self.screens[0];
         let bottom = self.top_line + scr.lines() as u64;
-        let tables = Tables::new(&self.styles, &self.graphemes);
+        let tables = Tables::new(&self.styles, &self.graphemes, &self.links);
         while at < end.min(bottom) {
             let row = &scr.rows[(at - self.top_line) as usize];
             let n = content_len(&row.cells, row.wrapped);

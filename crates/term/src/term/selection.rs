@@ -143,7 +143,7 @@ impl State {
             return self.scrollback.row_wrapped(idx);
         }
         let row = &self.screens[self.alt as usize].rows[(line - self.top_line) as usize];
-        Some((&row.cells, Tables::new(&self.styles, &self.graphemes), row.wrapped))
+        Some((&row.cells, Tables::new(&self.styles, &self.graphemes, &self.links), row.wrapped))
     }
 
     fn wrapped(&mut self, line: u64) -> bool {

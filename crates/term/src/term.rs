@@ -20,6 +20,7 @@ use crate::blocks::BlockList;
 use crate::cell::{Cell, GRAPHEME, SPACER, WIDE};
 use crate::grapheme::{GraphemeTable, MAX_CLUSTER_BYTES};
 use crate::grid::{Row, Screen};
+use crate::link::{self, LinkTable};
 use crate::osc52::Osc52;
 use crate::reflow::{self, CursorPos};
 use crate::scrollback::Scrollback;
@@ -188,7 +189,12 @@ struct State {
     style_id: StyleId,
     styles: StyleTable,
     graphemes: GraphemeTable,
-    /// Scratch: mark bitsets for `collect` (styles, then graphemes).
+    links: LinkTable,
+    /// The open OSC 8 link printed chars get (0: none).
+    link_id: u16,
+    /// Scratch: the key of the OSC 8 link being opened.
+    link_buf: String,
+    /// Scratch: mark bitsets for `collect` (styles, graphemes, links).
     gc_marks: Vec<u64>,
     /// Scratch: the cluster being built when a zero-width codepoint arrives.
     cluster_buf: String,
@@ -249,6 +255,9 @@ impl Term {
                 style_id: 0,
                 styles: StyleTable::new(),
                 graphemes: GraphemeTable::new(),
+                links: LinkTable::new(),
+                link_id: 0,
+                link_buf: String::new(),
                 gc_marks: Vec::new(),
                 cluster_buf: String::new(),
                 top: 0,
@@ -318,7 +327,7 @@ impl Term {
 
     /// Tables for cells of the screens (scrollback rows bring their own).
     pub fn tables(&self) -> Tables<'_> {
-        Tables::new(&self.s.styles, &self.s.graphemes)
+        Tables::new(&self.s.styles, &self.s.graphemes, &self.s.links)
     }
 
     pub fn cursor_style(&self) -> CursorStyle {
@@ -376,7 +385,7 @@ impl Term {
     pub fn for_each_dirty_row(&mut self, mut f: impl FnMut(usize, &[Cell], Tables<'_>)) {
         let s = &mut self.s;
         let off = s.view_offset();
-        let tables = Tables::new(&s.styles, &s.graphemes);
+        let tables = Tables::new(&s.styles, &s.graphemes, &s.links);
         let full = s.full_damage || off > 0;
         let scr = &s.screens[s.alt as usize];
         let sb_rows = off.min(s.lines);
@@ -480,7 +489,7 @@ impl Term {
 
         // Primary screen.
         let mut head = Vec::new();
-        let popped = sb.pop_wrapped_tail(&mut head, &mut s.styles, &mut s.graphemes, &mut spots);
+        let popped = sb.pop_wrapped_tail(&mut head, &mut s.styles, &mut s.graphemes, &mut s.links, &mut spots);
         // Rows popped from below the view keep it in place; a view inside
         // them goes back to the bottom.
         offset = offset.and_then(|o| o.checked_sub(popped)).filter(|&o| o > 0);
@@ -494,7 +503,7 @@ impl Term {
         primary.reset_layout(cols);
         let sb_rows = sb.len();
         for row in &out.overflow {
-            sb.push(&row.cells, row.wrapped, Tables::new(&s.styles, &s.graphemes));
+            sb.push(&row.cells, row.wrapped, Tables::new(&s.styles, &s.graphemes, &s.links));
         }
         let evicted = (sb_rows + out.overflow.len()).saturating_sub(sb.len());
         s.display_offset = offset.map_or(0, |o| (o + out.overflow.len()).min(sb.len()));
@@ -599,27 +608,52 @@ impl State {
         self.graphemes.intern(cluster)
     }
 
-    /// Mark-and-sweep of the style and grapheme tables: frees every entry no
-    /// cell (nor the current pen) references anymore.
+    /// The id of link `key`, collecting first if the table is due.
+    fn intern_link(&mut self, key: &str) -> Option<u16> {
+        if self.links.needs_gc() {
+            self.collect();
+        }
+        self.links.intern(key)
+    }
+
+    /// OSC 8 (`OSC 8 ; params ; uri ST`): opens a link the next printed
+    /// chars get, or closes it (an empty URI). A link that is not kept (see
+    /// `link::osc8_key`) closes the open one too, as an unknown scheme does
+    /// in Ghostty.
+    fn osc_8(&mut self, params: &[&[u8]]) {
+        self.link_id = 0;
+        let mut key = std::mem::take(&mut self.link_buf);
+        if link::osc8_key(params, &mut key) {
+            self.link_id = self.intern_link(&key).unwrap_or(0);
+        }
+        self.link_buf = key;
+    }
+
+    /// Mark-and-sweep of the style, grapheme and link tables: frees every
+    /// entry no cell (nor the current pen) references anymore.
     fn collect(&mut self) {
         let sw = self.styles.slots().div_ceil(64);
         let gw = self.graphemes.slots().div_ceil(64);
+        let lw = self.links.slots().div_ceil(64);
         self.gc_marks.clear();
-        self.gc_marks.resize(sw + gw, 0);
-        let (sm, gm) = self.gc_marks.split_at_mut(sw);
-        let mut mark = |c: Cell| {
-            let st = c.style() as usize;
-            if let Some(w) = sm.get_mut(st / 64) {
-                *w |= 1 << (st % 64);
-            }
-            if c.is_grapheme() {
-                let g = c.codepoint() as usize;
-                if let Some(w) = gm.get_mut(g / 64) {
-                    *w |= 1 << (g % 64);
-                }
+        self.gc_marks.resize(sw + gw + lw, 0);
+        let (sm, rest) = self.gc_marks.split_at_mut(sw);
+        let (gm, lm) = rest.split_at_mut(gw);
+        let set = |marks: &mut [u64], id: usize| {
+            if let Some(w) = marks.get_mut(id / 64) {
+                *w |= 1 << (id % 64);
             }
         };
-        mark(Cell::blank(self.style_id));
+        let mut mark = |c: Cell| {
+            set(sm, c.style() as usize);
+            if c.is_grapheme() {
+                set(gm, c.codepoint() as usize);
+            }
+            if c.link() != 0 {
+                set(lm, c.link() as usize);
+            }
+        };
+        mark(Cell::blank(self.style_id).with_link(self.link_id));
         for scr in &self.screens {
             for row in &scr.rows {
                 row.cells.iter().for_each(|&c| mark(c));
@@ -627,6 +661,7 @@ impl State {
         }
         self.styles.sweep(sm);
         self.graphemes.sweep(gm);
+        self.links.sweep(lm);
     }
 
     /// Appends a zero-width codepoint (combining mark, ZWJ, variation
@@ -727,7 +762,7 @@ impl State {
         if to_scrollback {
             for i in 0..n {
                 let row = &self.screens[0].rows[start + i];
-                self.scrollback.push(&row.cells, row.wrapped, Tables::new(&self.styles, &self.graphemes));
+                self.scrollback.push(&row.cells, row.wrapped, Tables::new(&self.styles, &self.graphemes, &self.links));
                 self.top_line += 1;
                 if self.display_offset > 0 {
                     // Keep the content the user is looking at in place.
@@ -918,6 +953,8 @@ impl State {
         self.saved = [None, None];
         self.styles = StyleTable::new();
         self.graphemes = GraphemeTable::new();
+        self.links = LinkTable::new();
+        self.link_id = 0;
         self.set_style(Style::default());
         self.top = 0;
         self.bottom = lines - 1;
@@ -1178,15 +1215,15 @@ impl Perform for State {
             self.insert_blank_chars(w);
         }
         let (row, col) = (self.cursor.row, self.cursor.col);
-        let sid = self.style_id;
+        let (sid, link) = (self.style_id, self.link_id);
         let scr = self.scr();
         let cells = &mut scr.rows[row].cells;
         fix_wide_edges(cells, col, col + w);
         if w == 2 {
-            cells[col] = Cell::new(c, sid).with_flags(WIDE);
-            cells[col + 1] = Cell::blank(sid).with_flags(SPACER);
+            cells[col] = Cell::new(c, sid).with_flags(WIDE).with_link(link);
+            cells[col + 1] = Cell::blank(sid).with_flags(SPACER).with_link(link);
         } else {
-            cells[col] = Cell::new(c, sid);
+            cells[col] = Cell::new(c, sid).with_link(link);
         }
         scr.mark(row);
         let next = col + w;
@@ -1460,6 +1497,7 @@ impl Perform for State {
                 self.title = Some(String::from_utf8_lossy(&rest.join(&b';')).into_owned());
             }
             [b"133", rest @ ..] if !rest.is_empty() => self.osc_133(rest),
+            [b"8", ..] => self.osc_8(params),
             [b"7", _, ..] => self.osc_7(params),
             [b"9", b"9", _, ..] => self.osc_9_9(params),
             // OSC 52 never gets here (see `osc52.rs`).
@@ -2164,5 +2202,129 @@ mod tests {
         t.take_responses(&mut out);
         assert!(out.is_empty());
         assert_eq!(row_text(&t, 0), "x");
+    }
+
+    /// The link of a screen cell, as `(id, uri)`.
+    fn link_at(t: &Term, row: usize, col: usize) -> Option<(String, String)> {
+        t.tables().link(cell(t, row, col)).map(|l| (l.id.to_string(), l.uri.to_string()))
+    }
+
+    fn uri_at(t: &Term, row: usize, col: usize) -> Option<String> {
+        link_at(t, row, col).map(|(_, uri)| uri)
+    }
+
+    #[test]
+    fn osc8_opens_and_closes_a_link() {
+        let mut t = Term::new(20, 3, 100);
+        t.advance(b"a\x1b]8;;https://example.com/x\x1b\\link\x1b]8;;\x1b\\b");
+        assert_eq!(row_text(&t, 0), "alinkb");
+        assert_eq!(uri_at(&t, 0, 0), None);
+        for col in 1..5 {
+            assert_eq!(uri_at(&t, 0, col).as_deref(), Some("https://example.com/x"));
+        }
+        assert_eq!(uri_at(&t, 0, 5), None);
+        // BEL-terminated, an id among other options, `;` inside the URI.
+        t.advance(b"\r\n\x1b]8;foo=1:id=u-7%9;https://x.org/?a=1;b=2\x07L\x1b]8;;\x07");
+        assert_eq!(link_at(&t, 1, 0), Some(("u-7%9".into(), "https://x.org/?a=1;b=2".into())));
+        // Reopening with another URI switches links without a close.
+        t.advance(b"\r\n\x1b]8;;http://a\x1b\\A\x1b]8;;http://b\x1b\\B\x1b]8;;\x1b\\");
+        assert_eq!((uri_at(&t, 2, 0).as_deref(), uri_at(&t, 2, 1).as_deref()), (Some("http://a"), Some("http://b")));
+        // The same id and URI share one table entry.
+        let mut t = Term::new(20, 3, 100);
+        t.advance(b"\x1b]8;id=1;http://a\x1b\\x\x1b]8;;\x1b\\ \x1b]8;id=1;http://a\x1b\\y\x1b]8;;\x1b\\");
+        assert_eq!(cell(&t, 0, 0).link(), cell(&t, 0, 2).link());
+        assert_eq!(t.s.links.len(), 1);
+    }
+
+    #[test]
+    fn osc8_links_not_kept_close_the_open_one() {
+        let mut t = Term::new(20, 2, 100);
+        // No scheme: not a link, and it closes the open one.
+        t.advance(b"\x1b]8;;http://a\x1b\\x\x1b]8;;example.com\x1b\\y");
+        assert_eq!((uri_at(&t, 0, 0).as_deref(), uri_at(&t, 0, 1)), (Some("http://a"), None));
+        // ConPTY's own id for a link without one is dropped.
+        t.advance(b"\x1b]8;id=7052-3;http://c\x1b\\z\x1b]8;;\x1b\\");
+        assert_eq!(link_at(&t, 0, 2), Some((String::new(), "http://c".into())));
+        // A URI vte cut at its 1 KiB buffer is dropped, not stored cut.
+        let mut long = b"\x1b]8;;https://x/".to_vec();
+        long.extend(std::iter::repeat_n(b'a', 1100));
+        long.extend_from_slice(b"\x1b\\w\x1b]8;;\x1b\\");
+        t.advance(&long);
+        assert_eq!(row_text(&t, 0), "xyzw");
+        assert_eq!(uri_at(&t, 0, 3), None);
+    }
+
+    #[test]
+    fn osc8_links_on_wide_chars_erases_and_ris() {
+        let mut t = Term::new(10, 2, 100);
+        t.advance("\x1b]8;;http://a\x1b\\日x".as_bytes());
+        // Both halves of a wide char carry the link.
+        assert_eq!(cell(&t, 0, 0).link(), cell(&t, 0, 1).link());
+        assert_ne!(cell(&t, 0, 0).link(), 0);
+        // Erased cells have none, even with the link still open.
+        t.advance(b"\x1b[1;1H\x1b[K");
+        assert_eq!(uri_at(&t, 0, 0), None);
+        t.advance(b"y");
+        assert_eq!(uri_at(&t, 0, 0).as_deref(), Some("http://a"));
+        // RIS closes it and frees the table.
+        t.advance(b"\x1bcz");
+        assert_eq!(uri_at(&t, 0, 0), None);
+        assert!(t.s.links.is_empty());
+    }
+
+    #[test]
+    fn osc8_links_through_wraps_reflow_and_the_scrollback() {
+        let mut t = Term::new(6, 2, 100);
+        // A link across a soft wrap.
+        t.advance(b"ab\x1b]8;id=1;http://wrap\x1b\\cdefgh\x1b]8;;\x1b\\i");
+        assert_eq!((row_text(&t, 0), row_text(&t, 1)), ("abcdef".into(), "ghi".into()));
+        assert_eq!(uri_at(&t, 1, 1).as_deref(), Some("http://wrap"));
+        assert_eq!(uri_at(&t, 1, 2), None);
+        // Wider and narrower: the cells keep their links.
+        t.resize(12, 2);
+        assert_eq!(row_text(&t, 0), "abcdefghi");
+        assert_eq!((uri_at(&t, 0, 1), uri_at(&t, 0, 2).as_deref()), (None, Some("http://wrap")));
+        assert_eq!((uri_at(&t, 0, 7).as_deref(), uri_at(&t, 0, 8)), (Some("http://wrap"), None));
+        // Narrower: the line's head goes into the scrollback, whose page
+        // owns the link, while its tail stays on the screen.
+        t.resize(4, 2);
+        assert_eq!((row_text(&t, 0), row_text(&t, 1)), ("efgh".into(), "i".into()));
+        let first = t.first_line();
+        let (cells, tables) = t.line_cells(first).unwrap();
+        let uris: Vec<_> = cells.iter().map(|&c| tables.link(c).map(|l| l.uri.to_string())).collect();
+        assert_eq!(uris, [None, None, Some("http://wrap".to_string()), Some("http://wrap".to_string())]);
+        assert_eq!(tables.link(cells[2]).map(|l| l.id), Some("1"));
+        assert_eq!(uri_at(&t, 0, 3).as_deref(), Some("http://wrap"));
+        // Wider again: the head comes back to the screen, still linked.
+        t.resize(12, 2);
+        assert_eq!(row_text(&t, 0), "abcdefghi");
+        assert_eq!((uri_at(&t, 0, 1), uri_at(&t, 0, 2).as_deref()), (None, Some("http://wrap")));
+        assert_eq!((uri_at(&t, 0, 7).as_deref(), uri_at(&t, 0, 8)), (Some("http://wrap"), None));
+    }
+
+    #[test]
+    fn osc8_links_survive_cold_pages_and_free_with_their_lines() {
+        let mut t = Term::new(10, 2, 10_000);
+        t.s.scrollback.set_hot_rows(8);
+        for i in 0..3000 {
+            t.advance(format!("\x1b]8;id={};https://e.com/{}\x1b\\L{i}\x1b]8;;\x1b\\ x\r\n", i % 5, i % 5).as_bytes());
+        }
+        let (hot, cold) = t.s.scrollback.page_counts();
+        assert!(cold > 0, "hot {hot}, cold {cold}");
+        // The oldest line is in a cold page: decoded with its links.
+        let first = t.first_line();
+        let (cells, tables) = t.line_cells(first).unwrap();
+        assert_eq!(tables.link(cells[0]), Some(link::Link { id: "0", uri: "https://e.com/0" }));
+        assert_eq!(tables.link(cells[3]), None);
+        let (cells, tables) = t.line_cells(first + 7).unwrap();
+        assert_eq!(tables.link(cells[1]).map(|l| l.uri), Some("https://e.com/2"));
+        // The screen's table holds only what the screen shows.
+        t.s.collect();
+        assert!(t.s.links.len() <= 2, "{}", t.s.links.len());
+        // Clearing the screen and the scrollback frees them all.
+        t.advance(b"\x1b[3J\x1b[2J");
+        t.s.collect();
+        assert!(t.s.links.is_empty());
+        assert_eq!(t.scrollback_len(), 0);
     }
 }

@@ -75,7 +75,7 @@ impl Term {
             return None;
         }
         let r = line.checked_sub(s.top_line).map(|r| r as usize).filter(|&r| r < s.lines)?;
-        Some((&s.screens[0].rows[r].cells, Tables::new(&s.styles, &s.graphemes)))
+        Some((&s.screens[0].rows[r].cells, Tables::new(&s.styles, &s.graphemes, &s.links)))
     }
 }
 
