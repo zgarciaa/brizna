@@ -119,8 +119,19 @@ fn editor(s: &mut String) {
     s.push_str("\x1b[33m6e70215\x1b[0m feat(term): track the working directory\r\n");
     s.push_str("\x1b]133;D;0\x07\r\n");
     s.push_str(&format!("{A}{prompt}{B}"));
-    s.push_str("\x1b]0;bench:editor-type#1 git commit -m \"feat(app): the input editor 日本\"\x07");
+    s.push_str(&format!("\x1b]0;bench:editor-type#1 {EDITOR_TYPED}\x07"));
 }
+
+/// What `screenshot --sample editor` types: a command, a parameter, a
+/// string, a pipe and a variable, colored the same in both dialects (the
+/// sample's shell is not pwsh), with a CJK word.
+const EDITOR_TYPED: &str = "Get-ChildItem -Filter \"*.rs\" | sls $日本";
+/// The sample's history: the entry the typed text suggests (the newest),
+/// and an older one that goes on with the letters the sample types later
+/// (`c`, `d`, …), so a suggestion keeps showing while `alloc-count` checks
+/// the frames.
+pub const EDITOR_HISTORY: &str = "Get-ChildItem -Filter \"*.rs\" | sls $日本cdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz\n\
+                                  Get-ChildItem -Filter \"*.rs\" | sls $日本 -List | measure\n";
 
 /// The shell of `screenshot --sample blocks`: finished command blocks as
 /// the shell integration prints them, timed by pauses between `C` and `D`
@@ -519,6 +530,12 @@ pub fn screenshot(args: &[String]) -> Result<bool, String> {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("brizna")).map_err(|e| format!("create {}: {e}", dir.display()))?;
     write_config(&dir, themes[0], &shot)?;
+    // The editor sample's history (`Launched::spawn` points `BRIZNA_HISTORY`
+    // at it), for the suggestion after the typed text.
+    if shot.shell == "editor-sample" {
+        let path = dir.join("brizna").join("history");
+        std::fs::write(&path, EDITOR_HISTORY).map_err(|e| format!("write {}: {e}", path.display()))?;
+    }
 
     let mut t = Launched::spawn(&exe, &[("APPDATA", &dir)])?;
     // The title can come before the first frame's log line.
