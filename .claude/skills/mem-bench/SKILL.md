@@ -44,10 +44,12 @@ not as a failure. Design: `docs/phase-3/m02-measurement.md`.
 `history` writes 10k commands (~40 B, one in fifty multi-line) to the
 scenario's history file (`BRIZNA_HISTORY`, which `xtask` sets inside the
 scenario directory for every launch with its own `APPDATA`), checks with
-`bench:history` that nothing is loaded at idle, loads it as the first Up
-would (`bench:history load`: < 20 ms, < 1 MB over idle), then minimizes
-the window and checks that it was dropped. Design:
-`docs/phase-3/m08-history.md`.
+`bench:history` that nothing is loaded at idle, loads it as the first
+keystroke would (`bench:history load`: < 20 ms, < 1 MB over idle), looks up
+the editor's suggestion over it with a match and with none
+(`bench:history suggest <text>`: < 1 ms each), then minimizes the window
+and checks that it was dropped. Design: `docs/phase-3/m08-history.md`,
+`docs/phase-3/m12-suggestions.md`.
 
 The `tabs`, `minimized` and `windows` scenarios use `xtask bench-shell` as the shell
 (config under `target\mem-bench\<scenario>`) and drive it through command
