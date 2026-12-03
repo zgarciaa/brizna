@@ -110,7 +110,7 @@ memory back on close; `scrollback` +9.3 MB.
 list's capacity, unchanged), but its whole-process delta moved between
 **+53.7 and +90 B** over eight runs with the cards: four under the 64 B
 budget (+53.7, +55.7, +56.5, +58.2) and four over it (+68, +70, +87,
-+90), against +54.1 B for a build of `ac51295` the same day and +53 /
++90), against +54.1 B for a build of `2e83750` the same day and +53 /
 +54 B for two runs that skipped the duration text. The sample with the marks is 18.4–18.5 MB with the cards
 and 18.2 MB without them; the sample without marks moves between 17.7 and
 18.0 MB, which is most of the spread. So drawing the cards costs a fixed
