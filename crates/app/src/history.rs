@@ -437,10 +437,15 @@ pub fn walk_step(walk: &mut Option<Walk>, editor: &mut Editor, history: &mut His
     next.is_some()
 }
 
+/// Whether a walk shows an entry in `editor` (no edit since its last step).
+pub fn walk_showing(walk: &Option<Walk>, editor: &Editor) -> bool {
+    walk.as_ref().is_some_and(|k| k.revision == editor.revision() && k.recalled)
+}
+
 /// Esc while a walk shows an entry: the typed text comes back and the walk
 /// ends. Returns `false` (Esc does what it does without a walk) otherwise.
 pub fn walk_escape(walk: &mut Option<Walk>, editor: &mut Editor) -> bool {
-    let showing = walk.as_ref().is_some_and(|k| k.revision == editor.revision() && k.recalled);
+    let showing = walk_showing(walk, editor);
     if let Some(k) = walk.take_if(|_| showing) {
         editor.recall(&k.prefix, true);
     }
