@@ -96,6 +96,11 @@ pub struct ScrollbackConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct EditorConfig {
     pub enabled: bool,
+    /// The newest history entry that starts with the buffer, shown after
+    /// the cursor (Right or End takes it).
+    pub suggestions: bool,
+    /// The buffer colored by token kind, as PSReadLine colors its line.
+    pub highlight: bool,
 }
 
 /// Which GPU to use on hybrid (iGPU + dGPU) machines.
@@ -130,7 +135,7 @@ impl Default for ShellConfig {
 
 impl Default for EditorConfig {
     fn default() -> Self {
-        Self { enabled: true }
+        Self { enabled: true, suggestions: true, highlight: true }
     }
 }
 
@@ -179,6 +184,10 @@ lines = 10000
 [editor]
 # brizna's own line editor at the prompt (needs the shell integration).
 enabled = true
+# The newest matching history entry after the cursor; Right or End takes it.
+suggestions = true
+# Colors the line by token (command, parameter, string...), as PSReadLine.
+highlight = true
 "#;
 
 pub fn config_path() -> Option<PathBuf> {
@@ -346,6 +355,13 @@ mod tests {
         let c = parse("[shell]\nintegration = false\n[editor]\nenabled = false\n").unwrap();
         assert!(!c.shell.integration && !c.editor.enabled);
         assert!(parse("[editor]\nenable = true\n").is_err());
+        // Suggestions and highlighting: on by default, each on its own.
+        let c = parse("").unwrap();
+        assert!(c.editor.suggestions && c.editor.highlight);
+        let c = parse("[editor]\nsuggestions = false\n").unwrap();
+        assert!(c.editor.enabled && !c.editor.suggestions && c.editor.highlight);
+        let c = parse("[editor]\nhighlight = false\n").unwrap();
+        assert!(c.editor.enabled && c.editor.suggestions && !c.editor.highlight);
     }
 
     #[test]
