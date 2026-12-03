@@ -90,11 +90,13 @@ under `C:\Program Files (x86)\Windows Kits\10\bin\<ver>\x64` or via `FXC`.
 - Theme colors (`DARK`, `LIGHT` in `crates/theme`) must keep passing the
   WCAG contrast tests there; review a change with `cargo xtask screenshot`.
 - Git: personal repo `zgarciaa/brizna`, public. Commits use the repo-local
-  identity (`zgarciaa`, GitHub noreply email, never a personal address);
-  push over SSH. `main` is protected
+  identity (`zgarciaa`, GitHub noreply email, never a personal address) and
+  are pushed over SSH. `main` is protected
   ([docs/repo-settings.md](docs/repo-settings.md)): no force push or
   deletion for anyone; changes go through a PR with green CI (`check` on
   Windows, `deny`), merged by rebase only. The owner can bypass the PR rule;
   push straight to `main` only when the owner says so (e.g. a `docs:`
   results commit), otherwise work on a branch and open a PR. Contributor
-  rules: [CONTRIBUTING.md](CONTRIBUTING.md). Create or manage the GitHub repo with `gh`.
+  rules: [CONTRIBUTING.md](CONTRIBUTING.md). Create or manage the GitHub
+  repo with `gh`. The owner's local setup (SSH host, which `gh` account) is
+  in their user-level CLAUDE.md, not in this repo.

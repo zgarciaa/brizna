@@ -118,8 +118,8 @@ lines.
 ## Results
 
 Release build, Intel UHD (low-power adapter), 1400×800 logical window
-(132×37 cells). Commits `bfb522e`, `bbafdfd`, `4116482`, `fa34258`,
-`c19249e`.
+(132×37 cells). Commits `0ab037e`, `29aeb78`, `bad639b`, `12542ac`,
+`790b56f`.
 
 | Done when | Result |
 |---|---|

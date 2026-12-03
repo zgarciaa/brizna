@@ -2,7 +2,8 @@
 
 The GitHub settings of `zgarciaa/brizna`, written down so they can be checked
 and reapplied. Decided by the owner on 2026-12-03, when the repo was prepared
-to go public (the same settings as `zgarciaa/kerux`). Commands use `gh`; `R=zgarciaa/brizna`.
+to go public (the same settings as `zgarciaa/kerux`). Commands use `gh`;
+`R=zgarciaa/brizna`.
 
 ## Branches and merges
 
@@ -78,3 +79,7 @@ instead of a personal one, and the repo was recreated so that no copy of
 the old commits stayed on GitHub. Pull requests #1–#5 (Phase 3 milestones 4
 to 10, all merged) belonged to the first repo and are gone; their commits
 are in `main` and their results in the milestone files.
+
+It was recreated a second time the same day, shortly after going public,
+to take notes about the owner's local setup out of the history; only its
+first CI run went with it.
