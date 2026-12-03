@@ -16,6 +16,7 @@
 //! are refilled from the terminal when its size changes.
 
 use crate::editor::{Editor, cluster_width};
+use crate::highlight::{Dialect, Kind, Lexer};
 use crate::snapshot;
 use brizna_config::CursorShape as CfgCursor;
 use brizna_render::{CursorShape, Frame, FrameCell, FrameCursor, cell_flags};
@@ -26,6 +27,17 @@ use brizna_theme::{Rgba, Theme};
 
 /// Rows the dock takes at most: one plus six for a multi-line buffer.
 pub const MAX_LINES: usize = 7;
+
+/// What the editor's text gets besides its chars: token colors and the
+/// suggestion after the cursor.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Extras<'a> {
+    /// Colors the buffer by token kind (`[editor] highlight`).
+    pub highlight: Option<Dialect>,
+    /// The suggestion's text after the buffer (`suggest::Suggest::tail`),
+    /// drawn as a ghost after the cursor.
+    pub suggestion: Option<&'a str>,
+}
 
 /// A pane's dock state.
 #[derive(Default)]
@@ -161,15 +173,17 @@ impl<F: FnMut(usize, usize, FrameCell)> Pen<F> {
 }
 
 /// Lays the dock out: the prompt's cells from `A` to `B`, then the buffer
-/// with the IME composition at its cursor, wrapped at `cols`. `put` gets
-/// each cell's laid-out row and column. Returns the rows used and the
-/// caret's (row, col).
+/// (colored by token with `extras.highlight`) with the IME composition at
+/// its cursor, wrapped at `cols`, then the suggestion. `put` gets each
+/// cell's laid-out row and column. Returns the rows used and the caret's
+/// (row, col).
 #[allow(clippy::too_many_arguments)]
 fn lay_out(
     term: &Term,
     prompt: PromptInfo,
     editor: &Editor,
     preedit: &str,
+    extras: Extras,
     cols: usize,
     theme: &Theme,
     reverse: bool,
@@ -212,6 +226,7 @@ fn lay_out(
     let cursor = editor.cursor();
     let fg = theme.foreground.0;
     let mut caret = None;
+    let mut lexer = extras.highlight.map(Lexer::new);
     let composing = |pen: &mut Pen<_>| {
         for c in preedit.chars() {
             let w = brizna_term::grapheme::char_width(c).unwrap_or(1);
@@ -227,6 +242,7 @@ fn lay_out(
         }
         let j = next_cluster(text, i);
         let cluster = &text[i..j];
+        let fg = lexer.as_mut().map_or(Kind::Default, |l| l.next(&text[i..])).color(theme);
         if cluster == "\n" {
             pen.newline();
         } else {
@@ -243,8 +259,44 @@ fn lay_out(
         i = j;
     }
     let caret = caret.unwrap_or_else(|| composing(&mut pen));
+    if let Some(ghost) = extras.suggestion {
+        suggestion(&mut pen, ghost, theme);
+    }
     let rows = (pen.row + 1).max(caret.0 + 1);
     (rows, caret)
+}
+
+/// The suggestion after the caret, in `block_meta` and italic, cut at the
+/// end of the caret's row so it never grows the dock: its first line, then
+/// `…` when it has more.
+fn suggestion<F: FnMut(usize, usize, FrameCell)>(pen: &mut Pen<F>, ghost: &str, theme: &Theme) {
+    let (bg, fg) = (theme.block_header.0, theme.block_meta.0);
+    if pen.col >= pen.cols {
+        pen.newline();
+    }
+    let (line, more) = match ghost.find('\n') {
+        Some(n) => (&ghost[..n], true),
+        None => (ghost, false),
+    };
+    let mut i = 0;
+    while i < line.len() {
+        let j = next_cluster(line, i);
+        let cluster = &line[i..j];
+        let w = cluster_width(cluster);
+        if pen.col + w > pen.cols {
+            return;
+        }
+        let ch = match cluster.chars().next() {
+            Some('\t') | None => ' ',
+            Some(c) => c,
+        };
+        let flags = cell_flags::ITALIC | if w == 2 { cell_flags::WIDE } else { 0 };
+        pen.cell(FrameCell { ch: ch as u32, fg, bg, ul: fg, flags }, w);
+        i = j;
+    }
+    if more && pen.col < pen.cols {
+        pen.cell(FrameCell { ch: '…' as u32, fg, bg, ul: fg, flags: cell_flags::ITALIC }, 1);
+    }
 }
 
 /// Copies the damaged rows of `term` into `frame` (`snapshot::update`)
@@ -254,6 +306,7 @@ fn lay_out(
 pub fn update(
     dock: &mut Dock,
     editor: &Editor,
+    extras: Extras,
     enabled: bool,
     frame: &mut Frame,
     term: &mut Term,
@@ -266,7 +319,7 @@ pub fn update(
     let reverse = term.modes().reverse_screen;
     let mut plan = None;
     if let Some(p) = prompt {
-        let (total, caret) = lay_out(term, p, editor, &dock.preedit, cols, theme, reverse, |_, _, _| {});
+        let (total, caret) = lay_out(term, p, editor, &dock.preedit, extras, cols, theme, reverse, |_, _, _| {});
         let lines = total.min(MAX_LINES).min(rows);
         if caret.0 < dock.scroll {
             dock.scroll = caret.0;
@@ -321,7 +374,7 @@ pub fn update(
         frame.row_mut(r).fill(empty);
     }
     let (scroll, top) = (dock.scroll, shown.top);
-    lay_out(term, p, editor, &dock.preedit, cols, theme, reverse, |row, col, cell| {
+    lay_out(term, p, editor, &dock.preedit, extras, cols, theme, reverse, |row, col, cell| {
         if row >= scroll && row < scroll + lines && col < cols {
             frame.row_mut(top + row - scroll)[col] = cell;
         }
@@ -401,7 +454,7 @@ mod tests {
     }
 
     fn draw(dock: &mut Dock, e: &Editor, t: &mut Term, f: &mut Frame) -> bool {
-        let shown = update(dock, e, true, f, t, &DARK, CfgCursor::Bar, true);
+        let shown = update(dock, e, Extras::default(), true, f, t, &DARK, CfgCursor::Bar, true);
         t.clear_damage();
         shown
     }
@@ -551,6 +604,55 @@ mod tests {
     }
 
     #[test]
+    fn token_colors_and_the_suggestion() {
+        let mut t = at_prompt();
+        let (mut dock, mut e, mut f) = (Dock::default(), Editor::default(), Frame::default());
+        e.type_text("ls -a");
+        let mut draw_with = |e: &Editor, extras: Extras, f: &mut Frame| {
+            update(&mut dock, e, extras, true, f, &mut t, &DARK, CfgCursor::Bar, true);
+            t.clear_damage();
+            dock.top()
+        };
+        // "$ ls -a" in 12 columns, then the suggestion cut at the row's end:
+        // it never grows the dock.
+        let extras = Extras { highlight: Some(Dialect::Posix), suggestion: Some(" xyz123456") };
+        assert_eq!(draw_with(&e, extras, &mut f), Some(5));
+        assert_eq!(row_text(&mut f, 5), "$ ls -a xyz1");
+        let row = f.row_mut(5).to_vec();
+        assert_eq!((row[2].fg, row[3].fg), (DARK.ansi[11].0, DARK.ansi[11].0));
+        assert_eq!(row[4].fg, DARK.foreground.0);
+        assert_eq!((row[5].fg, row[6].fg), (DARK.ansi[8].0, DARK.ansi[8].0));
+        assert!(row[2].flags & cell_flags::ITALIC == 0);
+        for c in &row[7..12] {
+            assert_eq!(
+                (c.fg, c.bg, c.flags & cell_flags::ITALIC),
+                (DARK.block_meta.0, DARK.block_header.0, cell_flags::ITALIC)
+            );
+        }
+        // The caret stays after the typed text.
+        assert_eq!(f.cursor.map(|c| (c.row, c.col)), Some((5, 7)));
+        // A multi-line entry: its first line, then an ellipsis.
+        let extras = Extras { highlight: None, suggestion: Some("x\ny") };
+        draw_with(&e, extras, &mut f);
+        assert_eq!(row_text(&mut f, 5), "$ ls -ax…");
+        // Without highlighting the text is the foreground.
+        assert!(f.row_mut(5)[2..7].iter().all(|c| c.fg == DARK.foreground.0));
+        // A selection blends over the token colors.
+        e.left(false, true);
+        let extras = Extras { highlight: Some(Dialect::Posix), suggestion: None };
+        draw_with(&e, extras, &mut f);
+        let c = f.row_mut(5)[6];
+        assert_eq!((c.fg, c.bg), (DARK.ansi[8].0, DARK.selection.over(DARK.block_header).0));
+        // A buffer that fills its row: the suggestion starts the caret's row.
+        let mut e = Editor::default();
+        e.type_text("abcdefghij");
+        let extras = Extras { highlight: None, suggestion: Some("kl") };
+        assert_eq!(draw_with(&e, extras, &mut f), Some(4));
+        assert_eq!((row_text(&mut f, 4), row_text(&mut f, 5)), ("$ abcdefghij".into(), "kl".into()));
+        assert_eq!(f.cursor.map(|c| (c.row, c.col)), Some((5, 0)));
+    }
+
+    #[test]
     fn inactive_without_a_prompt_or_with_the_screen_taken() {
         let mut e = Editor::default();
         e.type_text("x");
@@ -576,6 +678,6 @@ mod tests {
         assert!(!draw(&mut dock, &e, &mut t, &mut f));
         // Disabled in the config.
         let mut t = at_prompt();
-        assert!(!update(&mut dock, &e, false, &mut f, &mut t, &DARK, CfgCursor::Bar, true));
+        assert!(!update(&mut dock, &e, Extras::default(), false, &mut f, &mut t, &DARK, CfgCursor::Bar, true));
     }
 }

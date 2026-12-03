@@ -9,6 +9,7 @@ use crate::panes::{self, Divider, Metrics, PaneTree};
 use crate::scrollbar::ScrollInfo;
 use crate::search::SearchBar;
 use crate::session::Session;
+use crate::suggest::Suggest;
 use brizna_render::{Frame, Rect};
 use brizna_term::MouseMode;
 use std::time::Instant;
@@ -49,6 +50,8 @@ pub struct Pane {
     pub dock: Dock,
     /// The editor's Up / Down walk through the history, if one began.
     pub walk: Option<Walk>,
+    /// The editor's inline suggestion: its last history lookup.
+    pub suggest: Suggest,
     /// The block cards the last frame drew, and the view they were
     /// collected for (reused every frame).
     pub cards: Vec<Card>,
@@ -85,6 +88,7 @@ impl Pane {
             editor: Editor::default(),
             dock: Dock::default(),
             walk: None,
+            suggest: Suggest::default(),
             cards: Vec::new(),
             view: View::default(),
             sticky: None,

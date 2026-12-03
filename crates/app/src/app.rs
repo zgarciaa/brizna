@@ -14,6 +14,7 @@ use crate::cloak;
 use crate::config_watch;
 use crate::dock;
 use crate::editor::{self, Editor, Multiline};
+use crate::highlight::Dialect;
 use crate::history::{self, History};
 use crate::input::{ALT_ENTER, ALT_V, Mods, encode_key, encode_paste, encode_win32, is_modifier, shift_enter_as_alt};
 use crate::keymap::{self, Action as KeyAction};
@@ -25,6 +26,7 @@ use crate::scrollbar::{self, ScrollInfo};
 use crate::search::{self, SearchBar};
 use crate::session::Session;
 use crate::shell::{self, ShellKind, StartDir};
+use crate::suggest;
 use crate::system_theme;
 use crate::tabs::{self, Pane, PaneId, Tab};
 use crate::ui_sample;
@@ -1305,6 +1307,18 @@ impl App {
             let focused = tab.focus == tab.panes[p].id;
             let pane = &mut tab.panes[p];
             pane.session.wakeup_pending.store(false, Ordering::Release);
+            // The suggestion is looked up again only after an edit (the
+            // first one loads the history), before the terminal's lock.
+            let ecfg = &self.cfg.editor;
+            let suggestion = ecfg.suggestions.then(|| {
+                pane.suggest.refresh(&pane.editor, &mut self.history);
+                let walking = history::walk_showing(&pane.walk, &pane.editor);
+                pane.suggest.tail(&pane.editor, !pane.dock.preedit.is_empty(), walking, &self.history)
+            });
+            let extras = dock::Extras {
+                highlight: ecfg.highlight.then(|| Dialect::of(pane.session.kind)),
+                suggestion: suggestion.flatten(),
+            };
             let outbox = {
                 let mut term = pane.session.term.lock();
                 pane.mouse_mode = term.modes().mouse;
@@ -1326,8 +1340,17 @@ impl App {
                     term.mark_all_dirty();
                 }
                 let (dock, editor, frame) = (&mut pane.dock, &pane.editor, &mut pane.frame);
-                let shown =
-                    dock::update(dock, editor, enabled, frame, &mut term, self.theme, cursor, win.focused && focused);
+                let shown = dock::update(
+                    dock,
+                    editor,
+                    extras,
+                    enabled,
+                    frame,
+                    &mut term,
+                    self.theme,
+                    cursor,
+                    win.focused && focused,
+                );
                 if let Some(card) = sticky.filter(|_| pane.dock.top().is_none_or(|d| d > 0)) {
                     blocks::write_sticky(&mut pane.frame, &mut term, &card, self.theme);
                     // The cursor never shows over the pinned header.
@@ -2800,15 +2823,27 @@ impl App {
             }
             // The history: `load` loads it as the first Up would; acked with
             // whether it is loaded, its entries and heap bytes, and how long
-            // the last load took (`--scenario history`).
+            // the last load took (`--scenario history`). `suggest <text>`
+            // looks up the suggestion for that buffer as a keystroke does
+            // (loading the history first if needed), and adds whether it
+            // found one and how long the lookup took.
             BenchOp::History => {
-                if args.trim() == "load" {
+                let args = args.trim();
+                if args == "load" {
                     self.history.load();
+                }
+                let mut found = String::new();
+                if let Some(text) = args.strip_prefix("suggest ") {
+                    let entries = self.history.load();
+                    let t0 = Instant::now();
+                    let hit = suggest::find(entries, text);
+                    let ns = t0.elapsed().as_nanos();
+                    found = format!(" found={} suggest_ns={ns}", u8::from(hit.is_some()));
                 }
                 let h = &self.history;
                 let (entries, bytes) = h.loaded().map_or((0, 0), |e| (e.len(), e.heap_bytes()));
                 eprintln!(
-                    "bench op=history loaded={} entries={entries} bytes={bytes} load_us={}",
+                    "bench op=history loaded={} entries={entries} bytes={bytes} load_us={}{found}",
                     u8::from(h.loaded().is_some()),
                     h.last_load.as_micros()
                 );
@@ -2919,7 +2954,11 @@ impl App {
     /// handover's buffer, Ctrl+C's emptied line).
     fn editor_key(&mut self, w: usize, event: &KeyEvent, mods: Mods) -> bool {
         let hwnd = self.windows[w].hwnd;
-        let Some((pane, mode, prompt, grid_sel)) = self.editor_target(w) else { return false };
+        let suggestions = self.cfg.editor.suggestions;
+        // The free function, so the history can be borrowed alongside.
+        let Some((pane, mode, prompt, grid_sel)) = editor_target(&mut self.windows, self.cfg.editor.enabled, w) else {
+            return false;
+        };
         // The release of a key the editor took (or of one pressed before
         // the prompt) goes nowhere.
         if event.state != ElementState::Pressed {
@@ -2935,6 +2974,14 @@ impl App {
         let ch = |c: &str| matches!(key, Key::Character(s) if s.eq_ignore_ascii_case(c));
         // Up (`true`) or Down past the buffer's first or last line.
         let mut walk = None;
+        // Right or End (all of it), Ctrl+Right (its next word): the
+        // suggestion, if one shows at the end of the buffer.
+        let composing = !pane.dock.preedit.is_empty();
+        let walking = history::walk_showing(&pane.walk, e);
+        let history = &mut self.history;
+        let mut accept = |e: &mut Editor, word: bool| {
+            suggestions && suggest::accept(&mut pane.suggest, e, composing, walking, history, word)
+        };
         match key {
             Key::Named(NamedKey::Enter) if !ctrl && !alt => {
                 if shift {
@@ -2951,7 +2998,11 @@ impl App {
             Key::Named(NamedKey::Tab) if !ctrl && !alt => return self.editor_handover(w, mode, prompt),
             _ if ctrl && !alt && !shift && ch("r") => return self.editor_handover(w, mode, prompt),
             Key::Named(NamedKey::ArrowLeft) if !alt => e.left(ctrl, shift),
-            Key::Named(NamedKey::ArrowRight) if !alt => e.right(ctrl, shift),
+            Key::Named(NamedKey::ArrowRight) if !alt => {
+                if shift || !accept(e, ctrl) {
+                    e.right(ctrl, shift);
+                }
+            }
             // At the first or last line: the history.
             Key::Named(NamedKey::ArrowUp) if !ctrl && !alt => {
                 if !e.up(shift) && !shift {
@@ -2964,7 +3015,11 @@ impl App {
                 }
             }
             Key::Named(NamedKey::Home) if !alt => e.home(ctrl, shift),
-            Key::Named(NamedKey::End) if !alt => e.end(ctrl, shift),
+            Key::Named(NamedKey::End) if !alt => {
+                if shift || ctrl || !accept(e, false) {
+                    e.end(ctrl, shift);
+                }
+            }
             Key::Named(NamedKey::Backspace) if !alt => e.backspace(ctrl),
             Key::Named(NamedKey::Delete) if !alt => e.delete(ctrl),
             // In a history walk Esc gives the typed text back.
