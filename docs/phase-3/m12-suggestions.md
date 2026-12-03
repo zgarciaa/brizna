@@ -1,6 +1,6 @@
 # Phase 3, milestone 12 — Suggestions and highlighting
 
-[Phase 3](README.md) · Proposed 2026-12-03
+[Phase 3](README.md) · Done 2026-12-03
 
 ## Goal
 
@@ -21,6 +21,34 @@ PSReadLine's default colors; the new contrast tests pass in both themes;
 dock; idle unchanged.
 
 ## Design
+
+Changed from the proposal while building it:
+
+- **Two light-theme colors are darker.** On the light theme's
+  `block_header` (`#eceef2`), cyan `#11798a` was 4.38:1 and bright green
+  `#23802a` 4.31:1. They are now `#0f7487` (4.67:1) and `#217a28`
+  (4.66:1). Both only gain contrast on the light backgrounds, so terminal
+  output stays as readable as before.
+- **The lookup runs in the frame, before the terminal's lock**, when it
+  finds a new editor revision or history generation. That happens once
+  per edit, whatever made it (a key, a paste, an IME commit, a bench op).
+  Accepting refreshes first, so a key pressed before the next frame still
+  takes the current suggestion. A buffer that still has text when the
+  window comes back from minimized loads the history again on that frame.
+- **Shift+Right and Shift+End select** as before, and Ctrl+End still goes
+  to the buffer's end: only Right, End and Ctrl+Right accept.
+- **PSReadLine 2.4.5's defaults, checked:** `Get-PSReadLineOption` gives
+  command `93`, parameter and operator `90`, string `36`, variable and
+  keyword `92`, comment `32`, number `97`, type, member and default token
+  `37`, inline prediction `97;2;3`: the table below as proposed.
+- **`screenshot --sample editor`** types
+  `Get-ChildItem -Filter "*.rs" | sls $日本`. Its history suggests
+  ` -List | measure`, and holds an older entry that goes on with the
+  letters the sample types after 20 s, so a suggestion keeps showing while
+  `alloc-count` checks the frames. The sample's shell is not pwsh, so the
+  line is one that colors the same in both dialects.
+
+As proposed:
 
 ### Suggestions
 
@@ -150,4 +178,33 @@ dock; idle unchanged.
 
 ## Results
 
-_Pending._
+2026-12-03: release build, Intel UHD (low-power adapter), 125 %.
+
+| Done when | Result |
+|---|---|
+| The `suggest.rs` and `highlight.rs` tests pass | **Pass**. `highlight.rs` (7): commands by position, after each separator, in parentheses and braces, not after a redirection (`2>&1`); parameters, negative numbers, numbers and paths where a command goes; strings with separators inside, a quote mid-word, a quote where a command goes, unclosed; backtick and backslash escapes; variables (`$HOME/x`, `${a b}`, inside double quotes, `$?`, `$1`, `$env:PATH`, `@args`, `$x = cmd`, `NAME=v cmd`); keywords per dialect and only where a command goes; comments, `#` inside a word, a comment ending with its line; the issue's `wsl --shutdown`. `suggest.rs` (6): newest match, duplicates, exact and no match, case; only at the end of one line, with no selection, composition or walk; looked up again only on a new revision or generation, after an unload; accepting whole and by word as one undo step each; a multi-line entry; `next_word`. `dock.rs` adds 1: token colors, the ghost cut at the row's end without growing the dock, the ellipsis, colors under the selection, a full row |
+| A suggestion in < 1 ms per keystroke over 10k entries, even with no match | **Pass**: `--scenario history`, **47 µs** with a match 8000 entries down, **290 µs** with none |
+| Typing with a suggestion and highlighting allocates nothing per frame after the first | **Pass**: `alloc-count` build, `screenshot --sample editor`'s shell typing a char every 100 ms with a suggestion showing: 100 keystrokes. Each took 4 allocations in the frame that handled its `bench:` title (the bench's own sync, as in [milestone 7](m07-input-editor.md#results)) and 0 in the frames that redrew the dock. Exceptions: the first keystroke's frame (45, the history loaded; 27 with both features off); one allocation in the frame that first drew the suggestion; and one where the buffer's `String` passed 64 bytes, which a run with both features off also shows |
+| The line keeps its colors across a Tab handover on pwsh | **Pass** by construction: each kind takes the palette index of PSReadLine 2.4.5's default for it, and the theme maps that index in both cases. Not looked at live |
+| The new contrast tests pass in both themes | **Pass** after darkening the light theme's cyan and bright green (above) |
+| `suggestions = false` and `highlight = false` give milestone 7's dock | **Pass**: no lookup (the history is not loaded by typing), and `Kind::Default` is the foreground (`dock.rs` test); both keys parse on their own (`brizna-config` test) |
+| Idle unchanged | **Pass**: **9.5 MB** with pwsh (milestone 8: 9.3 MB), first frame 134 ms |
+
+Rendering: `cargo xtask screenshot --sample editor`, dark and light at
+125 %, shows the command in bright yellow, `-Filter` and the pipe in
+bright black, the string in cyan, `$日本` in bright green and
+` -List | measure` in italic `block_meta` after the caret.
+
+Other scenarios with this build, **Pass**: `history` loads in 2.2 ms with
++0.45 MB, nothing is read before the first keystroke and the history is
+dropped when minimized; `tabs` costs 0.26 MB per tab and 0.21 MB per pane,
+with `pty-*` threads at 2 / 18 / 2. `history` printed a first frame of
+163 ms with `bench-shell`, as milestone 8 recorded: `renderer ready` was
+already 130 ms in. `cargo test --workspace` (388 tests, 3 live ones
+ignored), `cargo clippy --workspace --all-targets -- -D warnings` and
+`cargo fmt --all --check` are clean.
+
+Not checked by hand: Right, End and Ctrl+Right in a live pane (the accept
+path is `suggest::accept`, tested with a real editor and history; the key
+wiring around it is milestone 7's), and the colors after a live Tab
+handover.

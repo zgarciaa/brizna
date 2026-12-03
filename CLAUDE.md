@@ -29,7 +29,7 @@ milestones it cites, not the whole phase.
 
 | Path | Package | Purpose |
 |---|---|---|
-| `crates/app` | `brizna-app` (bin `brizna`) | event loop, windows, input → PTY, wiring, manifest, shell integration injection (`shell.rs`), input editor (`editor.rs`, `dock.rs`), command history (`history.rs`), block cards and prompt jumps (`blocks.rs`), scrollback search bar (`search.rs`), command palette (`palette.rs`) |
+| `crates/app` | `brizna-app` (bin `brizna`) | event loop, windows, input → PTY, wiring, manifest, shell integration injection (`shell.rs`), input editor (`editor.rs`, `dock.rs`), command history (`history.rs`), inline suggestions (`suggest.rs`) and syntax highlighting (`highlight.rs`) in the editor, block cards and prompt jumps (`blocks.rs`), scrollback search bar (`search.rs`), command palette (`palette.rs`) |
 | `crates/pty` | `brizna-pty` | ConPTY spawn/read/write/resize/exit notification |
 | `crates/term` | `brizna-term` | `Cell` (u64), `StyleTable`, grid, scrollback, VT (`vte::Perform`), OSC 133 `BlockList`, cwd, scrollback search (`search.rs`, `term/search.rs`) |
 | `crates/render` | `brizna-render` | `Renderer` trait, D3D11 backend (shared `Gpu`, per-window `Surface`, font sets per scale), `Scene`, glyph atlas, HLSL (`fxc` in `build.rs`) |
@@ -58,7 +58,7 @@ cargo xtask mem-bench --scenario fallback     # first use of the font fallback (
 cargo xtask mem-bench --scenario blocks       # per-block cost of OSC 133 blocks (< 64 B), returned on clear; prompt jumps
 cargo xtask mem-bench --scenario search       # scrollback search and palette: memory open/closed, speed, frames
 cargo xtask mem-bench --scenario links        # 100k lines with an OSC 8 link each (< 15 MB)
-cargo xtask mem-bench --scenario history      # 10k history entries: load time and memory, lazy, dropped when minimized
+cargo xtask mem-bench --scenario history      # 10k history entries: load time and memory, lazy, suggestion lookup, dropped when minimized
 cargo fmt --all                 # rustfmt.toml: max_width 120 (CI checks it)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo deny check                # licenses, bans (no async runtime), advisories
@@ -66,7 +66,7 @@ cargo build --release --features alloc-count   # logs frames that allocate on th
 cargo xtask screenshot          # captures of the theme sample in both themes (target\screenshots)
 cargo xtask screenshot --sample glyphs [--line-height 1.5]   # box drawing, blocks, Powerline, underlines
 cargo xtask screenshot --sample ui   # rounded rects, segments, UI text, the pane scissor
-cargo xtask screenshot --sample editor   # the input editor dock at a prompt
+cargo xtask screenshot --sample editor   # the input editor dock at a prompt: token colors and a suggestion
 cargo xtask screenshot --sample blocks   # block cards: success, failure, a pinned header, colored output
 cargo xtask screenshot --sample search   # the search bar and its matches (colored, wide, across a wrap)
 cargo xtask screenshot --sample palette  # the command palette filtered by "pane"

@@ -53,7 +53,7 @@ once done, its results.
 | 9 | [Scrollback search](m09-search.md) | Done 2026-12-01 |
 | 10 | [Command palette](m10-command-palette.md) | Done 2026-12-02 |
 | 11 | [Hyperlinks](m11-hyperlinks.md) | Proposed |
-| 12 | [Suggestions and highlighting](m12-suggestions.md) | Proposed 2026-12-03 |
+| 12 | [Suggestions and highlighting](m12-suggestions.md) | Done 2026-12-03 |
 | 13 | [Gate round](m13-gate.md) | Proposed |
 
 Milestones 3 → 4 → 5/6 and 3 → 7 → 8 → 12 depend on each other; 9, 10
