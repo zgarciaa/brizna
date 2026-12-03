@@ -28,6 +28,15 @@ jobs:
     if: github.event_name != 'schedule'
     runs-on: windows-latest
     timeout-minutes: 60
+    env:
+      # .cargo/config.toml builds with target-cpu=native for local builds.
+      # Runners differ in CPU and rust-cache restores build artifacts from
+      # one on another: a proc macro built for a newer CPU crashes the
+      # compiler that loads it (STATUS_ILLEGAL_INSTRUCTION). RUSTFLAGS
+      # replaces every rustflags of the config files (a
+      # CARGO_TARGET_*_RUSTFLAGS would be appended to them), keeping the
+      # CPU-independent part.
+      RUSTFLAGS: "-C target-feature=+crt-static"
     steps:
       - uses: actions/checkout@v5
 
