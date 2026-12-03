@@ -251,6 +251,59 @@ fn palette(s: &mut String) {
     s.push_str("\x1b]0;bench:palette pane\x07");
 }
 
+/// The shell of `screenshot --sample links`: OSC 8 links (one id on two
+/// rows) and plain URLs (in parentheses, after punctuation, across a soft
+/// wrap), then the title `bench:hover`, which hovers the first link as if
+/// Ctrl were held over it. After the captures a counter redraws a row
+/// every 100 ms, so frames keep looking the hovered link up (`alloc-count`
+/// checks them), and every second the hover moves between the OSC 8 link
+/// and the wrapped plain URL.
+pub fn links_sample() -> Result<(), String> {
+    let mut out = open_console().map_err(|e| format!("open CONOUT$: {e}"))?;
+    let mut s = String::with_capacity(4 * 1024);
+    links(&mut s);
+    out.write_all(s.as_bytes()).and_then(|()| out.flush()).map_err(|e| format!("write: {e}"))?;
+    std::thread::sleep(Duration::from_secs(20));
+    for n in 1u64.. {
+        let mut tick = format!("\x1b[12;1Hframe {n}");
+        if n % 10 == 0 {
+            let (row, col) = if n % 20 == 0 { LINK_CELL } else { WRAPPED_URL_CELL };
+            tick.push_str(&format!("\x1b]0;bench:hover#{n} {row} {col}\x07"));
+        }
+        out.write_all(tick.as_bytes()).and_then(|()| out.flush()).map_err(|e| format!("write: {e}"))?;
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
+/// A cell of the links sample's first OSC 8 link, and of its plain URL
+/// that wraps (on its second row).
+const LINK_CELL: (usize, usize) = (2, 10);
+const WRAPPED_URL_CELL: (usize, usize) = (7, 3);
+
+fn links(s: &mut String) {
+    use std::fmt::Write;
+    const ST: &str = "\x1b\\";
+    let open = |id: &str, uri: &str| format!("\x1b]8;id={id};{uri}{ST}");
+    let close = format!("\x1b]8;;{ST}");
+    s.push_str(
+        "\x1b[H\x1b[2J\x1b[1mbrizna links sample\x1b[0m: Ctrl+hover underlines a link, Ctrl+click opens it\r\n\r\n",
+    );
+    let docs = open("docs", "https://example.com/docs");
+    let _ = write!(
+        s,
+        "OSC 8: {docs}the documentation{close} and {}a file{close}\r\n",
+        open("f", "file:///C:/Windows/win.ini")
+    );
+    let _ = write!(s, "  the same id again: {docs}\x1b[1mmore documentation\x1b[0m{close}\r\n\r\n");
+    s.push_str(
+        "Plain: see https://example.com/a/page?x=1#top, or (https://en.wikipedia.org/wiki/Rust_(language)).\r\n",
+    );
+    // 120 columns of text, then a URL the soft wrap at 132 cuts.
+    let _ = write!(s, "{}https://example.com/a/long/path/that/wraps.\r\n", "-".repeat(120));
+    let _ = write!(s, "\x1b]0;bench:hover {} {}\x07", LINK_CELL.0, LINK_CELL.1);
+}
+
 fn print_sample(f: fn(&mut String)) -> Result<(), String> {
     let mut out = open_console().map_err(|e| format!("open CONOUT$: {e}"))?;
     let mut s = String::with_capacity(16 * 1024);
@@ -513,7 +566,8 @@ pub fn screenshot(args: &[String]) -> Result<bool, String> {
                 Some("palette") => {
                     (shot.shell, shot.prefix, shot.ready) = ("palette-sample", "palette-", "bench op=palette ");
                 }
-                _ => return Err("--sample needs themes, glyphs, ui, editor, blocks, search or palette".into()),
+                Some("links") => (shot.shell, shot.prefix, shot.ready) = ("links-sample", "links-", "bench op=hover "),
+                _ => return Err("--sample needs themes, glyphs, ui, editor, blocks, search, palette or links".into()),
             },
             "--fallback" => shot.fallback = it.next().ok_or("--fallback needs a font family")?.clone(),
             "--line-height" => {
