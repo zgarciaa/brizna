@@ -139,7 +139,11 @@ fn percent_decode(src: &[u8], scratch: &mut Vec<u8>, out: &mut String) {
 /// `/C:` or `/C:/...`: the drive letter, if `path` starts with one.
 fn drive(path: &str) -> Option<char> {
     let b = path.as_bytes();
-    let ok = b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' && b.get(3).is_none_or(|&c| c == b'/');
+    let ok = b.len() >= 3
+        && b[0] == b'/'
+        && b[1].is_ascii_alphabetic()
+        && b[2] == b':'
+        && b.get(3).is_none_or(|&c| c == b'/');
     ok.then(|| b[1] as char)
 }
 
@@ -160,7 +164,8 @@ impl State {
         percent_decode(&rest[..slash], &mut c.scratch, &mut c.next.host);
         percent_decode(&rest[slash..], &mut c.scratch, &mut c.next.path);
         let n = &mut c.next;
-        let local = n.host.is_empty() || n.host.eq_ignore_ascii_case("localhost") || n.host.eq_ignore_ascii_case(&c.local_host);
+        let local =
+            n.host.is_empty() || n.host.eq_ignore_ascii_case("localhost") || n.host.eq_ignore_ascii_case(&c.local_host);
         match drive(&n.path) {
             Some(d) if local => {
                 // "/c:/Users/me" -> "C:\Users\me"; "/C:" -> "C:\".

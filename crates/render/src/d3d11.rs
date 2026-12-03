@@ -208,7 +208,14 @@ fn segment(a: [f32; 2], b: [f32; 2], width: f32, color: u32) -> Instance {
     let (y0, y1) = (a[1].min(b[1]) - m, a[1].max(b[1]) + m);
     // Down-right (or flat) when x and y grow together.
     let diagonal = if (a[0] <= b[0]) == (a[1] <= b[1]) { 0.0 } else { 1.0 };
-    Instance { pos: [x0, y0], size: [x1 - x0, y1 - y0], uv: [hw, diagonal], color, kind: KIND_SEGMENT, ..Default::default() }
+    Instance {
+        pos: [x0, y0],
+        size: [x1 - x0, y1 - y0],
+        uv: [hw, diagonal],
+        color,
+        kind: KIND_SEGMENT,
+        ..Default::default()
+    }
 }
 
 impl D3D11Gpu {
@@ -413,7 +420,8 @@ impl D3D11Gpu {
         };
         // `grow_atlas` touches neither mask.
         let data = if font == text::SPRITE { &self.sprite_buf[..] } else { self.text.mask() };
-        let dst = D3D11_BOX { left: x as u32, top: y as u32, front: 0, right: x as u32 + w, bottom: y as u32 + h, back: 1 };
+        let dst =
+            D3D11_BOX { left: x as u32, top: y as u32, front: 0, right: x as u32 + w, bottom: y as u32 + h, back: 1 };
         unsafe {
             self.ctx.UpdateSubresource(&self.atlas_tex, 0, Some(&dst), data.as_ptr().cast(), w, 0);
         }
@@ -557,7 +565,8 @@ impl D3D11Gpu {
         }
 
         // Cursor block goes under the text; the glyph on top is recolored.
-        let block = frame.cursor.filter(|cur| cur.shape == CursorShape::Block && cur.row < frame.rows && cur.col < cols);
+        let block =
+            frame.cursor.filter(|cur| cur.shape == CursorShape::Block && cur.row < frame.rows && cur.col < cols);
         if let Some(cur) = block {
             let wide = frame.cells[cur.row * cols + cur.col].flags & cell_flags::WIDE != 0;
             self.instances.push(Instance {
@@ -652,7 +661,13 @@ impl D3D11Gpu {
         if let Some(cur) = frame.cursor.filter(|c| c.row < frame.rows && c.col < cols) {
             let x = px + cur.col as f32 * cw;
             let y = py + cur.row as f32 * chh;
-            let rect = |pos: [f32; 2], size: [f32; 2]| Instance { pos, size, color: cur.color, kind: KIND_RECT, ..Default::default() };
+            let rect = |pos: [f32; 2], size: [f32; 2]| Instance {
+                pos,
+                size,
+                color: cur.color,
+                kind: KIND_RECT,
+                ..Default::default()
+            };
             let thin = (cw * 0.12).round().max(1.0);
             match cur.shape {
                 CursorShape::Block => {}
@@ -701,7 +716,14 @@ impl D3D11Gpu {
 
     /// Builds, uploads and draws a frame into `rtv` (`width`×`height`),
     /// without presenting.
-    fn draw_scene<'f, I>(&mut self, rtv: &ID3D11RenderTargetView, width: u32, height: u32, scene: &Scene, panes: I) -> Result<()>
+    fn draw_scene<'f, I>(
+        &mut self,
+        rtv: &ID3D11RenderTargetView,
+        width: u32,
+        height: u32,
+        scene: &Scene,
+        panes: I,
+    ) -> Result<()>
     where
         I: Iterator<Item = &'f Frame> + Clone,
     {
@@ -712,7 +734,9 @@ impl D3D11Gpu {
             Err(Build::AtlasReset) => match self.build(scene, panes) {
                 Ok(()) => {}
                 Err(Build::Failed(e)) => return Err(e),
-                Err(Build::AtlasReset) => return Err(RenderError::Backend("glyph atlas too small for one frame".into())),
+                Err(Build::AtlasReset) => {
+                    return Err(RenderError::Backend("glyph atlas too small for one frame".into()));
+                }
             },
         }
         self.upload_instances()?;
@@ -998,7 +1022,10 @@ mod tests {
             gpu.ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
             let mut px = Vec::with_capacity((W * H * 4) as usize);
             for y in 0..H as usize {
-                let row = std::slice::from_raw_parts(mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize), (W * 4) as usize);
+                let row = std::slice::from_raw_parts(
+                    mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize),
+                    (W * 4) as usize,
+                );
                 px.extend_from_slice(row);
             }
             gpu.ctx.Unmap(&staging, 0);
@@ -1022,7 +1049,11 @@ mod tests {
     #[test]
     fn rounded_rect_fill_edges_and_corners() {
         let mut gpu = warp();
-        let img = draw(&mut gpu, &scene_with(vec![rounded(Rect::new(8.0, 8.0, 48.0, 32.0), 8.0, WHITE, 0, 0.0)]), std::iter::empty());
+        let img = draw(
+            &mut gpu,
+            &scene_with(vec![rounded(Rect::new(8.0, 8.0, 48.0, 32.0), 8.0, WHITE, 0, 0.0)]),
+            std::iter::empty(),
+        );
         assert_eq!(img.at(32, 24), WHITE, "interior");
         // Whole-pixel straight edges: fully covered, and nothing outside.
         for (x, y) in [(8, 24), (55, 24), (32, 8), (32, 39)] {
@@ -1035,7 +1066,10 @@ mod tests {
         for (x, y) in [(8, 8), (55, 8), (8, 39), (55, 39)] {
             assert_eq!(img.at(x, y), BLACK, "corner ({x}, {y})");
         }
-        let partial = (8..16).flat_map(|x| (8..16).map(move |y| (x, y))).filter(|&(x, y)| (1..255).contains(&img.red(x, y))).count();
+        let partial = (8..16)
+            .flat_map(|x| (8..16).map(move |y| (x, y)))
+            .filter(|&(x, y)| (1..255).contains(&img.red(x, y)))
+            .count();
         assert!(partial >= 4, "{partial} anti-aliased pixels on the arc");
         // Symmetric: the arc is the same in every corner.
         for d in 0..8 {
@@ -1180,7 +1214,9 @@ mod tests {
         let full = scene.text("WWWW", 2.0, 30.0, (4 * adv) as f32, WHITE, true);
         scene.over.push(full);
         let img = draw(&mut gpu, &scene, std::iter::empty());
-        let ink = |x0: u32, x1: u32, y0: u32, y1: u32| (x0..x1).flat_map(|x| (y0..y1).map(move |y| (x, y))).filter(|&(x, y)| img.red(x, y) > 0).count();
+        let ink = |x0: u32, x1: u32, y0: u32, y1: u32| {
+            (x0..x1).flat_map(|x| (y0..y1).map(move |y| (x, y))).filter(|&(x, y)| img.red(x, y) > 0).count()
+        };
         let right = 2 + 4 * adv;
         assert!(ink(2, right, 2, 26) > 0);
         assert_eq!(ink(right + 1, W, 2, 26), 0, "nothing past the max width");
@@ -1302,7 +1338,8 @@ mod tests {
         let m = gpu.cell_metrics(FontId::default());
         let mut frame = pane(Rect::new(0.0, 0.0, W as f32, H as f32), 4, 1, BLACK, BLACK);
         // 'あ' in cells 1–2, as `brizna-term` stores a wide char.
-        frame.cells[1] = FrameCell { ch: 'あ' as u32, fg: WHITE, bg: BLACK, flags: cell_flags::WIDE, ..Default::default() };
+        frame.cells[1] =
+            FrameCell { ch: 'あ' as u32, fg: WHITE, bg: BLACK, flags: cell_flags::WIDE, ..Default::default() };
         frame.cells[2].flags = cell_flags::SPACER;
         let scene = Scene { clear: BLACK, ..Default::default() };
         let first = draw(&mut gpu, &scene, std::iter::once(&frame));

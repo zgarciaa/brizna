@@ -194,7 +194,12 @@ pub struct Geom {
 
 impl Geom {
     pub fn of(frame: &Frame, cell: CellMetrics, scale: f64) -> Self {
-        Self { rect: frame.rect, origin_y: frame.rect.y + frame.padding[1], cell_h: cell.height as f32, scale: scale as f32 }
+        Self {
+            rect: frame.rect,
+            origin_y: frame.rect.y + frame.padding[1],
+            cell_h: cell.height as f32,
+            scale: scale as f32,
+        }
     }
 
     fn px(&self, logical: f32) -> f32 {
@@ -344,11 +349,8 @@ pub fn build(
             scene.under.push(rounded(inner, s.radius, theme.block_header));
         }
         // The duration and exit code on the header's first row, if shown.
-        let row = if sticky {
-            Some(0)
-        } else {
-            c.first.checked_sub(view.top).map(|r| r as usize).filter(|&r| r < view.rows)
-        };
+        let row =
+            if sticky { Some(0) } else { c.first.checked_sub(view.top).map(|r| r as usize).filter(|&r| r < view.rows) };
         if let Some(row) = row.filter(|&r| dock_top.is_none_or(|d| r < d)) {
             meta(scene, c, row, sticky, frame, &g, theme, ui);
         }
@@ -625,8 +627,14 @@ mod tests {
         let mut scene = Scene::default();
         let mut frame = Frame { rect: g.rect, padding: [12.0, 12.0], ..Default::default() };
         frame.resize(20, 6);
-        let cell =
-            CellMetrics { width: 10, height: 20, baseline: 15, underline_pos: 17, underline_thickness: 1, strike_pos: 10 };
+        let cell = CellMetrics {
+            width: 10,
+            height: 20,
+            baseline: 15,
+            underline_pos: 17,
+            underline_thickness: 1,
+            strike_pos: 10,
+        };
         let ui = UiMetrics { advance: 8, height: 16, baseline: 12 };
         build(&mut scene, &out, v, &frame, None, &DARK, cell, ui, 1.25);
         assert_eq!(scene.under.first(), Some(&Prim::Clip(Some(g.rect))));
@@ -642,8 +650,11 @@ mod tests {
             .collect();
         let (ok, err, blk, hdr) = (DARK.success.0, DARK.error.0, DARK.block.0, DARK.block_header.0);
         assert_eq!(fills, [ok, blk, hdr, hdr, err, blk, hdr, hdr]);
-        let texts: Vec<&str> =
-            scene.over.iter().filter_map(|p| if let Prim::Text { range, .. } = p { Some(scene.text_of(range)) } else { None }).collect();
+        let texts: Vec<&str> = scene
+            .over
+            .iter()
+            .filter_map(|p| if let Prim::Text { range, .. } = p { Some(scene.text_of(range)) } else { None })
+            .collect();
         assert_eq!(texts.len(), 3, "a duration each, and one exit code: {texts:?}");
         assert_eq!(texts[2], "exit 2");
         // Under the dock, no meta.

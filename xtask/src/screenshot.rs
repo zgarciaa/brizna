@@ -21,7 +21,9 @@ use windows::Win32::Graphics::Gdi::{
     GdiFlush, SelectObject,
 };
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PW_CLIENTONLY, PrintWindow};
-use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetThreadDpiAwarenessContext};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetThreadDpiAwarenessContext,
+};
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, PW_RENDERFULLCONTENT, SW_MINIMIZE, SW_RESTORE};
 
 /// Time for the frame after an event to reach the screen.
@@ -372,7 +374,8 @@ fn glyphs(s: &mut String) {
     }
     s.push_str("\r\n");
     for top in [true, false] {
-        let (quad, eighths) = if top { ("▛▜", "▁▂▃▄▅▆▇█") } else { ("▙▟", "█▇▆▅▄▃▂▁") };
+        let (quad, eighths) =
+            if top { ("▛▜", "▁▂▃▄▅▆▇█") } else { ("▙▟", "█▇▆▅▄▃▂▁") };
         let _ = write!(
             s,
             "  ██████  ▐▌▐▌  {quad}{quad}  {eighths}  \x1b[34m░▒▓█\x1b[0m  \x1b[33;44m░▒▓\x1b[0m  \x1b[97;41m▀▄▀▄\x1b[0m\r\n"
@@ -465,8 +468,7 @@ pub(crate) fn write_config(dir: &Path, theme: &str, shot: &Shot) -> Result<(), S
 pub fn screenshot(args: &[String]) -> Result<bool, String> {
     let mut themes = vec!["dark", "light"];
     const SAMPLE_TITLE: &str = "bench title=bench:sample";
-    let mut shot =
-        Shot {
+    let mut shot = Shot {
         shell: "theme-sample",
         prefix: "",
         line_height: None,
@@ -474,8 +476,7 @@ pub fn screenshot(args: &[String]) -> Result<bool, String> {
         ready: SAMPLE_TITLE,
         dock: false,
     };
-    let mut opts =
-        Opts { build: true, settle: 0, exe: None, budget: None, scenario: Scenario::Idle, lines: 0 };
+    let mut opts = Opts { build: true, settle: 0, exe: None, budget: None, scenario: Scenario::Idle, lines: 0 };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -495,7 +496,9 @@ pub fn screenshot(args: &[String]) -> Result<bool, String> {
                     (shot.shell, shot.prefix, shot.ready) = ("blocks-sample", "blocks-", SAMPLE_TITLE);
                     shot.dock = true;
                 }
-                Some("search") => (shot.shell, shot.prefix, shot.ready) = ("search-sample", "search-", "bench op=search "),
+                Some("search") => {
+                    (shot.shell, shot.prefix, shot.ready) = ("search-sample", "search-", "bench op=search ")
+                }
                 Some("palette") => {
                     (shot.shell, shot.prefix, shot.ready) = ("palette-sample", "palette-", "bench op=palette ");
                 }
@@ -527,7 +530,9 @@ pub fn screenshot(args: &[String]) -> Result<bool, String> {
     let hwnd = loop {
         match window_of(t.pid) {
             Some(h) if client_size(h).0 > 0 => break h,
-            _ if t0.elapsed() > Duration::from_secs(10) => return Err("no visible window found for the terminal".into()),
+            _ if t0.elapsed() > Duration::from_secs(10) => {
+                return Err("no visible window found for the terminal".into());
+            }
             _ => std::thread::sleep(Duration::from_millis(50)),
         }
     };

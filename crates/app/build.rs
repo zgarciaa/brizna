@@ -49,12 +49,8 @@ fn main() {
     let icon = icon.to_str().unwrap().trim_start_matches(r"\\?\").replace('\\', "\\\\");
     std::fs::write(&rc_src, format!("1 ICON \"{icon}\"\n")).unwrap();
     let res = out.join("brizna.res");
-    let output = Command::new(find_rc())
-        .args(["/nologo", "/fo"])
-        .arg(&res)
-        .arg(&rc_src)
-        .output()
-        .expect("failed to run rc.exe");
+    let output =
+        Command::new(find_rc()).args(["/nologo", "/fo"]).arg(&res).arg(&rc_src).output().expect("failed to run rc.exe");
     if !output.status.success() {
         panic!("rc failed:\n{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     }

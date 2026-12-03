@@ -124,7 +124,14 @@ pub struct Tab {
 impl Tab {
     pub fn new(pane: Pane) -> Self {
         let rects = vec![(pane.id, pane.frame.rect)];
-        Self { focus: pane.id, tree: PaneTree::new(pane.id), rects, dividers: Vec::new(), name: None, panes: vec![pane] }
+        Self {
+            focus: pane.id,
+            tree: PaneTree::new(pane.id),
+            rects,
+            dividers: Vec::new(),
+            name: None,
+            panes: vec![pane],
+        }
     }
 
     pub fn get(&self, id: PaneId) -> Option<&Pane> {

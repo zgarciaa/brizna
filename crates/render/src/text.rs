@@ -188,7 +188,13 @@ impl Default for Text {
 impl Text {
     pub fn new() -> Self {
         let fonts = HACK.map(|data| FontRef::from_index(data, 0).expect("embedded Hack font is valid"));
-        Self { fonts, ctx: ScaleContext::new(), image: Image::new(), sets: [None; MAX_SETS], fallback: Fallback::new(&[]) }
+        Self {
+            fonts,
+            ctx: ScaleContext::new(),
+            image: Image::new(),
+            sets: [None; MAX_SETS],
+            fallback: Fallback::new(&[]),
+        }
     }
 
     /// The families asked before the system fallback (`font.fallback`).
@@ -486,7 +492,12 @@ mod tests {
         let m = t.metrics(id);
         assert!(r.w > 0 && r.h > 0, "empty raster");
         assert_eq!(t.mask().len(), (r.w * r.h) as usize);
-        assert_inside(r.w, r.h, (r.left, r.top), Slot { width: m.width * span, height: m.height, baseline: m.baseline });
+        assert_inside(
+            r.w,
+            r.h,
+            (r.left, r.top),
+            Slot { width: m.width * span, height: m.height, baseline: m.baseline },
+        );
     }
 
     #[test]

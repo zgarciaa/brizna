@@ -235,7 +235,8 @@ fn lay_out(
                 Some('\t') | None => ' ',
                 Some(c) => c,
             };
-            let cell_bg = if sel.as_ref().is_some_and(|r| r.contains(&i)) { theme.selection.over(Rgba(bg)).0 } else { bg };
+            let cell_bg =
+                if sel.as_ref().is_some_and(|r| r.contains(&i)) { theme.selection.over(Rgba(bg)).0 } else { bg };
             let flags = if w == 2 { cell_flags::WIDE } else { 0 };
             pen.cell(FrameCell { ch: ch as u32, fg, bg: cell_bg, ul: fg, flags }, w);
         }
@@ -525,7 +526,10 @@ mod tests {
         assert!(draw(&mut dock, &e, &mut t, &mut f));
         assert_eq!((row_text(&mut f, 4), row_text(&mut f, 5)), ("~/src".into(), "> ls".into()));
         // Its rows are hidden in the grid; the output before A stays.
-        assert_eq!((row_text(&mut f, 0), row_text(&mut f, 1), row_text(&mut f, 2)), ("partial".into(), "".into(), "".into()));
+        assert_eq!(
+            (row_text(&mut f, 0), row_text(&mut f, 1), row_text(&mut f, 2)),
+            ("partial".into(), "".into(), "".into())
+        );
     }
 
     #[test]

@@ -10,7 +10,10 @@ use crate::style::{Style, StyleTable};
 enum Clusters<'a> {
     Table(&'a GraphemeTable),
     /// Cluster `id` is `text[ends[id - 1]..ends[id]]`.
-    Arena { text: &'a str, ends: &'a [u32] },
+    Arena {
+        text: &'a str,
+        ends: &'a [u32],
+    },
 }
 
 #[derive(Clone, Copy)]

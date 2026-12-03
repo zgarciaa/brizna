@@ -463,7 +463,8 @@ mod tests {
 
     #[test]
     fn escaping_round_trip() {
-        for cmd in ["ls", r"cd C:\Users\me", "a\nb", r"echo \n is not a break", "\\", "\\\n\\n", "日本 👨\u{200d}👩"] {
+        for cmd in ["ls", r"cd C:\Users\me", "a\nb", r"echo \n is not a break", "\\", "\\\n\\n", "日本 👨\u{200d}👩"]
+        {
             let mut rec = Vec::new();
             escape(cmd, &mut rec);
             assert_eq!(rec.iter().filter(|&&b| b == b'\n').count(), 1, "{cmd:?}");
@@ -489,7 +490,8 @@ mod tests {
 
     #[test]
     fn prefix_walk() {
-        let (e, _) = Entries::parse(b"git status\nls\ngit log\ngit\ncargo test\ngit log --oneline\n", Limits::default());
+        let (e, _) =
+            Entries::parse(b"git status\nls\ngit log\ngit\ncargo test\ngit log --oneline\n", Limits::default());
         // Newest first among those starting with the prefix, never the
         // prefix itself.
         let mut seen = Vec::new();
@@ -533,8 +535,7 @@ mod tests {
 
     #[test]
     fn walking_the_history_in_the_editor() {
-        let (mut h, path) =
-            history_of("walk", &["git status", "ls", "git log", "git status", "git push", "cargo b"]);
+        let (mut h, path) = history_of("walk", &["git status", "ls", "git log", "git status", "git push", "cargo b"]);
         let (mut walk, mut e) = (None, typed("git"));
         // Down with no walk: nothing (and nothing loaded).
         assert!(!walk_step(&mut walk, &mut e, &mut h, false));

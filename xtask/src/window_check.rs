@@ -26,8 +26,8 @@
 //! The check moves the mouse: leave the machine alone while it runs.
 
 use crate::chrome::{
-    Layout, TIMEOUT, client_and_work_area, click, key, menu_open, point_at, raise, rgb, screen, verdict,
-    wait_for, wait_layout,
+    Layout, TIMEOUT, click, client_and_work_area, key, menu_open, point_at, raise, rgb, screen, verdict, wait_for,
+    wait_layout,
 };
 use crate::screenshot::{SETTLE, capture, theme_named};
 use crate::{Launched, Opts, Scenario, field, show, terminal_exe, window_of, workspace_root};
@@ -45,9 +45,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_ESCAPE, VK_F4, VK_LEFT, VK_LWIN, VK_MENU, VK_N, VK_SHIFT, VK_SPACE, VK_UP, VK_W,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT,
-    HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsIconic, IsWindow, IsZoomed,
-    SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursorPos, SetWindowPos, WM_NCHITTEST,
+    GetCursorPos, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
+    IsIconic, IsWindow, IsZoomed, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursorPos, SetWindowPos,
+    WM_NCHITTEST,
 };
 
 /// How far each resize and move drag goes, physical px.
@@ -237,11 +237,16 @@ fn drive(t: &mut Launched, dir: &Path) -> Result<bool, String> {
     let hwnd = new_window(t, first)?;
     let (r1, r2) = (window_rect(first), window_rect(hwnd));
     println!("window-check: first {}, second {}", fmt(r1), fmt(r2));
-    check(&mut ok, hwnd != first && (r1.left, r1.top) != (r2.left, r2.top), "the second window cascades from the first");
+    check(
+        &mut ok,
+        hwnd != first && (r1.left, r1.top) != (r2.left, r2.top),
+        "the second window cascades from the first",
+    );
     // Somewhere with room on every side for the drags.
     let (_, work) = client_and_work_area(hwnd);
     let (ww, wh) = (r2.right - r2.left, r2.bottom - r2.top);
-    let home = POINT { x: work.left + (work.right - work.left - ww) / 2, y: work.top + (work.bottom - work.top - wh) / 2 };
+    let home =
+        POINT { x: work.left + (work.right - work.left - ww) / 2, y: work.top + (work.bottom - work.top - wh) / 2 };
     let flags = SWP_NOZORDER | SWP_NOACTIVATE;
     let _ = unsafe { SetWindowPos(hwnd, None, home.x, home.y, ww, wh, flags) };
     std::thread::sleep(SETTLE);
@@ -308,7 +313,8 @@ fn drive(t: &mut Launched, dir: &Path) -> Result<bool, String> {
     let (c, work) = client_and_work_area(hwnd);
     let half = RECT { right: work.left + (work.right - work.left) / 2, ..work };
     let near = |a: i32, b: i32| (a - b).abs() <= 2;
-    let snapped = near(c.left, half.left) && near(c.right, half.right) && near(c.top, half.top) && near(c.bottom, half.bottom);
+    let snapped =
+        near(c.left, half.left) && near(c.right, half.right) && near(c.top, half.top) && near(c.bottom, half.bottom);
     check(&mut ok, snapped, &format!("Win+Left: client {}, left half {}", fmt(c), fmt(half)));
     let _ = unsafe {
         SetWindowPos(
@@ -336,7 +342,11 @@ fn drive(t: &mut Launched, dir: &Path) -> Result<bool, String> {
     chord(&[VK_LWIN, VK_DOWN]);
     std::thread::sleep(Duration::from_millis(800));
     let n = window_rect(hwnd);
-    check(&mut ok, !unsafe { IsZoomed(hwnd) }.as_bool() && n == restored_rect, &format!("Win+Down restores: {}", fmt(n)));
+    check(
+        &mut ok,
+        !unsafe { IsZoomed(hwnd) }.as_bool() && n == restored_rect,
+        &format!("Win+Down restores: {}", fmt(n)),
+    );
 
     // A double click on the drag area maximizes, another restores.
     raise(hwnd);
@@ -413,7 +423,11 @@ fn drive(t: &mut Launched, dir: &Path) -> Result<bool, String> {
         let (cw, _, px) = capture(h)?;
         let i = ((l.mid_y() as usize) * cw as usize + (l.drag_x0 + 20) as usize) * 4;
         let got = (px[i + 2], px[i + 1], px[i]);
-        check(&mut ok, themed && got == rgb(light.titlebar), &format!("light theme on the {what} window's bar: {got:?}"));
+        check(
+            &mut ok,
+            themed && got == rgb(light.titlebar),
+            &format!("light theme on the {what} window's bar: {got:?}"),
+        );
     }
 
     // The minimize button trims this surface only; the restore draws fast.

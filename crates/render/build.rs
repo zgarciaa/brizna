@@ -23,9 +23,7 @@ fn find_fxc() -> PathBuf {
         .filter(|p| p.exists())
         .collect();
     versions.sort();
-    versions.pop().unwrap_or_else(|| {
-        panic!("fxc.exe not found: install the Windows SDK or set the FXC env var")
-    })
+    versions.pop().unwrap_or_else(|| panic!("fxc.exe not found: install the Windows SDK or set the FXC env var"))
 }
 
 fn main() {

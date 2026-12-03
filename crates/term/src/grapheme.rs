@@ -218,7 +218,10 @@ mod tests {
         assert_eq!(clusters("\u{301}\u{301}a"), ["\u{301}\u{301}", "a"]);
         assert_eq!(clusters("\n\u{301}a"), ["\n", "\u{301}", "a"]);
         assert_eq!(clusters(""), Vec::<&str>::new());
-        assert_eq!((char_width('a'), char_width('日'), char_width('\u{301}'), char_width('\n')), (Some(1), Some(2), Some(0), None));
+        assert_eq!(
+            (char_width('a'), char_width('日'), char_width('\u{301}'), char_width('\n')),
+            (Some(1), Some(2), Some(0), None)
+        );
     }
 
     #[test]
@@ -237,7 +240,8 @@ mod tests {
     #[test]
     fn sweep_frees_and_reuses() {
         let mut t = GraphemeTable::new();
-        let ids: Vec<_> = (0..20u32).map(|i| t.intern(&format!("{}\u{301}", char::from(b'a' + i as u8))).unwrap()).collect();
+        let ids: Vec<_> =
+            (0..20u32).map(|i| t.intern(&format!("{}\u{301}", char::from(b'a' + i as u8))).unwrap()).collect();
         let marked = [1u64 << ids[3]];
         t.sweep(&marked);
         assert_eq!(t.len(), 1);

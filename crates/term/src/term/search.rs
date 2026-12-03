@@ -82,10 +82,18 @@ enum Job {
     /// Units of lines from `pos` (exclusive, a logical line's start) up to
     /// the oldest line; matches before `before` only. `store`: they fill
     /// the window's back while it has room.
-    Older { pos: u64, before: Option<(u64, u16)>, store: bool, count: Count },
+    Older {
+        pos: u64,
+        before: Option<(u64, u16)>,
+        store: bool,
+        count: Count,
+    },
     /// Lines from `pos` (a logical line's start) down to `stable_end`;
     /// matches after `after` go to the window's front while `base > 0`.
-    Newer { pos: u64, after: Option<(u64, u16)> },
+    Newer {
+        pos: u64,
+        after: Option<(u64, u16)>,
+    },
 }
 
 /// Where the current match goes once the job finds one.
@@ -315,7 +323,14 @@ impl State {
 
     /// Scans `from..to` top-down for matches newer than every other.
     /// Returns where it stopped and whether it got to `to`.
-    fn scan_newest(&self, s: &mut Search, from: u64, to: u64, deadline: Option<Instant>, volatile: bool) -> (u64, bool) {
+    fn scan_newest(
+        &self,
+        s: &mut Search,
+        from: u64,
+        to: u64,
+        deadline: Option<Instant>,
+        volatile: bool,
+    ) -> (u64, bool) {
         let mut found = std::mem::take(&mut s.unit);
         found.clear();
         let (pos, timed_out) = {

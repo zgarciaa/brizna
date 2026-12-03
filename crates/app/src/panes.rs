@@ -37,7 +37,12 @@ pub struct NodeIdx(u32);
 enum Node<L> {
     Leaf(L),
     /// `ratio` is `a`'s share of the extent along `dir`.
-    Split { dir: Dir, ratio: f32, a: NodeIdx, b: NodeIdx },
+    Split {
+        dir: Dir,
+        ratio: f32,
+        a: NodeIdx,
+        b: NodeIdx,
+    },
     Free,
 }
 
@@ -67,13 +72,7 @@ pub struct Metrics {
 impl Metrics {
     /// At `scale`: 1 px dividers per 100 %, a 6 logical px hit zone.
     pub fn new(cell_w: f32, cell_h: f32, pad: f32, scale: f64) -> Self {
-        Self {
-            cell_w,
-            cell_h,
-            pad,
-            divider: scale.round().max(1.0) as f32,
-            hit: (6.0 * scale).round() as f32,
-        }
+        Self { cell_w, cell_h, pad, divider: scale.round().max(1.0) as f32, hit: (6.0 * scale).round() as f32 }
     }
 
     fn cell(&self, dir: Dir) -> f32 {

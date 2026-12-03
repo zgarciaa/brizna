@@ -25,20 +25,41 @@ impl Rect {
 /// coordinates are physical px, snapped to whole pixels by the app.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Prim {
-    Rect { rect: Rect, color: u32 },
+    Rect {
+        rect: Rect,
+        color: u32,
+    },
     /// Rounded rect from an SDF with 1 px of anti-aliasing. The radius is
     /// clamped to half the shorter side (`h / 2` gives a pill); the border
     /// is drawn inside the rect, and a transparent fill gives an outline.
-    Rounded { rect: Rect, radius: f32, fill: u32, border: u32, border_width: f32 },
+    Rounded {
+        rect: Rect,
+        radius: f32,
+        fill: u32,
+        border: u32,
+        border_width: f32,
+    },
     /// A capsule from `a` to `b`, `width` px thick.
-    Segment { a: [f32; 2], b: [f32; 2], width: f32, color: u32 },
+    Segment {
+        a: [f32; 2],
+        b: [f32; 2],
+        width: f32,
+        color: u32,
+    },
     /// Clips the primitives after it in its layer to a rect (physical px,
     /// out to whole pixels), up to the next `Clip` or the layer's end;
     /// `None` is the whole surface. Each change of clip costs one draw.
     Clip(Option<Rect>),
     /// One line of UI text: `x`, `y` is the top-left of its line box (see
     /// `UiMetrics`). Text wider than `max_width` is cut with an ellipsis.
-    Text { x: f32, y: f32, max_width: f32, color: u32, bold: bool, range: Range<u32> },
+    Text {
+        x: f32,
+        y: f32,
+        max_width: f32,
+        color: u32,
+        bold: bool,
+        range: Range<u32>,
+    },
 }
 
 #[derive(Default)]

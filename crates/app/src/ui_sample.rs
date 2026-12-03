@@ -51,7 +51,15 @@ pub fn build(scene: &mut Scene, frame: &mut Frame, theme: &Theme, m: CellMetrics
     let hover = Rect::new(tab.x + tab.w + s(6.0), tab.y, s(150.0), tab.h);
     rounded(scene, hover, s(6.0), theme.tab_hover.0, 0, 0.0);
     let close_x = hover.x + hover.w - s(14.0);
-    label(scene, um, Rect { w: hover.w - s(20.0), ..hover }, s(10.0), "a long inactive tab title", theme.tab_text_inactive.0, false);
+    label(
+        scene,
+        um,
+        Rect { w: hover.w - s(20.0), ..hover },
+        s(10.0),
+        "a long inactive tab title",
+        theme.tab_text_inactive.0,
+        false,
+    );
     cross(scene, close_x, hover.y + hover.h / 2.0, s(8.0), line, theme.tab_text_inactive.0);
 
     let bw = s(46.0);

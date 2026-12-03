@@ -63,13 +63,15 @@ use windows::Win32::System::Console::{
     GetConsoleMode, GetConsoleScreenBufferInfo, SetConsoleMode, SetConsoleOutputCP,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
-    TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD,
+    THREADENTRY32, Thread32First, Thread32Next,
 };
-use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::Performance::{
     PDH_CSTATUS_VALID_DATA, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_LARGE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA,
     PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
+};
+use windows::Win32::System::ProcessStatus::{
+    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows::Win32::System::Threading::{
     GetThreadDescription, OpenProcess, OpenThread, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
@@ -792,8 +794,7 @@ impl Commands {
     fn send(&mut self, cmd: &str) -> Result<(), String> {
         let tmp = self.dir.join("cmd.tmp");
         std::fs::write(&tmp, cmd).map_err(|e| format!("write command: {e}"))?;
-        std::fs::rename(&tmp, self.dir.join(format!("cmd.{}", self.next)))
-            .map_err(|e| format!("send command: {e}"))?;
+        std::fs::rename(&tmp, self.dir.join(format!("cmd.{}", self.next))).map_err(|e| format!("send command: {e}"))?;
         self.next += 1;
         Ok(())
     }
@@ -1356,7 +1357,9 @@ fn bench_minimized(o: &Opts) -> Result<bool, String> {
     // Something else (a click on the taskbar button, focus moving to it)
     // restoring the window would make the steps above meaningless.
     if !unsafe { IsIconic(hwnd) }.as_bool() {
-        return Err("the window was restored before the scenario restored it; run it again without touching the window".into());
+        return Err(
+            "the window was restored before the scenario restored it; run it again without touching the window".into(),
+        );
     }
     show(hwnd, SW_RESTORE);
     let restore = t.wait_line("bench op=restored ", Duration::from_secs(10))?;

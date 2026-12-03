@@ -12,17 +12,17 @@ use crate::chrome::{self, Button as ChromeButton, ChromeLayout, ChromeState, Tab
 use crate::clipboard;
 use crate::cloak;
 use crate::config_watch;
-use crate::kitty;
-use crate::input::{ALT_ENTER, ALT_V, Mods, encode_key, encode_paste, encode_win32, is_modifier, shift_enter_as_alt};
-use crate::keymap::{self, Action as KeyAction};
-use crate::mouse::{self, Action, Button};
-use crate::panes::{self, Dir, Metrics, NodeIdx};
-use crate::scrollbar::{self, ScrollInfo};
-use crate::palette::{self, Palette, PaletteAction};
-use crate::search::{self, SearchBar};
 use crate::dock;
 use crate::editor::{self, Editor, Multiline};
 use crate::history::{self, History};
+use crate::input::{ALT_ENTER, ALT_V, Mods, encode_key, encode_paste, encode_win32, is_modifier, shift_enter_as_alt};
+use crate::keymap::{self, Action as KeyAction};
+use crate::kitty;
+use crate::mouse::{self, Action, Button};
+use crate::palette::{self, Palette, PaletteAction};
+use crate::panes::{self, Dir, Metrics, NodeIdx};
+use crate::scrollbar::{self, ScrollInfo};
+use crate::search::{self, SearchBar};
 use crate::session::Session;
 use crate::shell::{self, ShellKind, StartDir};
 use crate::system_theme;
@@ -302,10 +302,7 @@ impl WindowState {
     /// Tab and pane index of pane `id`; `None` once it closed or if it is
     /// in another window.
     fn find(&self, id: PaneId) -> Option<(usize, usize)> {
-        self.tabs
-            .iter()
-            .enumerate()
-            .find_map(|(t, tab)| tab.panes.iter().position(|p| p.id == id).map(|p| (t, p)))
+        self.tabs.iter().enumerate().find_map(|(t, tab)| tab.panes.iter().position(|p| p.id == id).map(|p| (t, p)))
     }
 
     /// Tab `t` is drawn: it is the active one in a visible window.
@@ -652,7 +649,8 @@ fn log_layout(l: &ChromeLayout) {
 fn log_panes(t: usize, tab: &Tab, m: &Metrics) {
     use std::io::Write;
     let mut e = std::io::stderr().lock();
-    let _ = write!(e, "bench op=panes tab={t} focus={} cell={}x{} pad={} panes=", tab.focus.0, m.cell_w, m.cell_h, m.pad);
+    let _ =
+        write!(e, "bench op=panes tab={t} focus={} cell={}x{} pad={} panes=", tab.focus.0, m.cell_w, m.cell_h, m.pad);
     for (i, p) in tab.rects.iter().filter_map(|&(id, _)| tab.get(id)).enumerate() {
         let r = p.frame.rect;
         let sep = if i == 0 { "" } else { ";" };
@@ -674,7 +672,9 @@ fn log_panes(t: usize, tab: &Tab, m: &Metrics) {
 fn log_thumb(t: usize, id: PaneId, s: ScrollInfo, thumb: Option<Rect>) {
     let (id, o, l) = (id.0, s.offset, s.len);
     match thumb {
-        Some(r) => eprintln!("bench op=scrollbar tab={t} pane={id} offset={o} len={l} thumb={},{},{},{}", r.x, r.y, r.w, r.h),
+        Some(r) => {
+            eprintln!("bench op=scrollbar tab={t} pane={id} offset={o} len={l} thumb={},{},{},{}", r.x, r.y, r.w, r.h)
+        }
         None => eprintln!("bench op=scrollbar tab={t} pane={id} offset={o} len={l} thumb=none"),
     }
 }
@@ -1091,7 +1091,10 @@ impl App {
         let cfg = &self.cfg;
         let proxy = self.proxy.clone();
         let (surface, session) = if let Some(gpu) = self.gpu.as_ref() {
-            (gpu.create_surface(hwnd, size.width, size.height), Session::spawn(cfg, cols, rows, id, proxy, start.as_ref()))
+            (
+                gpu.create_surface(hwnd, size.width, size.height),
+                Session::spawn(cfg, cols, rows, id, proxy, start.as_ref()),
+            )
         } else {
             // The device has been under way since `run`; the shell spawn
             // also takes tens of ms: overlap them.
@@ -1238,7 +1241,11 @@ impl App {
                 Err(e) => {
                     eprintln!("new window: {e}");
                     if self.bench {
-                        eprintln!("bench op=window-new windows={} panes={} failed", self.windows.len(), self.pane_count());
+                        eprintln!(
+                            "bench op=window-new windows={} panes={} failed",
+                            self.windows.len(),
+                            self.pane_count()
+                        );
                     }
                 }
             }
@@ -1319,7 +1326,8 @@ impl App {
                     term.mark_all_dirty();
                 }
                 let (dock, editor, frame) = (&mut pane.dock, &pane.editor, &mut pane.frame);
-                let shown = dock::update(dock, editor, enabled, frame, &mut term, self.theme, cursor, win.focused && focused);
+                let shown =
+                    dock::update(dock, editor, enabled, frame, &mut term, self.theme, cursor, win.focused && focused);
                 if let Some(card) = sticky.filter(|_| pane.dock.top().is_none_or(|d| d > 0)) {
                     blocks::write_sticky(&mut pane.frame, &mut term, &card, self.theme);
                     // The cursor never shows over the pinned header.
@@ -1404,7 +1412,9 @@ impl App {
                 let h = win.scale.round().max(1.0) as f32;
                 let band = Rect::new(f.rect.x, y, f.rect.w, (f.rect.y + f.rect.h - y).max(0.0));
                 win.scene.under.push(Prim::Rect { rect: band, color: theme.block_header.0 });
-                win.scene.over.push(Prim::Rect { rect: Rect::new(f.rect.x, y - h, f.rect.w, h), color: theme.divider.0 });
+                win.scene
+                    .over
+                    .push(Prim::Rect { rect: Rect::new(f.rect.x, y - h, f.rect.w, h), color: theme.divider.0 });
             }
         }
         // The splits: dividers (the dragged one in the accent) and a dim
@@ -1424,7 +1434,8 @@ impl App {
         let radius = scrollbar::radius(win.scale);
         for p in &mut win.tabs[t].panes {
             let shown = scrollbar::shown(p.scroll, p.scroll_until, now, win.mouse.on_scrollbar(p.id));
-            let thumb = shown.then(|| scrollbar::thumb(scrollbar::track(p.frame.rect, win.scale), p.rows, p.scroll, win.scale));
+            let thumb =
+                shown.then(|| scrollbar::thumb(scrollbar::track(p.frame.rect, win.scale), p.rows, p.scroll, win.scale));
             if let Some(rect) = thumb {
                 let fill = theme.scrollbar.0;
                 win.scene.over.push(Prim::Rounded { rect, radius, fill, border: 0, border_width: 0.0 });
@@ -1619,7 +1630,9 @@ impl App {
                     continue;
                 }
                 p.scroll_until = None;
-                redraw |= visible && p.thumb.is_some() && !scrollbar::shown(p.scroll, None, now, win.mouse.on_scrollbar(p.id));
+                redraw |= visible
+                    && p.thumb.is_some()
+                    && !scrollbar::shown(p.scroll, None, now, win.mouse.on_scrollbar(p.id));
             }
             if redraw {
                 win.window.request_redraw();
@@ -1789,7 +1802,8 @@ impl App {
             restart.push("gpu");
         }
         // `integration` applies to the panes opened from now on.
-        let shell_differs = brizna_config::ShellConfig { integration: old.shell.integration, ..new.shell.clone() } != old.shell;
+        let shell_differs =
+            brizna_config::ShellConfig { integration: old.shell.integration, ..new.shell.clone() } != old.shell;
         if shell_differs {
             restart.push("shell");
         }
@@ -2389,7 +2403,9 @@ impl App {
                     return false;
                 }
                 let mut bar = Box::<SearchBar>::default();
-                if let Some(text) = term.selection_text().filter(|t| !t.is_empty() && !t.contains('\n') && t.len() <= 256) {
+                if let Some(text) =
+                    term.selection_text().filter(|t| !t.is_empty() && !t.contains('\n') && t.len() <= 256)
+                {
                     bar.editor.insert(&text);
                     bar.editor.select_all();
                 }
@@ -2821,7 +2837,10 @@ impl App {
                 let (offset, line) = (term.display_offset(), term.search_current().map_or(0, |m| m.line));
                 drop(term);
                 let current = st.current.unwrap_or(0);
-                eprintln!("bench op=search-next pane={} current={current} total={} line={line} offset={offset}", pane.id.0, st.total);
+                eprintln!(
+                    "bench op=search-next pane={} current={current} total={} line={line} offset={offset}",
+                    pane.id.0, st.total
+                );
                 return;
             }
             // Esc in the bar: acked with what the search still holds.
@@ -3330,7 +3349,9 @@ impl App {
         if pressed && let Some(a) = keymap::action(key, event.physical_key, mods, dragging) {
             // The prompt jumps leave the alternate screen's keys to the app.
             let taken = match a {
-                KeyAction::PrevPrompt | KeyAction::NextPrompt => self.prompt_jump(w, a == KeyAction::PrevPrompt).is_some(),
+                KeyAction::PrevPrompt | KeyAction::NextPrompt => {
+                    self.prompt_jump(w, a == KeyAction::PrevPrompt).is_some()
+                }
                 KeyAction::Search => self.open_search(w),
                 _ => {
                     self.key_action(w, a);
@@ -3361,7 +3382,8 @@ impl App {
                 self.paste(w);
                 return;
             }
-            if s.eq_ignore_ascii_case("c") && (mods.shift || self.windows[w].pane().session.term.lock().has_selection()) {
+            if s.eq_ignore_ascii_case("c") && (mods.shift || self.windows[w].pane().session.term.lock().has_selection())
+            {
                 self.copy_selection(w);
                 return;
             }
@@ -3459,7 +3481,8 @@ impl App {
             }
         }
         let tab = &win.tabs[win.active];
-        let can_show = [old, h].into_iter().flatten().filter_map(|id| tab.get(id)).any(|p| !p.scroll.alt && p.scroll.len > 0);
+        let can_show =
+            [old, h].into_iter().flatten().filter_map(|id| tab.get(id)).any(|p| !p.scroll.alt && p.scroll.len > 0);
         if can_show {
             win.redraw();
         }
@@ -3807,7 +3830,8 @@ impl App {
         let m = &self.windows[w].mouse;
         let in_bar = self.windows[w].in_bar();
         if !m.dragging()
-            && ((state == ElementState::Pressed && in_bar) || (state == ElementState::Released && m.bar_press.is_some()))
+            && ((state == ElementState::Pressed && in_bar)
+                || (state == ElementState::Released && m.bar_press.is_some()))
         {
             self.on_strip_button(w, state, button);
             return;
@@ -3912,7 +3936,8 @@ impl App {
                 // A plain click on a card's header (its prompt rows or the
                 // pinned one) selects the block's output.
                 let plain = !win.modifiers.shift_key() && !win.modifiers.alt_key();
-                let grid_row = usize::try_from(row).ok().filter(|&r| r < pane.rows && pane.dock.top().is_none_or(|d| r < d));
+                let grid_row =
+                    usize::try_from(row).ok().filter(|&r| r < pane.rows && pane.dock.top().is_none_or(|d| r < d));
                 if let Some(r) = grid_row.filter(|_| plain) {
                     let id = pane.id;
                     let mut term = pane.session.term.lock();
@@ -4310,7 +4335,11 @@ pub fn run(start: Instant) -> Result<(), String> {
     config_watch::spawn(event_loop.create_proxy());
     let mut app = App {
         theme: resolve_theme(cfg.theme),
-        window_state: if std::env::var_os("BRIZNA_BENCH").is_some() { None } else { brizna_config::load_window_state() },
+        window_state: if std::env::var_os("BRIZNA_BENCH").is_some() {
+            None
+        } else {
+            brizna_config::load_window_state()
+        },
         cfg,
         proxy: event_loop.create_proxy(),
         gpu: None,

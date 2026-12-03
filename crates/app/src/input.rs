@@ -94,11 +94,13 @@ pub fn encode_key(key: &Key, text: Option<&str>, mods: Mods, app_cursor: bool, o
     match key {
         Key::Named(named) => encode_named(*named, text, mods, app_cursor, out),
         Key::Character(s) => {
-            if mods.ctrl && !mods.alt
-                && let Some(b) = ctrl_byte(s) {
-                    out.push(b);
-                    return;
-                }
+            if mods.ctrl
+                && !mods.alt
+                && let Some(b) = ctrl_byte(s)
+            {
+                out.push(b);
+                return;
+            }
             let t = text.filter(|t| !t.is_empty() && !t.chars().any(char::is_control)).unwrap_or(s);
             if mods.alt && !mods.is_altgr() {
                 out.push(0x1b);
@@ -392,10 +394,7 @@ mod tests {
         assert_eq!(enc(Key::Named(NamedKey::Enter), None, NONE, false), b"\r");
         assert_eq!(enc(Key::Named(NamedKey::Backspace), None, NONE, false), [0x7f]);
         assert_eq!(enc(Key::Named(NamedKey::Backspace), None, CTRL, false), [0x08]);
-        assert_eq!(
-            enc(Key::Named(NamedKey::Tab), None, Mods { shift: true, ..NONE }, false),
-            b"\x1b[Z"
-        );
+        assert_eq!(enc(Key::Named(NamedKey::Tab), None, Mods { shift: true, ..NONE }, false), b"\x1b[Z");
         assert_eq!(enc(Key::Named(NamedKey::Delete), None, NONE, false), b"\x1b[3~");
         assert_eq!(enc(Key::Named(NamedKey::PageUp), None, CTRL, false), b"\x1b[5;5~");
         assert_eq!(enc(Key::Named(NamedKey::F1), None, NONE, false), b"\x1bOP");

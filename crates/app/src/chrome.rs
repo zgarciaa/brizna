@@ -810,7 +810,13 @@ pub fn tooltip(scene: &mut Scene, l: &ChromeLayout, theme: &Theme, um: UiMetrics
     let x = tab.x.max(s(8.0)).min((l.width - s(8.0) - w).max(0.0)).round();
     let y = (l.bar + s(4.0)).round();
     let rect = Rect::new(x, y, w, h);
-    scene.over.push(Prim::Rounded { rect, radius: s(6.0), fill: theme.block_header.0, border: theme.divider.0, border_width: line });
+    scene.over.push(Prim::Rounded {
+        rect,
+        radius: s(6.0),
+        fill: theme.block_header.0,
+        border: theme.divider.0,
+        border_width: line,
+    });
     let p = scene.text(title, x + pad_x, y + pad_y, text_w, theme.foreground.0, false);
     scene.over.push(p);
 }

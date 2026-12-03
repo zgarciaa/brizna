@@ -369,7 +369,11 @@ impl Term {
         if end.line < top || start.line > bottom {
             return None;
         }
-        let start = if start.line < top { (0, if block { start.col } else { 0 }) } else { ((start.line - top) as usize, start.col) };
+        let start = if start.line < top {
+            (0, if block { start.col } else { 0 })
+        } else {
+            ((start.line - top) as usize, start.col)
+        };
         let end = if end.line > bottom {
             (s.lines - 1, if block { end.col } else { s.cols - 1 })
         } else {
@@ -481,14 +485,19 @@ mod tests {
         t
     }
 
-    fn select(t: &mut Term, from: (usize, usize, Side), to: (usize, usize, Side), kind: SelectionKind) -> Option<String> {
+    fn select(
+        t: &mut Term,
+        from: (usize, usize, Side),
+        to: (usize, usize, Side),
+        kind: SelectionKind,
+    ) -> Option<String> {
         t.start_selection(from.0, from.1, from.2, kind);
         t.extend_selection(to.0, to.1, to.2);
         t.selection_text()
     }
 
-    use Side::{Left as L, Right as R};
     use SelectionKind::*;
+    use Side::{Left as L, Right as R};
 
     #[test]
     fn click_without_drag_selects_nothing() {

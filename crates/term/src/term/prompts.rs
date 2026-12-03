@@ -243,7 +243,10 @@ mod tests {
         assert!(t.blocks().open().is_some_and(Block::is_running));
         t.advance(b"hi\r\n\x1b]133;D;0\x07");
         let b = only(&t);
-        assert_eq!((b.prompt(), b.input(), b.output(), b.end()), (p(0, 0), Some(p(0, 4)), Some(p(1, 0)), Some(p(2, 0))));
+        assert_eq!(
+            (b.prompt(), b.input(), b.output(), b.end()),
+            (p(0, 0), Some(p(0, 4)), Some(p(1, 0)), Some(p(2, 0)))
+        );
         assert_eq!(b.exit(), Some(0));
         assert_eq!(text_at(&mut t, b.prompt()), "PS> echo hi");
         assert_eq!(text_at(&mut t, b.input().unwrap()), "echo hi");

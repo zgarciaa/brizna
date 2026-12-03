@@ -34,10 +34,7 @@ pub struct Session {
 fn shell_candidates(cfg: &Config) -> Vec<(String, Vec<String>)> {
     match &cfg.shell.program {
         Some(p) => vec![(p.clone(), cfg.shell.args.clone())],
-        None => vec![
-            ("pwsh.exe".into(), vec!["-NoLogo".into()]),
-            ("powershell.exe".into(), vec!["-NoLogo".into()]),
-        ],
+        None => vec![("pwsh.exe".into(), vec!["-NoLogo".into()]), ("powershell.exe".into(), vec!["-NoLogo".into()])],
     }
 }
 

@@ -320,7 +320,10 @@ mod tests {
         assert!((contrast(Rgba::hex(0x000000), Rgba::hex(0xffffff)) - 21.0).abs() < 1e-9);
         assert!((contrast(Rgba::hex(0x777777), Rgba::hex(0x777777)) - 1.0).abs() < 1e-9);
         // Order does not matter.
-        assert_eq!(contrast(Rgba::hex(0x336699), Rgba::hex(0xeeeeee)), contrast(Rgba::hex(0xeeeeee), Rgba::hex(0x336699)));
+        assert_eq!(
+            contrast(Rgba::hex(0x336699), Rgba::hex(0xeeeeee)),
+            contrast(Rgba::hex(0xeeeeee), Rgba::hex(0x336699))
+        );
     }
 
     #[track_caller]
@@ -371,7 +374,9 @@ mod tests {
             at_least(t, "block_meta on block_header", t.block_meta, t.block_header, 4.5);
             at_least(t, "error on block_header", t.error, t.block_header, 4.5);
             // The stripes are graphics (3:1) against the card and the header.
-            for (c, name) in [(t.success, "success"), (t.error, "error"), (t.block_meta, "block_meta"), (t.accent, "accent")] {
+            for (c, name) in
+                [(t.success, "success"), (t.error, "error"), (t.block_meta, "block_meta"), (t.accent, "accent")]
+            {
                 at_least(t, &format!("{name} stripe on block"), c, t.block, 3.0);
                 at_least(t, &format!("{name} stripe on block_header"), c, t.block_header, 3.0);
             }

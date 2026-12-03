@@ -429,7 +429,14 @@ pub fn build(scene: &mut Scene, p: &mut Palette, win: Rect, theme: &Theme, um: U
     // The rows.
     let text_dy = ((row_h - um.height as f32) / 2.0).round();
     if n == 0 {
-        let t = scene.text("No matching commands", qx, p.list.y + text_dy, w - 2.0 * inset, theme.tab_text_inactive.0, false);
+        let t = scene.text(
+            "No matching commands",
+            qx,
+            p.list.y + text_dy,
+            w - 2.0 * inset,
+            theme.tab_text_inactive.0,
+            false,
+        );
         scene.over.push(t);
         return;
     }
@@ -442,7 +449,13 @@ pub fn build(scene: &mut Scene, p: &mut Palette, win: Rect, theme: &Theme, um: U
         let ty = ry + text_dy;
         if i == p.selected {
             let sel = Rect::new(x + pad, ry, w - 2.0 * pad, row_h);
-            scene.over.push(Prim::Rounded { rect: sel, radius: s(4.0), fill: theme.tab_hover.0, border: 0, border_width: 0.0 });
+            scene.over.push(Prim::Rounded {
+                rect: sel,
+                radius: s(4.0),
+                fill: theme.tab_hover.0,
+                border: 0,
+                border_width: 0.0,
+            });
             // tab_hover is a small step from the panel: an accent stripe
             // marks the row too.
             let stripe = Rect::new(sel.x + s(2.0), ry + s(6.0), s(3.0), (row_h - s(12.0)).max(line));
@@ -484,7 +497,13 @@ pub fn build(scene: &mut Scene, p: &mut Palette, win: Rect, theme: &Theme, um: U
         let th = (track.h * shown as f32 / n as f32).max(s(12.0)).min(track.h);
         let ty = track.y + (track.h - th) * p.top as f32 / (n - shown) as f32;
         let thumb = Rect::new(track.x, ty.round(), track.w, th.round());
-        scene.over.push(Prim::Rounded { rect: thumb, radius: track.w / 2.0, fill: theme.scrollbar.0, border: 0, border_width: 0.0 });
+        scene.over.push(Prim::Rounded {
+            rect: thumb,
+            radius: track.w / 2.0,
+            fill: theme.scrollbar.0,
+            border: 0,
+            border_width: 0.0,
+        });
     }
 }
 

@@ -1543,12 +1543,24 @@ mod tests {
         sb.set_width(8);
         assert_eq!(sb.find(a), Some(1));
         sb.set_width(2);
-        assert_eq!({ let r = sb.find(a).unwrap(); text(&mut sb, r) }, "cc");
+        assert_eq!(
+            {
+                let r = sb.find(a).unwrap();
+                text(&mut sb, r)
+            },
+            "cc"
+        );
         let a = sb.anchor(4).unwrap();
         assert_eq!(text(&mut sb, 4), "cc");
         sb.set_width(3);
         // "aaa", "abb", "bbc", "c": the anchored 'c' is on row 2.
-        assert_eq!({ let r = sb.find(a).unwrap(); text(&mut sb, r) }, "bbc");
+        assert_eq!(
+            {
+                let r = sb.find(a).unwrap();
+                text(&mut sb, r)
+            },
+            "bbc"
+        );
     }
 
     #[test]

@@ -25,8 +25,8 @@ use crate::reflow::{self, CursorPos};
 use crate::scrollback::Scrollback;
 use crate::style::{Attrs, Color, Style, StyleId, StyleTable};
 use crate::tables::Tables;
-use unicode_width::UnicodeWidthChar;
 use std::time::Instant;
+use unicode_width::UnicodeWidthChar;
 use vte::{Params, Perform};
 
 mod cwd;
@@ -806,9 +806,10 @@ impl State {
         cells[col..].rotate_right(n);
         cells[col..col + n].fill(blank);
         if let Some(last) = cells.last_mut()
-            && last.is_wide() {
-                *last = blank;
-            }
+            && last.is_wide()
+        {
+            *last = blank;
+        }
         scr.mark(row);
     }
 
@@ -949,16 +950,32 @@ impl State {
                 self.scr().mark(row);
             }
             47 => {
-                if on { self.enter_alt(false, false) } else { self.exit_alt(false, false) }
+                if on {
+                    self.enter_alt(false, false)
+                } else {
+                    self.exit_alt(false, false)
+                }
             }
             1047 => {
-                if on { self.enter_alt(false, false) } else { self.exit_alt(false, true) }
+                if on {
+                    self.enter_alt(false, false)
+                } else {
+                    self.exit_alt(false, true)
+                }
             }
             1048 => {
-                if on { self.save_cursor() } else { self.restore_cursor() }
+                if on {
+                    self.save_cursor()
+                } else {
+                    self.restore_cursor()
+                }
             }
             1049 => {
-                if on { self.enter_alt(true, true) } else { self.exit_alt(true, false) }
+                if on {
+                    self.enter_alt(true, true)
+                } else {
+                    self.exit_alt(true, false)
+                }
             }
             1000 => self.modes.mouse = if on { MouseMode::Click } else { MouseMode::Off },
             1002 => self.modes.mouse = if on { MouseMode::Drag } else { MouseMode::Off },
@@ -1344,7 +1361,11 @@ impl Perform for State {
             'h' | 'l' => {
                 let on = action == 'h';
                 for &m in &a[..n] {
-                    if private { self.set_private_mode(m, on) } else if plain { self.set_mode(m, on) }
+                    if private {
+                        self.set_private_mode(m, on)
+                    } else if plain {
+                        self.set_mode(m, on)
+                    }
                 }
             }
             'm' if plain => self.sgr(params),
@@ -2112,7 +2133,8 @@ mod tests {
     #[test]
     fn grapheme_gc_frees_overwritten_clusters() {
         let mut t = Term::new(4, 1, 0);
-        let cluster = |i: u32| format!("{}{}", char::from(b'a' + (i % 26) as u8), char::from_u32(0x300 + i / 26).unwrap());
+        let cluster =
+            |i: u32| format!("{}{}", char::from(b'a' + (i % 26) as u8), char::from_u32(0x300 + i / 26).unwrap());
         for i in 0..2000u32 {
             t.advance(format!("{}\r", cluster(i)).as_bytes());
         }

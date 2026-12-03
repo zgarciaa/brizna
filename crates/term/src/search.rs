@@ -177,7 +177,8 @@ impl<E: FnMut(Match) -> bool> Sink for Matcher<'_, E> {
         if self.k == m {
             self.k = 0;
             let (l0, c0) = self.ring[self.i % m];
-            let found = Match { line: l0, col: c0, rows: (line - l0).min(u16::MAX as u64) as u16, end_col: col + width };
+            let found =
+                Match { line: l0, col: c0, rows: (line - l0).min(u16::MAX as u64) as u16, end_col: col + width };
             if !(self.emit)(found) {
                 self.stop = true;
             }

@@ -108,7 +108,14 @@ pub(crate) fn frame_cell(cell: Cell, tables: Tables<'_>, theme: &Theme, reverse_
 
 /// Copies the damaged rows into `frame`, with the search matches in view
 /// (copied into `hits`, reused) and the selection blended over them.
-pub fn update(frame: &mut Frame, term: &mut Term, theme: &Theme, cursor_cfg: CfgCursor, focused: bool, hits: &mut Vec<SearchHit>) {
+pub fn update(
+    frame: &mut Frame,
+    term: &mut Term,
+    theme: &Theme,
+    cursor_cfg: CfgCursor,
+    focused: bool,
+    hits: &mut Vec<SearchHit>,
+) {
     // Toggling DECSCNM damages the whole view in `Term`, so every row is
     // refilled below with the new colors.
     let reverse = term.modes().reverse_screen;
@@ -197,7 +204,10 @@ mod tests {
         // On the terminal's background, hidden (fg = bg) and drawings: as set.
         assert_eq!(row(b"\x1b[90mx")[0].fg, DARK.indexed(8).0);
         assert_eq!(row(b"\x1b[32;42mx")[0].fg, green.0);
-        assert_eq!(row("\x1b[34;42m\u{e0b0}\u{2588}".as_bytes())[..2].iter().map(|c| c.fg).collect::<Vec<_>>(), [DARK.indexed(4).0; 2]);
+        assert_eq!(
+            row("\x1b[34;42m\u{e0b0}\u{2588}".as_bytes())[..2].iter().map(|c| c.fg).collect::<Vec<_>>(),
+            [DARK.indexed(4).0; 2]
+        );
     }
 
     #[test]
@@ -224,10 +234,8 @@ mod tests {
 
     #[test]
     fn underline_color() {
-        let r = row(
-            b"\x1b[4ma\x1b[58;5;1mb\x1b[58;2;1;2;3mc\x1b[59md\
-              \x1b[0;4;7;58;5;2me\x1b[0;4;7mf\x1b[0;2;4;58;5;3mg",
-        );
+        let r = row(b"\x1b[4ma\x1b[58;5;1mb\x1b[58;2;1;2;3mc\x1b[59md\
+              \x1b[0;4;7;58;5;2me\x1b[0;4;7mf\x1b[0;2;4;58;5;3mg");
         let fg = DARK.foreground.0;
         // Default: the foreground.
         assert_eq!(r[0].ul, fg);

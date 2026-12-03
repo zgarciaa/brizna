@@ -59,7 +59,15 @@ fn b64(b: u8) -> Option<u32> {
 
 impl Osc52 {
     pub fn new() -> Self {
-        Self { state: State::Ground { matched: 0 }, acc: 0, bits: 0, buf: Vec::new(), padded: false, bad: false, done: None }
+        Self {
+            state: State::Ground { matched: 0 },
+            acc: 0,
+            bits: 0,
+            buf: Vec::new(),
+            padded: false,
+            bad: false,
+            done: None,
+        }
     }
 
     /// The text of the last completed write, if any.

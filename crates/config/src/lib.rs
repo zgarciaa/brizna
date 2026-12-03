@@ -110,7 +110,6 @@ pub enum GpuPreference {
     System,
 }
 
-
 impl Default for FontConfig {
     fn default() -> Self {
         Self { size: 17.0, line_height: 1.2, fallback: Vec::new() }

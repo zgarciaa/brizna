@@ -217,8 +217,10 @@ impl Bits {
 /// zlib stream with one fixed-Huffman block whose only matches are runs
 /// (distance 1): enough for the flat areas of a filtered icon.
 fn zlib(data: &[u8]) -> Vec<u8> {
-    const BASE: [u32; 29] =
-        [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+    const BASE: [u32; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227,
+        258,
+    ];
     const EXTRA: [u32; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
     let mut b = Bits { out: vec![0x78, 0x01], acc: 0, n: 0 };
     b.put(1, 1); // BFINAL

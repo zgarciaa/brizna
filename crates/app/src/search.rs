@@ -108,7 +108,15 @@ pub fn width(s: &str) -> usize {
 
 /// Draws `bar` over the pane at `pane` (physical px) and remembers where
 /// it and its toggle are, for clicks.
-pub fn build(scene: &mut Scene, bar: &mut SearchBar, pane: Rect, theme: &Theme, um: UiMetrics, scale: f64, focused: bool) {
+pub fn build(
+    scene: &mut Scene,
+    bar: &mut SearchBar,
+    pane: Rect,
+    theme: &Theme,
+    um: UiMetrics,
+    scale: f64,
+    focused: bool,
+) {
     let s = |v: f32| (v * scale as f32).round();
     let line = (scale as f32).round().max(1.0);
     let adv = um.advance.max(1) as f32;
@@ -129,11 +137,8 @@ pub fn build(scene: &mut Scene, bar: &mut SearchBar, pane: Rect, theme: &Theme, 
     let tw = 2.0 * adv + s(10.0);
     let toggle = Rect::new(rect.x + rect.w - s(5.0) - tw, rect.y + s(5.0), tw, rect.h - s(10.0));
     bar.toggle = toggle;
-    let (fill, color) = if bar.case_sensitive {
-        (theme.selection.over(bg).0, theme.foreground.0)
-    } else {
-        (0, theme.block_meta.0)
-    };
+    let (fill, color) =
+        if bar.case_sensitive { (theme.selection.over(bg).0, theme.foreground.0) } else { (0, theme.block_meta.0) };
     scene.over.push(Prim::Rounded { rect: toggle, radius: s(4.0), fill, border: theme.divider.0, border_width: line });
     let p = scene.text("Aa", toggle.x + ((toggle.w - 2.0 * adv) / 2.0).round(), ty, 2.0 * adv, color, false);
     scene.over.push(p);
@@ -174,7 +179,15 @@ pub struct Field<'a> {
 /// Draws `editor`'s single line into `field`, scrolled to keep the caret in
 /// view (`scroll` is the first byte shown, kept between frames), with its
 /// selection and the caret.
-pub fn query_line(scene: &mut Scene, editor: &Editor, scroll: &mut usize, field: &Field, theme: &Theme, um: UiMetrics, scale: f64) {
+pub fn query_line(
+    scene: &mut Scene,
+    editor: &Editor,
+    scroll: &mut usize,
+    field: &Field,
+    theme: &Theme,
+    um: UiMetrics,
+    scale: f64,
+) {
     let line = (scale as f32).round().max(1.0);
     let adv = um.advance.max(1) as f32;
     let (qx, ty, room) = (field.x, field.y, field.room.max(1));

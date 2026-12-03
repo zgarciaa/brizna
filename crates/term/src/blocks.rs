@@ -85,7 +85,15 @@ const _: () = assert!(size_of::<Block>() == 48);
 
 impl Block {
     fn new(prompt: LinePos) -> Self {
-        Self { line: prompt.line, delta: [UNSET; 3], cols: [prompt.col, 0, 0, 0], exit: 0, started: 0, duration_ms: 0, flags: 0 }
+        Self {
+            line: prompt.line,
+            delta: [UNSET; 3],
+            cols: [prompt.col, 0, 0, 0],
+            exit: 0,
+            started: 0,
+            duration_ms: 0,
+            flags: 0,
+        }
     }
 
     /// Where mark `m` happened, if it did.
@@ -638,7 +646,10 @@ mod tests {
         });
         assert_eq!(seen, [p(10, 0), p(10, 4), p(11, 0), p(13, 0), p(14, 0), p(14, 7)]);
         let b = l.get(0).unwrap();
-        assert_eq!((b.prompt(), b.input(), b.output(), b.end()), (p(20, 0), Some(p(20, 2)), Some(p(22, 0)), Some(p(26, 0))));
+        assert_eq!(
+            (b.prompt(), b.input(), b.output(), b.end()),
+            (p(20, 0), Some(p(20, 2)), Some(p(22, 0)), Some(p(26, 0)))
+        );
         assert_eq!((b.exit(), b.started_ms(), b.duration_ms()), (Some(3), Some(100), Some(50)));
         let b = l.get(1).unwrap();
         assert_eq!((b.prompt(), b.input(), b.end()), (p(28, 0), Some(p(28, 3)), None));
@@ -654,7 +665,10 @@ mod tests {
         l.remap(|q| (q.line >= 3).then_some(q));
         assert_eq!(l.len(), 1);
         let b = l.get(0).unwrap();
-        assert_eq!((b.prompt(), b.input(), b.output(), b.end()), (p(3, 0), Some(p(3, 0)), Some(p(3, 0)), Some(p(7, 0))));
+        assert_eq!(
+            (b.prompt(), b.input(), b.output(), b.end()),
+            (p(3, 0), Some(p(3, 0)), Some(p(3, 0)), Some(p(7, 0)))
+        );
         assert_eq!(l.take_events(), BlockEvents::DROPPED);
     }
 }

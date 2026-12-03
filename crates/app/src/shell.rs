@@ -126,7 +126,8 @@ pub fn launch(
         }
         Some(StartDir::Posix(_)) | None => {}
     }
-    if integration && kind != ShellKind::Other
+    if integration
+        && kind != ShellKind::Other
         && let Some(dir) = shell_dir()
     {
         match install(&dir) {
@@ -233,7 +234,8 @@ fn wsl_has_start(args: &[String]) -> bool {
 /// (double quotes on Windows; single quotes in wsl, where a drive path
 /// becomes its `/mnt/<drive>` path).
 pub fn dropped_path(path: &Path, kind: ShellKind) -> String {
-    const SPECIAL: &[char] = &[' ', '&', '(', ')', '[', ']', '{', '}', '^', '=', ';', '!', '\'', '+', ',', '`', '~', '$', '#', '@', '"'];
+    const SPECIAL: &[char] =
+        &[' ', '&', '(', ')', '[', ']', '{', '}', '^', '=', ';', '!', '\'', '+', ',', '`', '~', '$', '#', '@', '"'];
     let path = path.to_string_lossy();
     let mut out = String::with_capacity(path.len() + 3);
     if kind == ShellKind::Wsl {
@@ -391,9 +393,22 @@ mod tests {
         fn spawn(program: &str, args: &[&str]) -> Self {
             use std::io::Read;
             let stem = Path::new(program).file_stem().unwrap().to_string_lossy().into_owned();
-            let l = launch(ShellKind::of(&stem), &strings(args), true, None, std::env::var_os("USERPROFILE").map(PathBuf::from));
+            let l = launch(
+                ShellKind::of(&stem),
+                &strings(args),
+                true,
+                None,
+                std::env::var_os("USERPROFILE").map(PathBuf::from),
+            );
             assert!(l.injected);
-            let cfg = brizna_pty::PtyConfig { program: program.into(), args: l.args, cwd: l.cwd, env: l.env, cols: 100, rows: 30 };
+            let cfg = brizna_pty::PtyConfig {
+                program: program.into(),
+                args: l.args,
+                cwd: l.cwd,
+                env: l.env,
+                cols: 100,
+                rows: 30,
+            };
             let (pty, mut reader, writer) = brizna_pty::Pty::spawn(&cfg).expect("spawn");
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
@@ -404,7 +419,14 @@ mod tests {
                     }
                 }
             });
-            Self { term: brizna_term::Term::new(100, 30, 1000), rx, writer, _pty: pty, log: Vec::new(), wait: std::time::Duration::from_secs(20) }
+            Self {
+                term: brizna_term::Term::new(100, 30, 1000),
+                rx,
+                writer,
+                _pty: pty,
+                log: Vec::new(),
+                wait: std::time::Duration::from_secs(20),
+            }
         }
 
         fn write(&mut self, s: &str) {
@@ -474,7 +496,10 @@ mod tests {
         // brizna says it draws 24-bit color.
         assert_eq!(s.run("cmd /c exit $(if ($env:COLORTERM -eq 'truecolor') { 0 } else { 5 })"), Some(0));
         assert_eq!(s.run("Set-Location C:\\Windows"), Some(0));
-        assert_eq!(s.term.cwd().map(|c| (c.path().to_string(), c.kind())), Some(("C:\\Windows".into(), brizna_term::CwdKind::Windows)));
+        assert_eq!(
+            s.term.cwd().map(|c| (c.path().to_string(), c.kind())),
+            Some(("C:\\Windows".into(), brizna_term::CwdKind::Windows))
+        );
         s.editor(ShellKind::PowerShell);
         // Ctrl+C as the app sends it in win32-input-mode (a bare ^C does not
         // reach PSReadLine as the key).
@@ -505,7 +530,8 @@ mod tests {
             let (at, n, before) = (self.log.len(), self.term.prompt_count(), self.term.blocks().len());
             self.writer.write_all(bytes).unwrap();
             self.until("the next prompt", |t| t.prompt_count() > n && t.at_prompt().is_some_and(|p| p.input.is_some()));
-            let blocks = self.term.blocks().iter().skip(before.saturating_sub(1)).filter(|b| b.is_finished()).copied().collect();
+            let blocks =
+                self.term.blocks().iter().skip(before.saturating_sub(1)).filter(|b| b.is_finished()).copied().collect();
             (blocks, String::from_utf8_lossy(&self.log[at..]).into_owned())
         }
 
@@ -568,7 +594,9 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(300));
                 let n = self.term.prompt_count();
                 self.write(key);
-                self.until("a new prompt", |t| t.prompt_count() > n && t.at_prompt().is_some_and(|p| p.input.is_some()));
+                self.until("a new prompt", |t| {
+                    t.prompt_count() > n && t.at_prompt().is_some_and(|p| p.input.is_some())
+                });
             }
             assert_eq!(self.term.blocks().iter().filter(|b| b.is_finished()).count(), finished);
         }
@@ -588,7 +616,10 @@ mod tests {
         // COLORTERM crosses into wsl through WSLENV.
         assert_eq!(s.run("[ \"$COLORTERM\" = truecolor ]"), Some(0));
         assert_eq!(s.run("cd /tmp"), Some(0));
-        assert_eq!(s.term.cwd().map(|c| (c.path().to_string(), c.kind())), Some(("/tmp".into(), brizna_term::CwdKind::Posix)));
+        assert_eq!(
+            s.term.cwd().map(|c| (c.path().to_string(), c.kind())),
+            Some(("/tmp".into(), brizna_term::CwdKind::Posix))
+        );
         // A multi-line command is one block.
         assert_eq!(s.run("for i in 1 2; do\necho $i\ndone"), Some(0));
         s.editor(ShellKind::Wsl);

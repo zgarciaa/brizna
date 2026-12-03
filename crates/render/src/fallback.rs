@@ -48,7 +48,8 @@ impl Mapped {
         let file = std::fs::File::open(path).ok()?;
         let len = usize::try_from(file.metadata().ok()?.len()).ok().filter(|&l| l > 0)?;
         unsafe {
-            let mapping = CreateFileMappingW(HANDLE(file.as_raw_handle()), None, PAGE_READONLY, 0, 0, PCWSTR::null()).ok()?;
+            let mapping =
+                CreateFileMappingW(HANDLE(file.as_raw_handle()), None, PAGE_READONLY, 0, 0, PCWSTR::null()).ok()?;
             let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
             // The view keeps the mapping and the file open.
             let _ = CloseHandle(mapping);
@@ -340,7 +341,8 @@ impl Fallback {
         let emoji = path.file_name().is_some_and(|n| n.eq_ignore_ascii_case(EMOJI_FILE));
         if emoji
             && let Some(sym) = dw.symbol.as_ref()
-            && let Some(f) = unsafe { sym.GetFirstMatchingFont(weight, DWRITE_FONT_STRETCH_NORMAL, slant) }.ok().filter(has)
+            && let Some(f) =
+                unsafe { sym.GetFirstMatchingFont(weight, DWRITE_FONT_STRETCH_NORMAL, slant) }.ok().filter(has)
             && let Some(file) = font_file(&f)
         {
             (path, index) = file;
@@ -369,7 +371,8 @@ impl Fallback {
         self.faces[i].used = self.tick;
         if self.faces[i].map.is_none() {
             if self.mapped() >= MAX_MAPPED {
-                let lru = (0..self.faces.len()).filter(|&j| self.faces[j].map.is_some()).min_by_key(|&j| self.faces[j].used);
+                let lru =
+                    (0..self.faces.len()).filter(|&j| self.faces[j].map.is_some()).min_by_key(|&j| self.faces[j].used);
                 if let Some(j) = lru {
                     self.faces[j].map = None;
                 }
