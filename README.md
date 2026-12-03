@@ -6,11 +6,17 @@ default.
 - **Low RAM by design:** < 35 MB idle, < 3 MB per extra tab, 100k scrollback
   lines in < 15 MB ([budget](docs/ROADMAP.md#ram-budget-a-requirement-not-a-goal)).
 - Direct D3D11 renderer, own compact grid (8-byte cells), ConPTY.
-- Blocks and input editor (planned, Phase 3).
+- Command blocks, an input editor docked at the prompt, command history,
+  scrollback search and a command palette (Phase 3).
 
-Status: **Phase 1 done** (own grid and VT): 9 MB private idle, 100k scrollback
-lines in +9.5 MB, vttest menus 1, 2, 3, 6 and 8 pass. See
-[docs/ROADMAP.md](docs/ROADMAP.md) and [docs/phase-1/](docs/phase-1/README.md).
+Status: **Phase 3 in progress** (blocks and input editor). Phases 0–2 are
+done: own grid and VT (9 MB private idle, 100k scrollback lines in
++9.5 MB, vttest menus 1, 2, 3, 6 and 8 pass), then the window, tabs,
+splits and themes (9.3 MB private idle with the title and tab bars). In
+Phase 3, shell integration, block cards, the input editor, history,
+scrollback search and the command palette are done. No releases yet: build
+from source. See [docs/ROADMAP.md](docs/ROADMAP.md) and
+[docs/phase-3/](docs/phase-3/README.md).
 
 ## Build
 
@@ -41,8 +47,28 @@ integration = true  # inject OSC 133 / cwd marks into pwsh, PowerShell, WSL bash
 enabled = true      # brizna's line editor, docked at the bottom at a prompt
 ```
 
+## Contributing
+
+Issues and pull requests are welcome; read [CONTRIBUTING.md](CONTRIBUTING.md)
+first (Conventional Commits, PRs merged by rebase, the RAM budget). Security
+issues: [SECURITY.md](SECURITY.md). This project follows a
+[code of conduct](CODE_OF_CONDUCT.md).
+
 ## License
 
-Dual-licensed under MIT or Apache-2.0 (to be added before going public).
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
+  <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or
+  <https://opensource.org/licenses/MIT>)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally
+submitted for inclusion in the work by you, as defined in the Apache-2.0
+license, shall be dual licensed as above, without any additional terms or
+conditions.
+
 Bundled Hack font: MIT + Bitstream Vera license, see
 [assets/fonts/LICENSE-Hack.md](assets/fonts/LICENSE-Hack.md).

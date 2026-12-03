@@ -1,0 +1,59 @@
+name: Bug report
+description: Something does not work as it should.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Security issues go through [private reporting](https://github.com/zgarciaa/brizna/security/advisories/new), not here.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected and what happened instead. Screenshots help for rendering issues.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The command, program or bytes that trigger it (e.g. `printf '\e[...'`).
+      placeholder: |
+        1. Open brizna with ...
+        2. Run ...
+        3. See ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: brizna version or commit
+      placeholder: the commit hash if built from source
+    validations:
+      required: true
+  - type: dropdown
+    id: shell
+    attributes:
+      label: Shell
+      options:
+        - pwsh (PowerShell 7)
+        - Windows PowerShell 5.1
+        - cmd
+        - WSL bash
+        - WSL zsh
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Windows version, GPU and display scale
+      placeholder: Windows 11 24H2, Intel UHD + NVIDIA RTX 3060, 150 %
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Config
+      description: Your `%APPDATA%\brizna\config.toml`, if you changed it.
+      render: toml
