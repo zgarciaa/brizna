@@ -117,6 +117,9 @@ const PALETTE_BUDGET_MB: f64 = 0.5;
 const HISTORY_BUDGET_MB: f64 = 1.0;
 const HISTORY_LOAD_BUDGET_MS: u64 = 20;
 const HISTORY_ENTRIES: usize = 10_000;
+/// The editor's suggestion (Phase 3, milestone 12): one lookup over the
+/// 10k entries, with a match and with none, takes less than this.
+const SUGGEST_BUDGET_US: u64 = 1000;
 /// Search and palette memory back within this of before they opened.
 const CLOSED_SLACK_MB: f64 = 0.2;
 /// No frame while searching longer than this (up to the present).
@@ -179,8 +182,10 @@ tasks:
       palette (< 0.5 MB, back on close).
       links: <n> lines with an OSC 8 link each (< 15 MB), and whether a
       clear gives it back.
-      history: 10000 entries loaded as by the first Up (< 1 MB, < 20 ms),
-      nothing read before it, and dropped when every window is minimized.
+      history: 10000 entries loaded as by the first keystroke (< 1 MB,
+      < 20 ms), nothing read before it, a suggestion looked up over them
+      with a match and without one (< 1 ms each), and dropped when every
+      window is minimized.
       Ops a later milestone answers are reported as skipped.
   screenshot [--theme dark|light] [--sample themes|glyphs|ui|editor|blocks|search|palette]
              [--line-height <x>] [--fallback <family>] [--no-build]
@@ -2020,6 +2025,14 @@ fn bench_history(o: &Opts) -> Result<bool, String> {
     let load = bench_try(&mut t, &mut cmds, "history", "load", Duration::from_secs(10))?
         .ok_or("no ack for bench:history load")?;
     let loaded = sample_stable(t.pid, Duration::from_secs(30));
+    // The editor's suggestion for a buffer: one that matches thousands of
+    // entries down (the newest `…history-1…` is entry 1995, so 8000 are
+    // scanned first) and one that matches none (all of them scanned).
+    let hit =
+        bench_try(&mut t, &mut cmds, "history", "suggest git checkout -b feature/history-1", Duration::from_secs(10))?
+            .ok_or("no ack for bench:history suggest")?;
+    let miss = bench_try(&mut t, &mut cmds, "history", "suggest docker compose up", Duration::from_secs(10))?
+        .ok_or("no ack for bench:history suggest")?;
     // Every window minimized: dropped.
     let Some(hwnd) = window_of(t.pid) else {
         let (_, log) = t.finish();
@@ -2043,7 +2056,7 @@ fn bench_history(o: &Opts) -> Result<bool, String> {
     print_log(&log);
     let get = |line: &str, k| field(line, k).unwrap_or(u64::MAX);
     let lazy = get(&at_idle, "loaded") == 0;
-    println!("  nothing read before the first Up: {}", verdict(lazy));
+    println!("  nothing read before the first keystroke: {}", verdict(lazy));
     let entries = get(&load, "entries") as usize;
     let entries_ok = entries == HISTORY_ENTRIES;
     println!("  entries loaded {entries}: {}", verdict(entries_ok));
@@ -2058,9 +2071,16 @@ fn bench_history(o: &Opts) -> Result<bool, String> {
         "  loaded private delta {added:+.2} MB ({heap:.2} MB of heap by its own accounting), budget {budget:.0} MB: {}",
         verdict(mem_ok)
     );
+    let mut suggest_ok = true;
+    for (what, line, found) in [("a match", &hit, 1), ("no match", &miss, 0)] {
+        let us = get(line, "suggest_ns") as f64 / 1000.0;
+        let ok = get(line, "found") == found && us < SUGGEST_BUDGET_US as f64;
+        println!("  suggestion with {what}: {us:.0} us, budget {SUGGEST_BUDGET_US} us: {}", verdict(ok));
+        suggest_ok &= ok;
+    }
     let dropped = minimized.is_some() && get(&after_minimize, "loaded") == 0;
     println!("  dropped with every window minimized: {}", verdict(dropped));
-    Ok(lazy && entries_ok && load_ok && mem_ok && dropped)
+    Ok(lazy && entries_ok && load_ok && mem_ok && suggest_ok && dropped)
 }
 
 /// The shell of the scrollback scenario: draws and erases one screen of
