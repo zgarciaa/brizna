@@ -17,6 +17,7 @@ mod history;
 mod input;
 mod keymap;
 mod kitty;
+mod links;
 mod mouse;
 mod palette;
 mod panes;
