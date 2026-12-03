@@ -1,5 +1,6 @@
 [target.x86_64-pc-windows-msvc]
-# target-cpu=native for local builds. Distributable binaries (Phase 4) should use x86-64-v2.
+# target-cpu=native for local builds (CI replaces these flags, see
+# .github/workflows/ci.yml). Distributable binaries (Phase 4) should use x86-64-v2.
 rustflags = ["-C", "target-cpu=native", "-C", "target-feature=+crt-static"]
 
 [alias]
