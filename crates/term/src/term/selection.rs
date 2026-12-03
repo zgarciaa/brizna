@@ -118,16 +118,16 @@ fn class_at(cells: &[Cell], col: usize) -> Class {
 impl State {
     /// First line that can be selected: the oldest scrollback row, or the
     /// top of the alternate screen (it has no scrollback).
-    fn first_line(&self) -> u64 {
+    pub(super) fn first_line(&self) -> u64 {
         if self.alt { self.top_line } else { self.top_line - self.scrollback.len() as u64 }
     }
 
-    fn last_line(&self) -> u64 {
+    pub(super) fn last_line(&self) -> u64 {
         self.top_line + self.lines as u64 - 1
     }
 
     /// Line at the top of the view.
-    fn view_top(&self) -> u64 {
+    pub(super) fn view_top(&self) -> u64 {
         self.top_line - self.view_offset() as u64
     }
 
