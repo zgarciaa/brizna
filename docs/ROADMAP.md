@@ -90,8 +90,9 @@ and each tab's shell are reported separately (every Windows terminal needs them)
   [phase-2/](phase-2/README.md).
 - **Phase 3 — Blocks + input editor:** injected shell integration (pwsh and
   bash/zsh for WSL) emitting OSC 133/OSC 7, `BlockList`, block cards, input
-  editor (own buffer, no `ropey`) with history, command palette, scrollback
-  search, OSC 8 hyperlinks. *Gate: idle still < 35 MB with the integration
+  editor (own buffer, no `ropey`) with history, inline suggestions and
+  syntax highlighting, command palette, scrollback search, OSC 8
+  hyperlinks. *Gate: idle still < 35 MB with the integration
   and the editor dock; each finished block < 64 B; search, palette and
   history return their memory when closed.* Design:
   [phase-3/](phase-3/README.md) (proposed).

@@ -5,8 +5,9 @@ Proposed 2026-11-25. Scope, budget and the other phases are in the
 
 Injected shell integration (pwsh, and bash/zsh in WSL) emitting OSC 133 and
 OSC 7, a `BlockList` over the scrollback, block cards, an input editor
-docked at the bottom of the pane, command history, scrollback search, a
-command palette, and OSC 8 hyperlinks with URL detection. *Gate: idle still
+docked at the bottom of the pane, command history with inline suggestions,
+syntax highlighting in the editor, scrollback search, a command palette,
+and OSC 8 hyperlinks with URL detection. *Gate: idle still
 < 35 MB with the integration and the editor dock; each finished block
 < 64 B; search, palette and history return their memory when closed; 0
 allocations per frame while typing, searching or with the palette open.*
@@ -17,14 +18,18 @@ The editor is brizna's own: while the shell is at its prompt (between
 OSC 133;B and C) keys go to a local buffer and Enter sends the whole line.
 Tab and Ctrl+R hand the line to the shell's own editor (PSReadLine,
 readline, zle) until the next prompt, so completion and the shell's
-reverse search keep working. Without integration, on the alternate screen
-and while a command runs, keys go straight to the shell as today.
+reverse search keep working. From the first keystroke the editor colors
+the line as PSReadLine does and shows the newest matching history entry as
+a ghost, so the line looks the same before and after a handover. Without
+integration, on the alternate screen and while a command runs, keys go
+straight to the shell as today.
 
 No new dependency in the phase: the editor buffer is a `String` with a
 grapheme-aware cursor (not `ropey`), search is literal (no `regex`), the
 fuzzy scorer and the URL scanner are our own.
 
-Out of scope (stay in later phases or out): own completions, cmd.exe
+Out of scope (stay in later phases or out): own completions, coloring
+unknown commands (only the shell knows which names exist), cmd.exe
 integration (cmd has no "command started" hook), regex search, complex
 shaping with `rustybuzz`, the RGBA color-emoji atlas, configurable
 keybindings, tearing a tab off into a new window, WT OpenConsole and Tracy
@@ -48,10 +53,11 @@ once done, its results.
 | 9 | [Scrollback search](m09-search.md) | Done 2026-12-01 |
 | 10 | [Command palette](m10-command-palette.md) | Done 2026-12-02 |
 | 11 | [Hyperlinks](m11-hyperlinks.md) | Proposed |
-| 12 | [Gate round](m12-gate.md) | Proposed |
+| 12 | [Suggestions and highlighting](m12-suggestions.md) | Proposed 2026-12-03 |
+| 13 | [Gate round](m13-gate.md) | Proposed |
 
-Milestones 3 → 4 → 5/6 and 3 → 7 → 8 depend on each other; 9, 10 and 11
-only need milestone 2 and can go in any order after it.
+Milestones 3 → 4 → 5/6 and 3 → 7 → 8 → 12 depend on each other; 9, 10
+and 11 only need milestone 2 and can go in any order after it.
 
 ## Keybindings
 
@@ -67,6 +73,7 @@ shell as before.
 | New line in the editor | Shift+Enter | 7 |
 | Hand the line to the shell | Tab, Ctrl+R | 7 |
 | History back / forward (by prefix) | Up / Down in the editor | 8 |
+| Accept the suggestion / its next word | Right or End / Ctrl+Right at the end of the buffer | 12 |
 | Search the scrollback | Ctrl+Shift+F | 9 |
 | Next / previous match | Enter or F3 / Shift+Enter or Shift+F3 | 9 |
 | Close the search or the palette | Esc | 9, 10 |
@@ -86,7 +93,8 @@ with their measured values at the gate):
 |---|---|
 | Idle with the integration and the editor dock | < 35 MB (Phase 2: 9.3 MB) |
 | Each finished block | < 64 B (10k blocks < 1 MB), freed with its lines |
-| History loaded (10k entries) | < 1 MB |
+| History loaded (10k entries) | < 1 MB (loaded at the first keystroke in an editor, [milestone 12](m12-suggestions.md)) |
+| Suggestion lookup (10k entries) | < 1 ms per keystroke, even with no match |
 | Scrollback search open on 100k lines | < 1 MB while open, returned on close |
 | Scrollback search speed | every match of 100k lines in < 250 ms, never more than one frame of UI work per tick |
 | Command palette open | < 0.5 MB, returned on close |
@@ -100,24 +108,26 @@ with their measured values at the gate):
   `--scenario blocks`: < 64 B per block, memory back after `clear`;
   `--scenario search`: < 1 MB while open, returned on close, all matches
   in < 250 ms; `--scenario links`: 100k lines < 15 MB.
-- 0 allocations per frame (`alloc-count`) while typing in the editor, with
-  search matches shown and scrolled through cold pages, and with the
+- 0 allocations per frame (`alloc-count`) while typing in the editor (with
+  a suggestion and highlighting shown), with search matches shown and scrolled through cold pages, and with the
   palette open and filtered (after the first frame of each).
 - 0 % idle CPU at a prompt with the editor active (no caret animation
   loop).
 - Shell integration checklist on pwsh 7, Windows PowerShell 5.1, bash and
   zsh in WSL: blocks with exit codes and durations, the cwd followed by new
   tabs and splits, editor submit, multi-line submit, Tab and Ctrl+R
-  handover, a TUI app on the alternate screen (vim, htop) with the editor
+  handover (on pwsh the line keeps its colors), accepting a suggestion, a
+  TUI app on the alternate screen (vim, htop) with the editor
   out of the way, a prompt that already emits OSC 133 (oh-my-posh or
   starship) without injection.
 - vttest menus 1, 2, 3, 6 and 8 still pass.
 - Rendering checklist: `cargo xtask screenshot` of block cards (success,
   failure, sticky header), the editor dock (single and multi-line, a
-  selection, IME pre-edit), the search bar with matches, the palette and a
-  hovered link, in both themes at 100, 125 and 150 %. The new theme tokens
-  pass the WCAG tests in `crates/theme`.
+  selection, IME pre-edit, a highlighted line with a suggestion), the
+  search bar with matches, the palette and a hovered link, in both themes
+  at 100, 125 and 150 %. The new theme tokens, and the highlight colors on
+  `block_header`, pass the WCAG tests in `crates/theme`.
 - `cargo test --workspace` and `cargo clippy --workspace --all-targets`
   clean.
 
-Results of the gate round: [milestone 12](m12-gate.md).
+Results of the gate round: [milestone 13](m13-gate.md).
