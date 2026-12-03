@@ -1,0 +1,52 @@
+# cargo-deny: licenses, bans, advisories and sources (`cargo deny check`).
+
+[graph]
+# brizna is Windows-only; check the one target it builds for, with every
+# feature (`alloc-count` included).
+targets = ["x86_64-pc-windows-msvc"]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+
+[licenses]
+version = 2
+# Compatible with distributing brizna under MIT OR Apache-2.0.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.93
+unused-allowed-license = "allow"
+
+[licenses.private]
+# Workspace crates are `publish = false`; their license is set in Cargo.toml.
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    # No async runtime (CLAUDE.md hard rule): plain threads only.
+    { name = "tokio", reason = "no async runtime, plain threads" },
+    { name = "async-std", reason = "no async runtime, plain threads" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
