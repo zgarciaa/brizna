@@ -236,11 +236,11 @@ pub const LIGHT: Theme = Theme {
         Rgba::hex(0x8a6200), // yellow
         Rgba::hex(0x2f63c8), // blue
         Rgba::hex(0x8e44ad), // magenta
-        Rgba::hex(0x11798a), // cyan
+        Rgba::hex(0x0f7487), // cyan
         Rgba::hex(0xd3d6dc), // white
         Rgba::hex(0x5f6672), // bright black
         Rgba::hex(0xb8303a), // bright red
-        Rgba::hex(0x23802a), // bright green
+        Rgba::hex(0x217a28), // bright green
         Rgba::hex(0x7d5c00), // bright yellow
         Rgba::hex(0x2a5bd8), // bright blue
         Rgba::hex(0x9a3cc0), // bright magenta
@@ -360,6 +360,14 @@ mod tests {
             at_least(t, "foreground on block_header", t.foreground, dock, 7.0);
             at_least(t, "foreground on selection over block_header", t.foreground, t.selection.over(dock), 4.5);
             at_least(t, "cursor on block_header", t.cursor, dock, 3.0);
+            // The editor's token colors (PSReadLine's defaults) on it;
+            // bright black, for parameters and operators, with the same
+            // exception as on the background. The suggestion is block_meta.
+            for i in [2, 6, 10, 11] {
+                at_least(t, &format!("ansi {i} on block_header"), t.ansi[i], dock, 4.5);
+            }
+            at_least(t, "ansi 8 on block_header", t.ansi[8], dock, if t.dark { 3.0 } else { 4.5 });
+            at_least(t, "block_meta on block_header", t.block_meta, dock, 4.5);
             at_least(t, "block_header against background", dock, t.background, 1.05);
         }
     }
