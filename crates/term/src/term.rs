@@ -31,10 +31,12 @@ use unicode_width::UnicodeWidthChar;
 use vte::{Params, Perform};
 
 mod cwd;
+mod links;
 mod prompts;
 mod search;
 mod selection;
 pub use cwd::{Cwd, CwdKind};
+pub use links::{LinkHit, LinkSpan};
 pub use prompts::PromptInfo;
 pub use search::{MATCH_CAP, SearchHit, SearchStatus, SearchStep};
 pub use selection::{SelectionKind, SelectionView, Side, WORD_SEPARATORS};

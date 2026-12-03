@@ -14,6 +14,7 @@ pub mod search;
 pub mod style;
 mod tables;
 mod term;
+pub mod url;
 
 pub use blocks::{Block, BlockEvents, BlockList, LinePos, Mark};
 pub use cell::Cell;
@@ -23,6 +24,6 @@ pub use search::Match;
 pub use style::{Attrs, Color, Style, StyleId, StyleTable};
 pub use tables::Tables;
 pub use term::{
-    CursorStyle, Cwd, CwdKind, MATCH_CAP, Modes, MouseMode, PromptInfo, SearchHit, SearchStatus, SearchStep,
-    SelectionKind, SelectionView, Side, Term, WORD_SEPARATORS,
+    CursorStyle, Cwd, CwdKind, LinkHit, LinkSpan, MATCH_CAP, Modes, MouseMode, PromptInfo, SearchHit, SearchStatus,
+    SearchStep, SelectionKind, SelectionView, Side, Term, WORD_SEPARATORS,
 };
