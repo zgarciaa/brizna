@@ -19,6 +19,7 @@ use crate::history::{self, History};
 use crate::input::{ALT_ENTER, ALT_V, Mods, encode_key, encode_paste, encode_win32, is_modifier, shift_enter_as_alt};
 use crate::keymap::{self, Action as KeyAction};
 use crate::kitty;
+use crate::links;
 use crate::mouse::{self, Action, Button};
 use crate::palette::{self, Palette, PaletteAction};
 use crate::panes::{self, Dir, Metrics, NodeIdx};
@@ -39,6 +40,7 @@ use brizna_render::{
 use brizna_term::{BlockEvents, Cwd, CwdKind, MouseMode, SelectionKind, Side, Term};
 use brizna_theme::{DARK, LIGHT, Theme};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{FILETIME, HWND};
@@ -117,6 +119,7 @@ enum BenchOp {
     SearchClose,
     Palette,
     PaletteClose,
+    Hover,
 }
 
 impl BenchOp {
@@ -152,6 +155,7 @@ impl BenchOp {
             "search-close" => Self::SearchClose,
             "palette" => Self::Palette,
             "palette-close" => Self::PaletteClose,
+            "hover" => Self::Hover,
             _ => return None,
         })
     }
@@ -183,6 +187,7 @@ impl BenchOp {
             Self::SearchClose => "search-close",
             Self::Palette => "palette",
             Self::PaletteClose => "palette-close",
+            Self::Hover => "hover",
         }
     }
 }
@@ -256,6 +261,8 @@ struct WindowState {
     /// The editor caret the IME window was last placed at.
     ime_caret: Option<(usize, usize)>,
     mouse: Mouse,
+    /// The link under the pointer while Ctrl is held (see `links.rs`).
+    link: links::Hover,
     /// Shown, after its first present.
     shown: bool,
     /// Frames this window drew.
@@ -923,6 +930,27 @@ fn clamp_row(pane: &Pane, row: isize) -> usize {
     row.clamp(0, pane.rows as isize - 1) as usize
 }
 
+/// The grid row of `pane` at view row `row`, if it is one (not past the
+/// grid nor in the editor dock).
+fn grid_row(pane: &Pane, row: isize) -> Option<usize> {
+    usize::try_from(row).ok().filter(|&r| r < pane.rows && pane.dock.top().is_none_or(|d| r < d))
+}
+
+/// The pane and view cell whose link to look up: the cell under the
+/// pointer while Ctrl is held over a pane's grid (no button dragging, no
+/// palette), or the bench's forced cell in the focused pane.
+fn link_target(win: &WindowState) -> Option<(PaneId, usize, usize)> {
+    if let Some((row, col)) = win.link.forced {
+        return Some((win.pane().id, row, col));
+    }
+    if !win.modifiers.control_key() || win.mouse.dragging() || win.palette.is_some() || win.in_bar() {
+        return None;
+    }
+    let pane = win.tabs[win.active].get(win.pointer_pane()?)?;
+    let (row, col, _) = cell_at(win, pane, win.mouse.pos);
+    Some((pane.id, grid_row(pane, row)?, col))
+}
+
 fn resolve_theme(choice: ThemeChoice) -> &'static Theme {
     let light = match choice {
         ThemeChoice::Dark => false,
@@ -1168,6 +1196,7 @@ impl App {
             ime_allowed: false,
             ime_caret: None,
             mouse: Mouse::default(),
+            link: links::Hover::default(),
             shown: false,
             frames: 0,
             closing: false,
@@ -1302,6 +1331,9 @@ impl App {
         let now = Instant::now();
         // The focused pane's editor caret, for the IME.
         let mut ime_caret = None;
+        // The link under the pointer, looked up under each pane's lock.
+        let link_at = link_target(win);
+        let mut link_pane = None;
         for p in 0..win.tabs[t].panes.len() {
             let tab = &mut win.tabs[t];
             let focused = tab.focus == tab.panes[p].id;
@@ -1365,6 +1397,11 @@ impl App {
                     bar.status = term.search_status().unwrap_or_default();
                     bar.busy = term.search_pending();
                 }
+                if let Some((_, row, col)) = link_at.filter(|&(id, ..)| id == pane.id)
+                    && term.link_at(row, col, &mut win.link.hit)
+                {
+                    link_pane = Some(pane.id);
+                }
                 term.clear_damage();
                 Outbox::take(&mut term, self.bench)
             };
@@ -1386,6 +1423,19 @@ impl App {
             }
         }
         win.ime_caret = ime_caret;
+        win.link.pane = link_pane;
+        if link_pane.is_none() {
+            win.link.hit.clear();
+        }
+        // A hand over a link; back from it once it is gone.
+        let icon = if win.link.active() {
+            CursorIcon::Pointer
+        } else if win.cursor == CursorIcon::Pointer {
+            cursor_icon(win.divider_under().map(|d| d.dir))
+        } else {
+            win.cursor
+        };
+        win.set_cursor_icon(icon, self.bench);
         self.frames += 1;
         win.frames += 1;
         let theme = self.theme;
@@ -1439,6 +1489,10 @@ impl App {
                     .over
                     .push(Prim::Rect { rect: Rect::new(f.rect.x, y - h, f.rect.w, h), color: theme.divider.0 });
             }
+        }
+        // The hovered link's underline, under the dims.
+        if let Some(p) = win.link.pane.and_then(|id| tab.get(id)) {
+            links::underline(&mut win.scene, &win.link.hit, &p.frame, win.cell, theme.accent.0);
         }
         // The splits: dividers (the dragged one in the accent) and a dim
         // over every pane but the focused one; with the palette open, over
@@ -2759,6 +2813,30 @@ impl App {
                 eprintln!("bench op=blocks pane={} blocks={n} bytes={bytes}", pane.id.0);
                 return;
             }
+            // `<row> <col>`: that view cell of the focused pane is hovered as
+            // if Ctrl were held over it, until `bench:hover` without one;
+            // acked with the link found there.
+            BenchOp::Hover => {
+                let mut cell = args.split_whitespace().map(|a| a.parse::<usize>().ok());
+                let forced = match (cell.next().flatten(), cell.next().flatten()) {
+                    (Some(row), Some(col)) => Some((row, col)),
+                    _ => None,
+                };
+                let win = &mut self.windows[w];
+                win.link.forced = forced;
+                let term = Arc::clone(&win.pane().session.term);
+                let found = forced.is_some_and(|(row, col)| term.lock().link_at(row, col, &mut win.link.hit));
+                let hit = &win.link.hit;
+                eprintln!(
+                    "bench op=hover found={} explicit={} spans={} uri={}",
+                    u8::from(found),
+                    u8::from(hit.explicit),
+                    hit.spans.len(),
+                    hit.uri
+                );
+                win.window.request_redraw();
+                return;
+            }
             // Typed into the focused pane's editor as from the keyboard;
             // acked with whether it was active and the buffer's length.
             BenchOp::EditorType => {
@@ -3949,6 +4027,13 @@ impl App {
             MouseButton::Right => Some(Button::Right),
             _ => None,
         };
+        // Ctrl+click on a link opens it, also with a mouse mode on.
+        if (button, state) == (MouseButton::Left, ElementState::Pressed)
+            && self.windows[w].modifiers.control_key()
+            && self.open_link(w)
+        {
+            return;
+        }
         // With a mouse mode on, buttons go to the application; Shift keeps
         // them local (selection, paste).
         if let Some(b) = b {
@@ -4034,9 +4119,30 @@ impl App {
         }
     }
 
+    /// The link under the pointer in pane `mouse.pane`, opened; `false`
+    /// with none there.
+    fn open_link(&mut self, w: usize) -> bool {
+        let win = &mut self.windows[w];
+        let pane = win.pane_or_focused(win.mouse.pane);
+        let (row, col, _) = cell_at(win, pane, win.mouse.pos);
+        let Some(row) = grid_row(pane, row) else { return false };
+        let term = Arc::clone(&pane.session.term);
+        if !term.lock().link_at(row, col, &mut win.link.hit) {
+            return false;
+        }
+        if let Err(e) = links::open(&win.link.hit.uri) {
+            eprintln!("link: {e}");
+        }
+        true
+    }
+
     fn on_cursor_moved(&mut self, w: usize, pos: PhysicalPosition<f64>) {
         let win = &mut self.windows[w];
         win.mouse.pos = pos;
+        // The hovered link follows the pointer at the next frame.
+        if win.modifiers.control_key() || win.link.active() {
+            win.window.request_redraw();
+        }
         if win.mouse.tab_drag.is_some() {
             self.tab_drag_moved(w);
             return;
@@ -4058,9 +4164,14 @@ impl App {
             let in_bar = win.in_bar();
             let hover = if in_bar { TabHover::from_hit(win.strip_hit()) } else { TabHover::default() };
             self.set_tab_hover(w, hover);
-            // A resize cursor over a divider's hit zone.
+            // A resize cursor over a divider's hit zone; the hand stays
+            // over a link until the next frame looks again.
             let win = &mut self.windows[w];
-            let icon = cursor_icon(win.divider_under().map(|d| d.dir));
+            let icon = match win.divider_under() {
+                Some(d) => cursor_icon(Some(d.dir)),
+                None if win.link.active() && win.modifiers.control_key() => CursorIcon::Pointer,
+                None => CursorIcon::Default,
+            };
             win.set_cursor_icon(icon, self.bench);
             let zone = win.scrollbar_zone();
             self.set_scrollbar_hover(w, zone);
@@ -4239,7 +4350,15 @@ impl ApplicationHandler<UserEvent> for App {
                 set_icons(&self.windows[w].window, scale_factor);
                 self.relayout(w, true);
             }
-            WindowEvent::ModifiersChanged(m) => self.windows[w].modifiers = m.state(),
+            WindowEvent::ModifiersChanged(m) => {
+                let win = &mut self.windows[w];
+                let ctrl = win.modifiers.control_key();
+                win.modifiers = m.state();
+                // Ctrl shows or hides the link under the pointer.
+                if ctrl != win.modifiers.control_key() {
+                    win.window.request_redraw();
+                }
+            }
             WindowEvent::Focused(f) => {
                 let win = &mut self.windows[w];
                 win.focused = f;
@@ -4280,6 +4399,10 @@ impl ApplicationHandler<UserEvent> for App {
                 // Not a resize cursor when it comes back over a pane.
                 if win.mouse.divider.is_none() {
                     win.set_cursor_icon(CursorIcon::Default, self.bench);
+                }
+                if win.link.active() {
+                    win.link.clear();
+                    win.window.request_redraw();
                 }
                 // Onto a gap of the strip keeps frozen widths (the subclass
                 // sees the pointer leave from there).
