@@ -22,7 +22,7 @@ use brizna_config::CursorShape as CfgCursor;
 use brizna_render::{CursorShape, Frame, FrameCell, FrameCursor, cell_flags};
 use brizna_term::cell::trimmed_len;
 use brizna_term::grapheme::next_cluster;
-use brizna_term::{MouseMode, PromptInfo, SearchHit, Term};
+use brizna_term::{MouseMode, PromptInfo, SearchHit, Term, ViewLayout};
 use brizna_theme::{Rgba, Theme};
 
 /// Rows the dock takes at most: one plus six for a multi-line buffer.
@@ -299,12 +299,13 @@ fn suggestion<F: FnMut(usize, usize, FrameCell)>(pen: &mut Pen<F>, ghost: &str, 
     }
 }
 
-/// Anchors `term`'s view for this frame (`Term::anchor_view`): at the
-/// bottom when `bottom` is set and the shell integration's marks came,
-/// without mouse reporting (its reports carry screen rows), keeping free
-/// the rows the dock has beyond the live prompt's (a multi-line buffer), so
-/// it pushes the lines above up instead of covering them, also on a full
-/// screen (the view lifts it). Called before anything reads the view
+/// Lays `term`'s view out for this frame (`Term::anchor_view`), once the
+/// shell integration's marks came and without mouse reporting (its reports
+/// carry screen rows; the plain view then): anchored at the bottom when
+/// `bottom` is set, with `padding` rows around every card. At the bottom it
+/// keeps free the rows the dock has beyond the live prompt's (a multi-line
+/// buffer), so it pushes the lines above up instead of covering them, also
+/// on a full screen. Called before anything reads the view
 /// (`blocks::collect`, `update`).
 #[allow(clippy::too_many_arguments)]
 pub fn anchor(
@@ -313,11 +314,16 @@ pub fn anchor(
     extras: Extras,
     enabled: bool,
     bottom: bool,
+    padding: usize,
     term: &mut Term,
     theme: &Theme,
 ) {
-    if !bottom || term.prompt_count() == 0 || term.modes().mouse != MouseMode::Off {
-        term.anchor_view(None);
+    if term.prompt_count() == 0 || term.modes().mouse != MouseMode::Off {
+        term.anchor_view(ViewLayout::default());
+        return;
+    }
+    if !bottom {
+        term.anchor_view(ViewLayout { bottom, reserve: 0, padding });
         return;
     }
     let mut reserve = 0;
@@ -330,7 +336,7 @@ pub fn anchor(
         let prompt_rows = term.cursor_line().max(input_line) + 1 - first_line(term, p);
         reserve = lines.saturating_sub(prompt_rows as usize);
     }
-    term.anchor_view(Some(reserve));
+    term.anchor_view(ViewLayout { bottom, reserve, padding });
 }
 
 /// Copies the damaged rows of `term` into `frame` (`snapshot::update`)
@@ -532,7 +538,7 @@ mod tests {
 
     /// `draw` on a bottom-anchored view (`anchor` first, as a frame does).
     fn draw_anchored(dock: &mut Dock, e: &Editor, t: &mut Term, f: &mut Frame) -> bool {
-        anchor(dock, e, Extras::default(), true, true, t, &DARK);
+        anchor(dock, e, Extras::default(), true, true, 0, t, &DARK);
         draw(dock, e, t, f)
     }
 

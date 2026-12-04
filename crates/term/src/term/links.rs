@@ -4,7 +4,7 @@
 //! stored: they are looked for when asked. The `LinkHit` keeps its buffers,
 //! so asking again allocates nothing once they have grown.
 
-use super::{State, Term, ViewMap};
+use super::{State, Term};
 use crate::url;
 use std::ops::Range;
 
@@ -61,14 +61,13 @@ impl Term {
         if row >= s.lines || col >= s.cols {
             return false;
         }
-        let v = s.view_map();
-        let Some(line) = v.line(row) else { return false };
-        s.explicit_link(v, line, col, hit) || s.plain_url(v, line, col, hit)
+        let Some(line) = s.view_line(row) else { return false };
+        s.explicit_link(line, col, hit) || s.plain_url(line, col, hit)
     }
 }
 
 impl State {
-    fn explicit_link(&mut self, v: ViewMap, line: u64, col: usize, hit: &mut LinkHit) -> bool {
+    fn explicit_link(&mut self, line: u64, col: usize, hit: &mut LinkHit) -> bool {
         let Some((cells, t, _)) = self.line(line) else { return false };
         let Some(link) = cells.get(col).and_then(|&c| t.link(c)) else { return false };
         hit.uri.push_str(link.uri);
@@ -76,7 +75,8 @@ impl State {
         hit.key.push_str(t.link_key(cells[col]));
         hit.explicit = true;
         for r in 0..self.lines {
-            let Some((cells, t, _)) = v.line(r).and_then(|l| self.line(l)) else { continue };
+            let Some(l) = self.view_line(r) else { continue };
+            let Some((cells, t, _)) = self.line(l) else { continue };
             // Neighbor cells share a link id: compare its key once per run.
             let mut last = (0, false);
             let mut run = None;
@@ -105,7 +105,7 @@ impl State {
         true
     }
 
-    fn plain_url(&mut self, v: ViewMap, line: u64, col: usize, hit: &mut LinkHit) -> bool {
+    fn plain_url(&mut self, line: u64, col: usize, hit: &mut LinkHit) -> bool {
         // The logical line, from the row its first row is.
         let first = self.first_line();
         let mut start = line;
@@ -137,9 +137,10 @@ impl State {
         let Some(r) = url::find_at(&hit.text, at) else { return false };
         hit.uri.push_str(&hit.text[r.clone()]);
         // The URL's cells, run by run on each view row.
+        let view_row = |l| self.view_row_in(l);
         let mut push = |run: Option<(u64, usize, usize)>| {
             if let Some((l, a, e)) = run
-                && let Some(row) = v.row_in(l)
+                && let Some(row) = view_row(l)
             {
                 hit.spans.push(LinkSpan { row, cols: a..e });
             }
