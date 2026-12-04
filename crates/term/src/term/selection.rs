@@ -286,11 +286,15 @@ impl State {
     }
 
     /// The point at view cell (`row`, `col`); a blank row of a
-    /// bottom-anchored view is the start of the screen's first row.
+    /// bottom-anchored view is the start of the screen's first row above
+    /// it, the end of its last row below it.
     fn point(&self, row: usize, col: usize) -> Point {
-        match self.view_map().line(row.min(self.lines - 1)) {
+        let v = self.view_map();
+        let row = row.min(self.lines - 1);
+        match v.line(row) {
             Some(line) => Point { line, col: col.min(self.cols - 1) },
-            None => Point { line: self.top_line, col: 0 },
+            None if (row as i64) < v.row(self.top_line) => Point { line: self.top_line, col: 0 },
+            None => Point { line: self.last_line(), col: self.cols - 1 },
         }
     }
 
@@ -416,7 +420,7 @@ impl Term {
         if s.alt {
             return;
         }
-        let offset = s.top_line.saturating_sub(line).min(s.scrollback.len() as u64) as isize;
+        let offset = s.offset_for_top(line) as isize;
         self.scroll_display(offset - s.display_offset as isize);
     }
 
