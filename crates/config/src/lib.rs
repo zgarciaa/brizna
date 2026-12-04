@@ -20,7 +20,23 @@ pub struct Config {
     pub shell: ShellConfig,
     pub scrollback: ScrollbackConfig,
     pub editor: EditorConfig,
+    pub blocks: BlocksConfig,
     pub gpu: GpuPreference,
+}
+
+/// Command block cards (with the shell integration's marks).
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct BlocksConfig {
+    /// Blank rows above and below every card: 0 or 1 (more is taken as
+    /// 1).
+    pub padding: usize,
+}
+
+impl Default for BlocksConfig {
+    fn default() -> Self {
+        Self { padding: 1 }
+    }
 }
 
 /// Color theme. A top-level key: `theme = "light"`.
@@ -206,6 +222,10 @@ highlight = true
 # Where the shell's lines sit while they do not fill the pane: "bottom"
 # (just above the editor, pushed up by new ones) or "top".
 anchor = "bottom"
+
+[blocks]
+# Blank rows above and below every command's card: 0 or 1.
+padding = 1
 "#;
 
 pub fn config_path() -> Option<PathBuf> {
@@ -384,6 +404,10 @@ mod tests {
         assert_eq!(parse("").unwrap().editor.anchor, Anchor::Bottom);
         assert_eq!(parse("[editor]\nanchor = \"top\"\n").unwrap().editor.anchor, Anchor::Top);
         assert!(parse("[editor]\nanchor = \"middle\"\n").is_err());
+        // Block padding: one row by default.
+        assert_eq!(parse("").unwrap().blocks.padding, 1);
+        assert_eq!(parse("[blocks]\npadding = 0\n").unwrap().blocks.padding, 0);
+        assert!(parse("[blocks]\npadding = -1\n").is_err());
     }
 
     #[test]
