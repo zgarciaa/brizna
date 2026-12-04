@@ -187,12 +187,12 @@ tasks:
       with a match and without one (< 1 ms each), and dropped when every
       window is minimized.
       Ops a later milestone answers are reported as skipped.
-  screenshot [--theme dark|light] [--sample themes|glyphs|ui|editor|blocks|search|palette|links]
+  screenshot [--theme dark|light] [--sample themes|glyphs|ui|editor|dock|blocks|search|palette|links]
              [--line-height <x>] [--fallback <family>] [--no-build]
              [--exe <path>]
       Capture a sample in each theme (default: both, switched live through
       config.toml, plus a switch while minimized) into
-      target\\screenshots\\[glyphs-|ui-|editor-|blocks-|search-|palette-|links-]<theme>[-lh<x>]-<scale>.bmp.
+      target\\screenshots\\[glyphs-|ui-|editor-|dock-|blocks-|search-|palette-|links-]<theme>[-lh<x>]-<scale>.bmp.
   chrome-check [--theme dark|light] [--no-build] [--exe <path>] [--verbose]
       Drive the title bar with three tabs (hit tests, hover with the real
       cursor, the inactive state, clicks on tabs, the new-tab button, a ✕,
@@ -207,7 +207,7 @@ tasks:
       Snap Layouts, the system menu, a theme change on both windows,
       minimize, and Alt+F4, Ctrl+Shift+W and the close button closing only
       that window. Moves the mouse: leave the machine alone while it runs.
-  theme-sample, glyph-sample, ui-sample, editor-sample, blocks-sample,
+  theme-sample, glyph-sample, ui-sample, editor-sample, dock-sample, blocks-sample,
   search-sample, palette-sample, links-sample
       Internal: the shells used by screenshot.
   emit-corpus <dir> <lines>
@@ -2145,6 +2145,7 @@ fn main() -> ExitCode {
         Some("glyph-sample") => screenshot::glyph_sample().map(|()| true),
         Some("ui-sample") => screenshot::ui_sample().map(|()| true),
         Some("editor-sample") => screenshot::editor_sample().map(|()| true),
+        Some("dock-sample") => screenshot::dock_sample().map(|()| true),
         Some("blocks-sample") => screenshot::blocks_sample().map(|()| true),
         Some("search-sample") => screenshot::search_sample().map(|()| true),
         Some("palette-sample") => screenshot::palette_sample().map(|()| true),
