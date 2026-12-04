@@ -1,15 +1,17 @@
 //! Which absolute line each view row shows.
 //!
-//! Without a shift the view is a window of `rows` consecutive lines that
+//! Without an anchor the view is a window of `rows` consecutive lines that
 //! ends at the screen's last row, moved up by the display offset. A view
-//! anchored at the bottom (`Term::anchor_view`) draws the screen's empty
-//! bottom rows above its first row instead: the lines a shell wrote sit
-//! just above the pane's bottom (the editor's dock) and new ones push them
-//! up, the way a chat stacks messages. The view then reads, top to bottom,
-//! `[scrollback][shift blank rows][screen rows]`, which is as long as
-//! without a shift, so scrolling and its range do not change; the blank
-//! rows show no line. A cleared screen (`clear`, Ctrl+L) stays blank above
-//! the prompt instead of showing older scrollback there.
+//! anchored at the bottom (`Term::anchor_view`) keeps `reserve` rows free
+//! below the screen's last used row and draws the screen's other empty
+//! bottom rows above its first row: the lines a shell wrote sit just above
+//! the pane's bottom (the editor's dock, with a margin) and new ones push
+//! them up, the way a chat stacks messages. Top to bottom the view reads
+//! `[scrollback][shift blank rows][screen rows]`; once the screen is full,
+//! the free rows lift it instead: `[scrollback][screen rows][lift blank
+//! rows]`, its first `lift` rows reached by scrolling back. Blank rows show
+//! no line. A cleared screen (`clear`, Ctrl+L) stays blank above the
+//! prompt instead of showing older scrollback there.
 
 use super::State;
 use crate::cell::trimmed_len;
@@ -19,21 +21,29 @@ use crate::cell::trimmed_len;
 pub struct ViewMap {
     /// The absolute line of the screen's first row.
     pub screen: u64,
-    /// Rows scrolled back into the scrollback.
+    /// Rows scrolled back (`Term::display_offset`).
     pub offset: usize,
     /// Blank rows between the scrollback and the screen.
     pub shift: usize,
+    /// Blank rows below the screen (0 while `shift` is not).
+    pub lift: usize,
     pub rows: usize,
 }
 
 impl ViewMap {
+    /// The offset at which the screen's first row is the view's: rows
+    /// above it are the scrollback's when positive.
+    fn down(&self) -> i64 {
+        self.offset as i64 - self.lift as i64
+    }
+
     /// The view row of absolute line `line`, negative above the view and
     /// `rows` or more below it.
     pub fn row(&self, line: u64) -> i64 {
         if line >= self.screen {
-            (line - self.screen) as i64 + (self.offset + self.shift) as i64
+            (line - self.screen) as i64 + self.down() + self.shift as i64
         } else {
-            self.offset as i64 - (self.screen - line) as i64
+            self.down() - (self.screen - line) as i64
         }
     }
 
@@ -44,30 +54,30 @@ impl ViewMap {
 
     /// The absolute line shown at view row `row`, `None` on a blank row.
     pub fn line(&self, row: usize) -> Option<u64> {
-        let k = row as i64 - self.offset as i64;
+        let k = row as i64 - self.down();
         if k < 0 {
             Some(self.screen - k.unsigned_abs())
-        } else if (k as usize) < self.shift {
+        } else if (k as usize) < self.shift || k as usize - self.shift >= self.rows {
             None
         } else {
             Some(self.screen + (k as usize - self.shift) as u64)
         }
     }
 
-    /// The first line in view (at row 0 when scrolled back, below the
-    /// blank rows when not).
+    /// The first line in view (at row 0 unless blank rows come first).
     pub fn first(&self) -> u64 {
-        self.screen - self.offset as u64
+        (self.screen as i64 - self.down()) as u64
     }
 
     /// The line after the last one in view.
     pub fn end(&self) -> u64 {
-        if self.offset >= self.rows {
-            self.first() + self.rows as u64
-        } else if self.offset + self.shift >= self.rows {
+        let k = self.rows as i64 - 1 - self.down();
+        if k < 0 {
+            (self.screen as i64 + k + 1) as u64
+        } else if (k as usize) < self.shift {
             self.screen
         } else {
-            self.screen + (self.rows - self.offset - self.shift) as u64
+            self.screen + (k as usize - self.shift + 1).min(self.rows) as u64
         }
     }
 }
@@ -75,15 +85,28 @@ impl ViewMap {
 impl State {
     /// The current view's map.
     pub(super) fn view_map(&self) -> ViewMap {
-        let shift = if self.alt { 0 } else { self.view_shift.min(self.lines - 1) };
-        ViewMap { screen: self.top_line, offset: self.view_offset(), shift, rows: self.lines }
+        let (shift, lift) = if self.alt { (0, 0) } else { (self.view_shift, self.view_lift) };
+        ViewMap { screen: self.top_line, offset: self.view_offset(), shift, lift, rows: self.lines }
     }
 
-    /// The blank rows a bottom-anchored view puts above the screen: the
-    /// screen's rows below its last used one (the cursor's or the last
-    /// with text, whichever is lower), less `reserve` rows kept free at
-    /// the bottom.
-    fn bottom_shift(&self, reserve: usize) -> usize {
+    /// How far the view scrolls back: the scrollback and the rows a
+    /// bottom-anchored view lifted.
+    pub(super) fn max_offset(&self) -> usize {
+        self.scrollback.len() + if self.alt { 0 } else { self.view_lift }
+    }
+
+    /// The display offset that puts absolute line `line` at the view's
+    /// top row, as far as the range allows.
+    pub(super) fn offset_for_top(&self, line: u64) -> usize {
+        let want = (self.top_line + self.view_lift as u64) as i64 - line as i64;
+        want.clamp(0, self.max_offset() as i64) as usize
+    }
+
+    /// A bottom-anchored view's blank rows, `(shift, lift)`: `reserve`
+    /// rows kept free below the screen's last used row (the cursor's or the
+    /// last with text, whichever is lower), the rest of its empty rows
+    /// above it; past the screen's bottom, the screen lifted.
+    fn bottom_rows(&self, reserve: usize) -> (usize, usize) {
         let scr = &self.screens[0];
         let mut last = self.cursor.row;
         for r in (self.cursor.row + 1..self.lines).rev() {
@@ -92,7 +115,8 @@ impl State {
                 break;
             }
         }
-        (self.lines - 1).saturating_sub(reserve).saturating_sub(last)
+        let need = last + 1 + reserve.min(self.lines - 1);
+        if need <= self.lines { (self.lines - need, 0) } else { (0, (need - self.lines).min(self.lines - 1)) }
     }
 }
 
@@ -100,6 +124,12 @@ impl super::Term {
     /// The map from view rows to absolute lines.
     pub fn view(&self) -> ViewMap {
         self.s.view_map()
+    }
+
+    /// How far the view scrolls back (`scroll_display`): the scrollback's
+    /// length, plus the rows a bottom-anchored view lifted.
+    pub fn scroll_range(&self) -> usize {
+        self.s.max_offset()
     }
 
     /// The absolute line of the cursor's row (of the current screen).
@@ -111,16 +141,21 @@ impl super::Term {
     /// (`Some`, with `reserve` rows kept free below them) or at its top
     /// (`None`, as a terminal does). Called before each frame, it follows
     /// the screen's content: the view shows what the last call computed,
-    /// and a change damages all rows. The shift is 0 once the screen is
-    /// full and on the alternate screen.
+    /// and a change damages all rows. Nothing moves on the alternate
+    /// screen.
     pub fn anchor_view(&mut self, reserve: Option<usize>) {
         let s = &mut self.s;
-        let shift = match reserve {
-            Some(r) if !s.alt => s.bottom_shift(r),
-            _ => 0,
+        let rows = match reserve {
+            Some(r) if !s.alt => s.bottom_rows(r),
+            _ => (0, 0),
         };
-        if shift != s.view_shift {
-            s.view_shift = shift;
+        if rows != (s.view_shift, s.view_lift) {
+            // A view scrolled back stays on its lines.
+            if s.display_offset > 0 {
+                s.display_offset = (s.display_offset + rows.1).saturating_sub(s.view_lift);
+            }
+            (s.view_shift, s.view_lift) = rows;
+            s.display_offset = s.display_offset.min(s.max_offset());
             s.full_damage = true;
         }
     }
@@ -183,9 +218,58 @@ mod tests {
         // Two rows kept free below (a taller dock).
         t.anchor_view(Some(2));
         assert_eq!(rows(&mut t), ["", "$ ls", "one", "two", "", ""]);
-        // A reserve larger than the room left: no shift.
+        // More than the room left: the screen is lifted.
         t.anchor_view(Some(9));
-        assert_eq!(t.view().shift, 0);
+        assert_eq!((t.view().shift, t.view().lift), (0, 2));
+    }
+
+    #[test]
+    fn a_full_screen_is_lifted_over_the_reserve() {
+        let mut t = Term::new(10, 4, 100);
+        t.advance(b"1\r\n2\r\n3\r\n4\r\n5\r\n$ ");
+        assert_eq!(t.scrollback_len(), 2);
+        t.anchor_view(Some(1));
+        let v = t.view();
+        assert_eq!((v.shift, v.lift, v.first(), v.end()), (0, 1, 3, 6));
+        // The screen's first row went up; a blank row is kept at the bottom.
+        assert_eq!(rows(&mut t), ["4", "5", "$", ""]);
+        assert_eq!(t.cursor(), Some((2, 2)));
+        assert_eq!((v.line(3), v.row_in(2), v.row_in(5)), (None, None, Some(2)));
+        // The lifted row is reached by scrolling back, then the scrollback.
+        assert_eq!(t.scroll_range(), 3);
+        t.scroll_display(1);
+        assert_eq!(rows(&mut t), ["3", "4", "5", "$"]);
+        t.scroll_display(10);
+        assert_eq!((t.display_offset(), rows(&mut t)), (3, vec!["1".to_string(), "2".into(), "3".into(), "4".into()]));
+        // A line is put at the top as far as the range allows.
+        t.scroll_to_line(1);
+        assert_eq!(rows(&mut t)[0], "2");
+        t.scroll_to_line(4);
+        assert_eq!((t.display_offset(), rows(&mut t)[0].as_str()), (0, "4"));
+        // While scrolled back, a change of the lift keeps the view on its
+        // lines.
+        t.scroll_display(2);
+        assert_eq!(rows(&mut t)[0], "2");
+        t.anchor_view(Some(0));
+        assert_eq!((t.display_offset(), rows(&mut t)[0].as_str()), (1, "2"));
+        t.anchor_view(Some(1));
+        assert_eq!((t.display_offset(), rows(&mut t)[0].as_str()), (2, "2"));
+        // Dropping the anchor clamps the offset to the scrollback.
+        t.scroll_display(10);
+        t.anchor_view(None);
+        assert_eq!((t.display_offset(), t.scroll_range()), (2, 2));
+        assert_eq!(rows(&mut t), ["1", "2", "3", "4"]);
+    }
+
+    #[test]
+    fn a_selection_dragged_into_the_rows_below_ends_at_the_screen() {
+        let mut t = Term::new(10, 4, 100);
+        t.advance(b"1\r\n2\r\n3\r\nab");
+        t.anchor_view(Some(1));
+        assert_eq!(rows(&mut t), ["2", "3", "ab", ""]);
+        t.start_selection(1, 0, Side::Left, SelectionKind::Simple);
+        t.extend_selection(3, 5, Side::Right);
+        assert_eq!(t.selection_text().as_deref(), Some("3\r\nab"));
     }
 
     #[test]

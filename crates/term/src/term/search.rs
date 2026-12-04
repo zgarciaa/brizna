@@ -558,8 +558,7 @@ impl State {
         if v.row(m.line) >= third && v.row(m.end_line()) < self.lines as i64 - third {
             return;
         }
-        let want = m.line.saturating_sub(third as u64);
-        let offset = self.top_line.saturating_sub(want).min(self.scrollback.len() as u64) as usize;
+        let offset = self.offset_for_top(m.line.saturating_sub(third as u64));
         if offset != self.display_offset {
             self.display_offset = offset;
             self.full_damage = true;

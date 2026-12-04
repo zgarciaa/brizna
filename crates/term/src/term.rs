@@ -215,6 +215,8 @@ struct State {
     /// Blank rows a bottom-anchored view puts above the screen (see
     /// `view.rs`), from the last `Term::anchor_view`.
     view_shift: usize,
+    /// Blank rows a bottom-anchored view puts below a full screen.
+    view_lift: usize,
     /// Absolute line of the screen's first row: rows pushed into the
     /// scrollback so far (see `selection.rs`). Never below its length.
     top_line: u64,
@@ -279,6 +281,7 @@ impl Term {
                 responses: Vec::new(),
                 display_offset: 0,
                 view_shift: 0,
+                view_lift: 0,
                 top_line: 0,
                 selection: None,
                 blocks: BlockList::new(),
@@ -372,8 +375,8 @@ impl Term {
             return None;
         }
         let v = s.view_map();
-        let row = s.cursor.row + v.offset + v.shift;
-        (row < s.lines).then_some((row, s.cursor.col))
+        let row = v.row(s.top_line + s.cursor.row as u64);
+        (0..s.lines as i64).contains(&row).then_some((row as usize, s.cursor.col))
     }
 
     /// Pending replies for the PTY (DSR, DA, ...).
@@ -393,27 +396,30 @@ impl Term {
     pub fn for_each_dirty_row(&mut self, mut f: impl FnMut(usize, &[Cell], Tables<'_>)) {
         let s = &mut self.s;
         let v = s.view_map();
-        let off = v.offset;
+        let lines = s.lines as i64;
         let tables = Tables::new(&s.styles, &s.graphemes, &s.links);
-        let full = s.full_damage || off > 0;
+        let full = s.full_damage || v.offset > 0;
         let scr = &s.screens[s.alt as usize];
-        let sb_rows = off.min(s.lines);
-        let start = s.scrollback.len() - off;
+        // Rows above the screen's first row: the scrollback's.
+        let down = v.offset as i64 - v.lift as i64;
+        let sb_rows = down.clamp(0, lines) as usize;
+        let start = s.scrollback.len() - down.max(0) as usize;
         let mut i = 0;
         s.scrollback.for_each_row(start, sb_rows, |cells, t| {
             f(i, cells, t);
             i += 1;
         });
-        // The blank rows of a bottom-anchored view (a shift change damages
-        // every row, so they are drawn whenever they move).
-        let gap_end = (off + v.shift).min(s.lines);
-        if full {
-            for i in sb_rows..gap_end {
-                f(i, &[], tables);
+        for i in sb_rows..s.lines {
+            let r = i as i64 - down - v.shift as i64;
+            // The blank rows of a bottom-anchored view (a change of them
+            // damages every row, so they are drawn whenever they move).
+            if r < 0 || r >= lines {
+                if full {
+                    f(i, &[], tables);
+                }
+                continue;
             }
-        }
-        for i in gap_end..s.lines {
-            let r = i - off - v.shift;
+            let r = r as usize;
             if full || scr.dirty[r] {
                 f(i, &scr.rows[r].cells, tables);
             }
@@ -449,7 +455,7 @@ impl Term {
             s.layout_gen += 1;
         }
         if s.scrollback.len() != before {
-            s.display_offset = s.display_offset.min(s.scrollback.len());
+            s.display_offset = s.display_offset.min(s.max_offset());
             s.check_selection();
             s.check_blocks();
             s.full_damage = true;
@@ -461,7 +467,7 @@ impl Term {
         if self.s.alt {
             return;
         }
-        let max = self.s.scrollback.len() as isize;
+        let max = self.s.max_offset() as isize;
         let new = (self.s.display_offset as isize + delta).clamp(0, max) as usize;
         if new != self.s.display_offset {
             self.s.display_offset = new;
@@ -494,8 +500,8 @@ impl Term {
         // Rows are laid out again: selected coordinates would not hold.
         s.drop_selection();
         s.layout_gen += 1;
-        // The next `anchor_view` finds the shift for the new layout.
-        s.view_shift = 0;
+        // The next `anchor_view` finds the blank rows for the new layout.
+        (s.view_shift, s.view_lift) = (0, 0);
 
         // The blocks' marks are followed through the relayout.
         let mut spots = s.block_spots();
@@ -785,7 +791,7 @@ impl State {
                 self.top_line += 1;
                 if self.display_offset > 0 {
                     // Keep the content the user is looking at in place.
-                    self.display_offset = (self.display_offset + 1).min(self.scrollback.len());
+                    self.display_offset = (self.display_offset + 1).min(self.max_offset());
                     self.full_damage = true;
                 }
             }
