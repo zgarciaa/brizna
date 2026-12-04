@@ -65,10 +65,18 @@ function global:prompt {
     $ran = $global:__brizna_ran
     $global:__brizna_ran = $false
 
-    # The original prompt sees the previous command's $?.
-    if (-not $ok) { Write-Error 'brizna' -ErrorAction Ignore }
+    # The original prompt sees the previous command's $?: a failed command
+    # is made to fail again right before it runs, as any statement in
+    # between (an assignment, an `if` test) sets $? back to true.
     $text = ''
-    if ($global:__brizna_prompt) { $text = [string](& $global:__brizna_prompt) }
+    $original = $global:__brizna_prompt
+    if (-not $original) { $original = {} }
+    if ($ok) {
+        $text = [string](& $original)
+    } else {
+        Write-Error 'brizna' -ErrorAction Ignore
+        $text = [string](& $original)
+    }
 
     # A prompt with marks of its own emits all four. D and A are written
     # here, once per prompt, not returned with the prompt text: PSReadLine
