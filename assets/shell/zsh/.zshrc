@@ -14,12 +14,12 @@ __brizna_marks=
 __brizna_ps1=
 
 __brizna_precmd() {
-    local status=$?
+    local ret=$?
     if [[ -n $__brizna_ran ]]; then
-        printf '\033]133;D;%s\007' "$status"
+        printf '\033]133;D;%s\007' "$ret"
         __brizna_ran=
     fi
-    return $status
+    return $ret
 }
 
 __brizna_prompt() {
