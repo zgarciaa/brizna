@@ -202,6 +202,14 @@ pub fn query_line(
         let next = text[*scroll..].chars().next().map_or(0, char::len_utf8);
         *scroll += next.max(1);
     }
+    // Text taken away (a replaced selection, a deletion) leaves room on the
+    // right: scroll back over what then fits, or the start stays hidden.
+    while let Some(c) = text[..*scroll].chars().next_back() {
+        if width(&text[*scroll - c.len_utf8()..]) >= room {
+            break;
+        }
+        *scroll -= c.len_utf8();
+    }
     let start = *scroll;
     let mut end = start;
     let mut used = 0;
@@ -300,5 +308,43 @@ mod tests {
         scene.reset(0, 0.0, Default::default());
         build(&mut scene, &mut bar, pane, &brizna_theme::DARK, um, 1.0, true);
         assert_eq!((scene.over.capacity(), scene.text.capacity(), bar.text.capacity()), caps);
+    }
+
+    #[test]
+    fn a_shorter_text_scrolls_back_to_its_start() {
+        let um = UiMetrics { advance: 8, height: 16, baseline: 12 };
+        let field =
+            Field { x: 0.0, y: 0.0, room: 10, bg: Rgba(0), placeholder: "", placeholder_color: Rgba(0), focused: true };
+        let draw = |editor: &Editor, scroll: &mut usize| {
+            let mut scene = Scene::default();
+            query_line(&mut scene, editor, scroll, &field, &brizna_theme::DARK, um, 1.0);
+            scene.over.iter().find_map(|p| match p {
+                Prim::Text { range, .. } => Some(scene.text_of(range).to_owned()),
+                _ => None,
+            })
+        };
+        // A long title, selected whole (a rename): its end shows.
+        let mut editor = Editor::default();
+        editor.insert(r"C:\Program Files\PowerShell\7\pwsh.exe");
+        editor.select_all();
+        let mut scroll = 0;
+        assert_eq!(draw(&editor, &mut scroll).as_deref(), Some(r"\pwsh.exe"));
+        assert!(scroll > 0);
+        // Typing over it shows the new text from its first character.
+        editor.type_text("b");
+        assert_eq!(draw(&editor, &mut scroll).as_deref(), Some("b"));
+        assert_eq!(scroll, 0);
+        editor.type_text("rizna");
+        assert_eq!(draw(&editor, &mut scroll).as_deref(), Some("brizna"));
+        // Deleting from the end of a scrolled text pulls its start back in.
+        editor.select_all();
+        editor.type_text(&"x".repeat(20));
+        draw(&editor, &mut scroll);
+        assert!(scroll > 0);
+        for _ in 0..15 {
+            editor.backspace(false);
+        }
+        assert_eq!(draw(&editor, &mut scroll).as_deref(), Some("xxxxx"));
+        assert_eq!(scroll, 0);
     }
 }
