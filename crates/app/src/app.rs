@@ -109,6 +109,9 @@ enum BenchOp {
     Blocks,
     EditorType,
     EditorSubmit,
+    EditorNewline,
+    EditorSelect,
+    EditorPreedit,
     PromptPrev,
     PromptNext,
     CopyLastCommand,
@@ -145,6 +148,9 @@ impl BenchOp {
             "blocks" => Self::Blocks,
             "editor-type" => Self::EditorType,
             "editor-submit" => Self::EditorSubmit,
+            "editor-newline" => Self::EditorNewline,
+            "editor-select" => Self::EditorSelect,
+            "editor-preedit" => Self::EditorPreedit,
             "prompt-prev" => Self::PromptPrev,
             "prompt-next" => Self::PromptNext,
             "copy-last-command" => Self::CopyLastCommand,
@@ -177,6 +183,9 @@ impl BenchOp {
             Self::Blocks => "blocks",
             Self::EditorType => "editor-type",
             Self::EditorSubmit => "editor-submit",
+            Self::EditorNewline => "editor-newline",
+            Self::EditorSelect => "editor-select",
+            Self::EditorPreedit => "editor-preedit",
             Self::PromptPrev => "prompt-prev",
             Self::PromptNext => "prompt-next",
             Self::CopyLastCommand => "copy-last-command",
@@ -2851,6 +2860,31 @@ impl App {
                 let id = self.windows[w].pane().id.0;
                 let (active, len) = typed.map_or((0, 0), |(_, len)| (1, len));
                 eprintln!("bench op=editor-type pane={id} active={active} len={len}");
+                return;
+            }
+            // Shift+Enter, Shift+Left `<n>` times (1 by default), or an IME
+            // pre-edit of `<args>` in the focused pane's editor; acked with
+            // whether it was active, the buffer's length and the selection.
+            BenchOp::EditorNewline | BenchOp::EditorSelect | BenchOp::EditorPreedit => {
+                let done = self.editor_target(w).map(|(pane, ..)| {
+                    match op {
+                        BenchOp::EditorNewline => pane.editor.newline(),
+                        BenchOp::EditorSelect => {
+                            for _ in 0..args.trim().parse::<usize>().unwrap_or(1) {
+                                pane.editor.left(false, true);
+                            }
+                        }
+                        _ => {
+                            pane.dock.preedit.clear();
+                            pane.dock.preedit.push_str(args);
+                        }
+                    }
+                    (pane.editor.text().len(), pane.editor.selection().map_or(0, |r| r.len()))
+                });
+                self.windows[w].window.request_redraw();
+                let id = self.windows[w].pane().id.0;
+                let (active, (len, sel)) = (u8::from(done.is_some()), done.unwrap_or((0, 0)));
+                eprintln!("bench op={} pane={id} active={active} len={len} selected={sel}", op.name());
                 return;
             }
             // Enter in the editor: acked with the bytes written to the shell.
