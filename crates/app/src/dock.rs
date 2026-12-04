@@ -303,8 +303,9 @@ fn suggestion<F: FnMut(usize, usize, FrameCell)>(pen: &mut Pen<F>, ghost: &str, 
 /// bottom when `bottom` is set and the shell integration's marks came,
 /// without mouse reporting (its reports carry screen rows), keeping free
 /// the rows the dock has beyond the live prompt's (a multi-line buffer), so
-/// it pushes the lines above up instead of covering them. Called before
-/// anything reads the view (`blocks::collect`, `update`).
+/// it pushes the lines above up instead of covering them, also on a full
+/// screen (the view lifts it). Called before anything reads the view
+/// (`blocks::collect`, `update`).
 #[allow(clippy::too_many_arguments)]
 pub fn anchor(
     dock: &Dock,
@@ -568,10 +569,21 @@ mod tests {
         e.reset();
         assert!(draw_anchored(&mut dock, &e, &mut t, &mut f));
         assert_eq!(text(&mut f), ["", "out 1", "out 2", "$ ls", "a.txt", "$"]);
+        // On a full screen a multi-line buffer still pushes the output up
+        // (the view lifts the screen) instead of covering it.
+        t.advance(b"x\r\n");
+        t.advance(A);
+        t.advance(b"$ ");
+        t.advance(B);
+        e.type_text("a");
+        e.newline();
+        e.type_text("b");
+        assert!(draw_anchored(&mut dock, &e, &mut t, &mut f));
+        assert_eq!(text(&mut f), ["out 2", "$ ls", "a.txt", "$ x", "$ a", "b"]);
         // Mouse reporting: rows go back to the screen's.
         t.advance(b"\x1b[?1000h");
         draw_anchored(&mut dock, &e, &mut t, &mut f);
-        assert_eq!(row_text(&mut f, 0), "out 1");
+        assert_eq!((row_text(&mut f, 0), row_text(&mut f, 5)), ("out 1".into(), "$".into()));
     }
 
     #[test]
