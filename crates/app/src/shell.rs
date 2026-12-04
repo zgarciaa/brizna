@@ -591,6 +591,40 @@ mod tests {
             assert!(out.contains("handed\r\n"), "{out:?}");
         }
 
+        /// Runs a TUI app (`cmd`) on the alternate screen: the editor is
+        /// out of the way while it runs, and back at the next prompt once
+        /// `quit` ends it.
+        fn tui(&mut self, cmd: &str, quit: &str) {
+            use crate::dock::active_prompt;
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let n = self.term.prompt_count();
+            self.write(cmd);
+            self.write("\r");
+            self.until(cmd, |t| t.is_alt_screen());
+            // Let the app draw its first screen.
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+            self.drain();
+            assert!(active_prompt(&self.term, true, None).is_none(), "{cmd}: the editor is active on its screen");
+            self.write(quit);
+            self.until("the next prompt", |t| {
+                !t.is_alt_screen() && t.prompt_count() > n && t.at_prompt().is_some_and(|p| p.input.is_some())
+            });
+            assert!(active_prompt(&self.term, true, None).is_some(), "{cmd}: no editor at the next prompt");
+            let b = self.term.blocks().iter().rev().find(|b| b.is_finished()).unwrap();
+            assert_eq!(b.exit(), Some(0), "{cmd}");
+        }
+
+        /// Feeds what output has arrived, without waiting.
+        fn drain(&mut self) {
+            while let Ok(b) = self.rx.try_recv() {
+                self.term.advance(&b);
+                self.log.extend_from_slice(&b);
+                let mut replies = Vec::new();
+                self.term.take_responses(&mut replies);
+                self.writer_write(&replies);
+            }
+        }
+
         fn writer_write(&mut self, bytes: &[u8]) {
             use std::io::Write;
             self.writer.write_all(bytes).unwrap();
@@ -656,6 +690,8 @@ mod tests {
         // A multi-line command is one block.
         assert_eq!(s.run("for i in 1 2; do\necho $i\ndone"), Some(0));
         s.editor(ShellKind::Wsl);
+        s.tui("vim -u NONE -N", ":q\r");
+        s.tui("htop", "q");
         s.empty_line_and_ctrl_c("\x03");
         s.write("exit\r");
     }
