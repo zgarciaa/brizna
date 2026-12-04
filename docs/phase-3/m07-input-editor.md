@@ -202,3 +202,26 @@ sample types one line), 100 and 150 %.
   while it is active): quoted when it has a space or a char a shell takes,
   followed by a space; in wsl as `/mnt/<drive>/…` (a
   `\\wsl.localhost\<distro>\` path as the distro's own).
+
+2026-12-04, from use with pwsh:
+
+- **The shell's lines stack up from the dock** (`[editor] anchor =
+  "bottom"`, the default; `"top"` as before). At Enter the line used to
+  jump from the dock to the shell's cursor row near the top of an empty
+  pane. A bottom-anchored view (`Term::anchor_view`, `term/view.rs`) now
+  draws the primary screen's empty bottom rows above its first row, so the
+  last line sits on the dock and new ones push the blocks up, as a chat
+  stacks messages; the shell's echo shows where the dock was. The view
+  reads `[scrollback][blank rows][screen]`, as long as before, and a
+  cleared screen stays blank above the prompt. The rows a multi-line
+  buffer adds to the dock are kept free, so it pushes the lines up instead
+  of covering them; once the screen is full they lift it (`[scrollback]
+  [screen][blank rows]`, its first rows reached by scrolling back,
+  `Term::scroll_range`). Every row ↔ line conversion goes through
+  `ViewMap`. Off with mouse reporting (reports carry screen rows), before
+  the first prompt and on the alternate screen. A one-row margin above
+  the dock was tried and dropped: one gap of a whole row, only there, read
+  as a blank line of output; spacing inside every card is
+  [milestone 13](m13-block-padding.md). Tests: `term::view::tests`,
+  `an_anchored_view_stacks_the_output_on_the_dock`,
+  `cards_follow_a_bottom_anchored_view`.

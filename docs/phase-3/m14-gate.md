@@ -1,4 +1,4 @@
-# Phase 3, milestone 13 — Gate round
+# Phase 3, milestone 14 — Gate round
 
 [Phase 3](README.md) · Proposed
 
