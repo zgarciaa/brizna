@@ -1355,7 +1355,7 @@ impl App {
                 let mut term = pane.session.term.lock();
                 pane.mouse_mode = term.modes().mouse;
                 let scroll =
-                    ScrollInfo { offset: term.display_offset(), len: term.scrollback_len(), alt: term.is_alt_screen() };
+                    ScrollInfo { offset: term.display_offset(), len: term.scroll_range(), alt: term.is_alt_screen() };
                 // Whatever moved the view, the thumb shows for a while.
                 if scroll.offset != pane.scroll.offset {
                     pane.scroll_until = Some(now + scrollbar::SHOW_FOR);
@@ -3655,7 +3655,7 @@ impl App {
         };
         let track = scrollbar::track(p.frame.rect, win.scale);
         let mut term = p.session.term.lock();
-        let len = term.scrollback_len();
+        let len = term.scroll_range();
         let h = scrollbar::thumb_h(track, p.rows, len, win.scale);
         let Some(to) = scrollbar::offset_at(track, h, win.mouse.pos.y as f32 - grab, len) else { return };
         let from = term.display_offset();

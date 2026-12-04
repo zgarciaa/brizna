@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 pub struct ScrollInfo {
     /// Lines scrolled back from the bottom (`Term::display_offset`).
     pub offset: usize,
-    /// Lines in the scrollback (`Term::scrollback_len`).
+    /// How far the view scrolls back (`Term::scroll_range`).
     pub len: usize,
     /// The alternate screen is shown.
     pub alt: bool,
