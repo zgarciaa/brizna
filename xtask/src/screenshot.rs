@@ -264,8 +264,8 @@ fn search(s: &mut String) {
     s.push_str("\x1b[1;33mwarning\x1b[0m: unused variable: `error_count`\r\n");
     s.push_str("\x1b[97;41m ERROR \x1b[0m the build failed; see the Error above\r\n");
     s.push_str("日本語のエラー: error が二つ、文字 error\r\n");
-    // 130 columns, then a match the soft wrap at 132 cuts.
-    let _ = write!(s, "{}error after a soft wrap\r\n", "-".repeat(130));
+    // A match the soft wrap cuts after its first 2 letters, at any width.
+    let _ = write!(s, "{}error after a soft wrap\r\n", "-".repeat(crate::console_cols().saturating_sub(2)));
     for n in 0..8 {
         let _ = write!(s, "2026-12-01 10:{n:02}:00 INFO request ok in {} ms\r\n", 3 + n * 7);
     }
@@ -339,8 +339,9 @@ fn links(s: &mut String) {
     s.push_str(
         "Plain: see https://example.com/a/page?x=1#top, or (https://en.wikipedia.org/wiki/Rust_(language)).\r\n",
     );
-    // 120 columns of text, then a URL the soft wrap at 132 cuts.
-    let _ = write!(s, "{}https://example.com/a/long/path/that/wraps.\r\n", "-".repeat(120));
+    // A URL the soft wrap cuts 12 columns in, at any width.
+    let dashes = "-".repeat(crate::console_cols().saturating_sub(12));
+    let _ = write!(s, "{dashes}https://example.com/a/long/path/that/wraps.\r\n");
     let _ = write!(s, "\x1b]0;bench:hover {} {}\x07", LINK_CELL.0, LINK_CELL.1);
 }
 
