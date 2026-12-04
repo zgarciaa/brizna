@@ -32,7 +32,7 @@ use crate::system_theme;
 use crate::tabs::{self, Pane, PaneId, Tab};
 use crate::ui_sample;
 use crate::win32key::{self, LastKeyMsg};
-use brizna_config::{Config, GpuPreference as CfgGpu, ThemeChoice};
+use brizna_config::{Anchor, Config, GpuPreference as CfgGpu, ThemeChoice};
 use brizna_render::{
     CellMetrics, D3D11Gpu, D3D11Surface, FontId, Frame, GpuPreference, Presented, Prim, Rect, RenderError, Renderer,
     Scene, UiMetrics,
@@ -1363,6 +1363,8 @@ impl App {
                 pane.scroll = scroll;
                 let cursor = self.cfg.cursor.shape;
                 let enabled = self.cfg.editor.enabled != pane.editor_flip;
+                let bottom = self.cfg.editor.anchor == Anchor::Bottom;
+                dock::anchor(&pane.dock, &pane.editor, extras, enabled, bottom, &mut term, self.theme);
                 // The visible block cards; a pinned header that comes, goes
                 // or changes gives the top row back to the terminal first.
                 pane.view = blocks::collect(&term, pane.block_sel, &mut pane.cards);

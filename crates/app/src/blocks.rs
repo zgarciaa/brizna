@@ -25,7 +25,7 @@
 
 use crate::snapshot;
 use brizna_render::{CellMetrics, Frame, FrameCell, Prim, Rect, Scene, UiMetrics};
-use brizna_term::{Block, BlockList, LinePos, Term};
+use brizna_term::{Block, BlockList, LinePos, Term, ViewMap};
 use brizna_theme::{Rgba, Theme};
 use std::fmt::Write as _;
 
@@ -60,9 +60,12 @@ pub struct BlockSel {
 /// The view a pane's cards were collected for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct View {
-    /// The absolute line of the view's top row.
+    /// The first absolute line in view (`ViewMap::first`).
     pub top: u64,
     pub rows: usize,
+    /// Which line each row shows (a bottom-anchored view has blank rows
+    /// above the screen's).
+    pub map: ViewMap,
     /// The first card's header is pinned at the top row.
     pub sticky: bool,
 }
@@ -142,13 +145,14 @@ pub fn card_at(blocks: &BlockList, line: u64) -> Option<(usize, Card)> {
 pub fn collect(term: &Term, sel: Option<BlockSel>, out: &mut Vec<Card>) -> View {
     out.clear();
     let rows = term.lines();
-    let top = term.view_top_line();
-    let view = View { top, rows, sticky: false };
+    let map = term.view();
+    let top = map.first();
+    let view = View { top, rows, map, sticky: false };
     if term.is_alt_screen() || term.modes().reverse_screen || rows == 0 {
         return view;
     }
     let blocks = term.blocks();
-    let bottom = top + rows as u64 - 1;
+    let bottom = map.end().max(top + 1) - 1;
     let selected = term.selected_lines();
     let mut i = first_from(blocks, top + 1).saturating_sub(1);
     while let Some(b) = blocks.get(i) {
@@ -208,7 +212,7 @@ impl Geom {
 
     /// The top of the row showing absolute line `line`.
     fn row_y(&self, view: View, line: u64) -> f32 {
-        self.origin_y + (line as i64 - view.top as i64) as f32 * self.cell_h
+        self.origin_y + view.map.row(line) as f32 * self.cell_h
     }
 }
 
@@ -349,8 +353,7 @@ pub fn build(
             scene.under.push(rounded(inner, s.radius, theme.block_header));
         }
         // The duration and exit code on the header's first row, if shown.
-        let row =
-            if sticky { Some(0) } else { c.first.checked_sub(view.top).map(|r| r as usize).filter(|&r| r < view.rows) };
+        let row = if sticky { Some(0) } else { view.map.row_in(c.first) };
         if let Some(row) = row.filter(|&r| dock_top.is_none_or(|d| r < d)) {
             meta(scene, c, row, sticky, frame, &g, theme, ui);
         }
@@ -405,7 +408,7 @@ pub fn header_at(term: &Term, row: usize) -> Option<(usize, Card)> {
         return None;
     }
     let top = term.view_top_line();
-    let line = top + row as u64;
+    let line = term.view().line(row)?;
     let blocks = term.blocks();
     if row == 0
         && let Some((i, c)) = card_at(blocks, top)
@@ -527,6 +530,24 @@ mod tests {
     }
 
     #[test]
+    fn cards_follow_a_bottom_anchored_view() {
+        let mut t = Term::new(20, 8, 100);
+        command(&mut t, "a", 2, 0);
+        prompt(&mut t);
+        // The prompt on line 3 goes to the last row: 4 blank rows above.
+        t.anchor_view(Some(0));
+        let mut out = Vec::new();
+        let v = collect(&t, None, &mut out);
+        assert_eq!((v.top, v.sticky, out.len()), (0, false, 1));
+        let g = Geom { rect: Rect::new(0.0, 0.0, 200.0, 160.0), origin_y: 0.0, cell_h: 20.0, scale: 1.0 };
+        let s = shape(&out[0], v, &g, false);
+        // Rows 4-6, 2 px off the top.
+        assert_eq!((s.card.y, s.card.h, s.header_bottom), (82.0, 58.0, 100.0));
+        assert_eq!(header_at(&t, 4).map(|(i, _)| i), Some(0));
+        assert!(header_at(&t, 0).is_none() && header_at(&t, 5).is_none());
+    }
+
+    #[test]
     fn card_extent() {
         let mut t = Term::new(20, 10, 100);
         command(&mut t, "a", 2, 0);
@@ -621,7 +642,7 @@ mod tests {
         let n = shape(&out[1], v, &g, false);
         assert_eq!((n.card.y - (s.card.y + s.card.h), n.card.h), (3.0, 37.0));
         // Pinned: the header reaches the bottom of row 0 whatever the card.
-        let p = shape(&out[1], View { top: 4, ..v }, &g, true);
+        let p = shape(&out[1], View { top: 4, map: ViewMap { screen: 4, ..v.map }, ..v }, &g, true);
         assert_eq!((p.card.y < g.origin_y, p.header_bottom), (true, 82.0));
         // The scene: a clip, four shapes per card with a body, the meta.
         let mut scene = Scene::default();
