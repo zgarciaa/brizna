@@ -391,9 +391,14 @@ mod tests {
 
     impl Live {
         fn spawn(program: &str, args: &[&str]) -> Self {
+            Self::spawn_edited(program, args, |_| {})
+        }
+
+        /// Like `spawn`, with `edit` applied to the injected args.
+        fn spawn_edited(program: &str, args: &[&str], edit: impl FnOnce(&mut Vec<String>)) -> Self {
             use std::io::Read;
             let stem = Path::new(program).file_stem().unwrap().to_string_lossy().into_owned();
-            let l = launch(
+            let mut l = launch(
                 ShellKind::of(&stem),
                 &strings(args),
                 true,
@@ -401,6 +406,7 @@ mod tests {
                 std::env::var_os("USERPROFILE").map(PathBuf::from),
             );
             assert!(l.injected);
+            edit(&mut l.args);
             let cfg = brizna_pty::PtyConfig {
                 program: program.into(),
                 args: l.args,
@@ -538,6 +544,12 @@ mod tests {
         /// What the editor writes for Enter, and a handover then the key.
         fn editor(&mut self, kind: ShellKind) {
             use crate::editor::{Multiline, handover_bytes, submit_bytes};
+            if kind != ShellKind::PowerShell {
+                // zle turns bracketed paste on after its prompt's B mark
+                // comes through ConPTY; the editor reads the mode at Enter,
+                // well after that.
+                self.until("bracketed paste", |t| t.modes().bracketed_paste);
+            }
             let m = self.term.modes();
             let mode = if m.bracketed_paste {
                 Multiline::Bracketed
@@ -606,10 +618,31 @@ mod tests {
     #[ignore = "starts WSL"]
     fn live_wsl_bash() {
         let mut s = Live::spawn("wsl.exe", &[]);
+        live_posix(&mut s, "BASH_VERSION");
+    }
+
+    /// The same checklist on zsh, which must be installed in the default
+    /// distro. WSL sets `SHELL` from the passwd entry whatever `WSLENV`
+    /// says, so the wrapper gets zsh as `SHELL` inside the distro and takes
+    /// its zsh branch, as for a user whose login shell is zsh.
+    #[test]
+    #[ignore = "starts WSL with zsh"]
+    fn live_wsl_zsh() {
+        let mut s = Live::spawn_edited("wsl.exe", &[], |args| {
+            let last = args.last_mut().unwrap();
+            assert_eq!(last, "exec sh \"$BRIZNA_SHELL_DIR/brizna.sh\"");
+            *last = "exec env SHELL=\"$(command -v zsh)\" sh \"$BRIZNA_SHELL_DIR/brizna.sh\"".into();
+        });
+        live_posix(&mut s, "ZSH_VERSION");
+    }
+
+    /// The checklist on a WSL shell (bash or zsh), which sets `version`.
+    fn live_posix(s: &mut Live, version: &str) {
         // The user's profile loads first, however long it takes.
         s.wait = std::time::Duration::from_secs(150);
         s.prompt();
         s.wait = std::time::Duration::from_secs(20);
+        assert_eq!(s.run(&format!("[ -n \"${version}\" ]")), Some(0), "not the expected shell");
         assert_eq!(s.run("false"), Some(1));
         assert_eq!(s.run("(exit 7)"), Some(7));
         assert_eq!(s.run("true"), Some(0));
