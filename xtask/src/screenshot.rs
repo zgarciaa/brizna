@@ -497,6 +497,8 @@ pub(crate) struct Shot {
     pub prefix: &'static str,
     /// `font.line_height`, when not the default.
     pub line_height: Option<f32>,
+    /// `blocks.padding`, when not the default.
+    pub padding: Option<usize>,
     /// The `font.fallback` family (`NERD_FONT` unless `--fallback`).
     pub fallback: String,
     /// The terminal's log line that says the sample is on screen.
@@ -508,7 +510,8 @@ pub(crate) struct Shot {
 impl Shot {
     fn file(&self, name: &str, scale: u32) -> String {
         let lh = self.line_height.map(|l| format!("-lh{l}")).unwrap_or_default();
-        format!("{}{name}{lh}-{scale}.bmp", self.prefix)
+        let pad = self.padding.map(|p| format!("-pad{p}")).unwrap_or_default();
+        format!("{}{name}{lh}{pad}-{scale}.bmp", self.prefix)
     }
 }
 
@@ -518,9 +521,10 @@ pub(crate) fn write_config(dir: &Path, theme: &str, shot: &Shot) -> Result<(), S
     let me = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
     let line_height = shot.line_height.map(|l| format!("line_height = {l}\n")).unwrap_or_default();
     let font = format!("[font]\n{line_height}fallback = ['{}']\n\n", shot.fallback);
+    let blocks = shot.padding.map(|p| format!("[blocks]\npadding = {p}\n\n")).unwrap_or_default();
     // `theme` is a top-level key, so it goes before any table.
     let config = format!(
-        "theme = '{theme}'\n\n{font}[window]\nwidth = 1400\nheight = 800\n\n[shell]\nprogram = '{}'\nargs = ['{}']\n",
+        "theme = '{theme}'\n\n{font}{blocks}[window]\nwidth = 1400\nheight = 800\n\n[shell]\nprogram = '{}'\nargs = ['{}']\n",
         me.display(),
         shot.shell
     );
@@ -536,6 +540,7 @@ pub fn screenshot(args: &[String]) -> Result<bool, String> {
         shell: "theme-sample",
         prefix: "",
         line_height: None,
+        padding: None,
         fallback: NERD_FONT.into(),
         ready: SAMPLE_TITLE,
         dock: false,
@@ -573,6 +578,10 @@ pub fn screenshot(args: &[String]) -> Result<bool, String> {
             "--line-height" => {
                 let l = it.next().and_then(|l| l.parse::<f32>().ok()).filter(|l| (1.0..=2.5).contains(l));
                 shot.line_height = Some(l.ok_or("--line-height needs a number from 1 to 2.5")?);
+            }
+            "--padding" => {
+                let p = it.next().and_then(|p| p.parse::<usize>().ok()).filter(|&p| p <= 1);
+                shot.padding = Some(p.ok_or("--padding needs 0 or 1")?);
             }
             "--no-build" => opts.build = false,
             "--exe" => opts.exe = Some(it.next().ok_or("--exe needs a path")?.into()),
