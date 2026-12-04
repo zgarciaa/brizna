@@ -101,6 +101,21 @@ pub struct EditorConfig {
     pub suggestions: bool,
     /// The buffer colored by token kind, as PSReadLine colors its line.
     pub highlight: bool,
+    /// Where a shell's lines sit while they do not fill the pane.
+    pub anchor: Anchor,
+}
+
+/// Where a shell's lines sit while they do not fill the pane (with the
+/// shell integration's marks, on the primary screen).
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Anchor {
+    /// Just above the editor, pushed up by new lines, as a chat stacks
+    /// its messages.
+    #[default]
+    Bottom,
+    /// From the pane's top down, as a terminal does.
+    Top,
 }
 
 /// Which GPU to use on hybrid (iGPU + dGPU) machines.
@@ -135,7 +150,7 @@ impl Default for ShellConfig {
 
 impl Default for EditorConfig {
     fn default() -> Self {
-        Self { enabled: true, suggestions: true, highlight: true }
+        Self { enabled: true, suggestions: true, highlight: true, anchor: Anchor::Bottom }
     }
 }
 
@@ -188,6 +203,9 @@ enabled = true
 suggestions = true
 # Colors the line by token (command, parameter, string...), as PSReadLine.
 highlight = true
+# Where the shell's lines sit while they do not fill the pane: "bottom"
+# (just above the editor, pushed up by new ones) or "top".
+anchor = "bottom"
 "#;
 
 pub fn config_path() -> Option<PathBuf> {
@@ -362,6 +380,10 @@ mod tests {
         assert!(c.editor.enabled && !c.editor.suggestions && c.editor.highlight);
         let c = parse("[editor]\nhighlight = false\n").unwrap();
         assert!(c.editor.enabled && c.editor.suggestions && !c.editor.highlight);
+        // The view: anchored at the bottom by default.
+        assert_eq!(parse("").unwrap().editor.anchor, Anchor::Bottom);
+        assert_eq!(parse("[editor]\nanchor = \"top\"\n").unwrap().editor.anchor, Anchor::Top);
+        assert!(parse("[editor]\nanchor = \"middle\"\n").is_err());
     }
 
     #[test]
