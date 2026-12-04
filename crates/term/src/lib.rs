@@ -16,7 +16,7 @@ mod tables;
 mod term;
 pub mod url;
 
-pub use blocks::{Block, BlockEvents, BlockList, LinePos, Mark};
+pub use blocks::{Block, BlockEvents, BlockList, CardRows, LinePos, Mark};
 pub use cell::Cell;
 pub use grapheme::GraphemeTable;
 pub use link::{Link, LinkTable};
