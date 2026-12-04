@@ -741,6 +741,18 @@ fn console_rows(out: &std::fs::File) -> usize {
     (info.srWindow.Bottom - info.srWindow.Top + 1).max(1) as usize
 }
 
+/// Columns of the pseudo console this process writes to (132 if it has
+/// none), so a sample can place a soft wrap whatever the scale.
+pub(crate) fn console_cols() -> usize {
+    use std::os::windows::io::AsRawHandle;
+    let Ok(out) = std::fs::OpenOptions::new().read(true).write(true).open("CONOUT$") else { return 132 };
+    let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
+    match unsafe { GetConsoleScreenBufferInfo(HANDLE(out.as_raw_handle()), &mut info) } {
+        Ok(()) => (info.srWindow.Right - info.srWindow.Left + 1).max(1) as usize,
+        Err(_) => 132,
+    }
+}
+
 /// Prints one screen of corpus text (no scrollback).
 fn fill_screen(out: &mut std::fs::File, corpus: &mut Corpus, buf: &mut String) -> std::io::Result<()> {
     buf.clear();
