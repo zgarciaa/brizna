@@ -54,10 +54,12 @@ once done, its results.
 | 10 | [Command palette](m10-command-palette.md) | Done 2026-12-02 |
 | 11 | [Hyperlinks](m11-hyperlinks.md) | Done 2026-12-03 |
 | 12 | [Suggestions and highlighting](m12-suggestions.md) | Done 2026-12-03 |
-| 13 | [Gate round](m13-gate.md) | Proposed |
+| 13 | [Block padding](m13-block-padding.md) | Proposed 2026-12-04 |
+| 14 | [Gate round](m14-gate.md) | Proposed |
 
 Milestones 3 → 4 → 5/6 and 3 → 7 → 8 → 12 depend on each other; 9, 10
-and 11 only need milestone 2 and can go in any order after it.
+and 11 only need milestone 2 and can go in any order after it; 13 needs 5
+and the bottom-anchored view (milestone 7, later changes).
 
 ## Keybindings
 
@@ -130,4 +132,4 @@ with their measured values at the gate):
 - `cargo test --workspace` and `cargo clippy --workspace --all-targets`
   clean.
 
-Results of the gate round: [milestone 13](m13-gate.md).
+Results of the gate round: [milestone 14](m14-gate.md).

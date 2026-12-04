@@ -116,7 +116,7 @@ and 18.2 MB without them; the sample without marks moves between 17.7 and
 18.0 MB, which is most of the spread. So drawing the cards costs a fixed
 0.1–0.3 MB once (no atlas growth, no instance buffer growth: both were
 logged), not a cost per block. Left for the gate round
-([milestone 13](m13-gate.md)): the cards could join the pane's own draw
+([milestone 14](m14-gate.md)): the cards could join the pane's own draw
 range instead of a clipped range of the `under` layer, or the scenario
 could judge the budget by `bench:blocks`.
 
