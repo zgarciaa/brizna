@@ -533,6 +533,49 @@ mod tests {
         s.write("exit\r");
     }
 
+    /// A real oh-my-posh prompt with its own shell integration, set up as a
+    /// profile would before brizna's script wraps it: every mark comes
+    /// once, and blocks still get their exit codes. Needs `oh-my-posh` on
+    /// the PATH.
+    #[test]
+    #[ignore = "starts pwsh with oh-my-posh"]
+    fn live_pwsh_oh_my_posh() {
+        let dir = std::env::temp_dir().join(format!("brizna-omp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("prompt.omp.json");
+        std::fs::write(
+            &config,
+            r#"{"version": 2, "shell_integration": true, "final_space": true, "blocks": [{"type": "prompt",
+                "alignment": "left", "segments": [{"type": "text", "style": "plain", "template": "OMP>"}]}]}"#,
+        )
+        .unwrap();
+        let mut s = Live::spawn("pwsh.exe", &["-NoLogo"]);
+        s.prompt();
+        // What a profile does before brizna's script runs: oh-my-posh's
+        // prompt becomes the one brizna wraps.
+        let config = config.to_string_lossy().replace('\'', "''");
+        let (at, n) = (s.log.len(), s.term.prompt_count());
+        s.write(&format!(
+            "$__b = $function:prompt; oh-my-posh init pwsh --config '{config}' | Invoke-Expression; \
+             $global:__brizna_prompt = $function:prompt; $function:global:prompt = $__b\r"
+        ));
+        s.until("the oh-my-posh prompt", |t| t.prompt_count() > n && t.at_prompt().is_some_and(|p| p.input.is_some()));
+        assert!(String::from_utf8_lossy(&s.log[at..]).contains("OMP>"), "no oh-my-posh prompt");
+        // The marks are oh-my-posh's: brizna added none at this prompt.
+        assert_eq!(s.run("cmd /c exit $(if ($global:__brizna_marks) { 9 } else { 0 })"), Some(0));
+        for (cmd, exit) in [("cmd /c exit 4", 4), ("Write-Output ok", 0)] {
+            let (at, n) = (s.log.len(), s.term.prompt_count());
+            assert_eq!(s.run(cmd), Some(exit), "{cmd}");
+            s.until("the next prompt", |t| t.prompt_count() > n);
+            let out = String::from_utf8_lossy(&s.log[at..]).into_owned();
+            for mark in ["]133;A", "]133;B", "]133;D"] {
+                assert_eq!(out.matches(mark).count(), 1, "{mark} in {out:?}");
+            }
+        }
+        s.write("exit\r");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     impl Live {
         /// Writes `bytes` (an editor submit) and waits for the next prompt.
         /// Returns the blocks that finished meanwhile and the output.
