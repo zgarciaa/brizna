@@ -27,6 +27,7 @@
 //! instead of doubling (10k blocks would otherwise sit in room for 16k, past
 //! the 64-byte budget) and shrinks when it drops below a quarter.
 
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 
 /// An absolute line and a column. The column may equal the terminal's width:
@@ -104,6 +105,17 @@ impl Block {
         }
         let d = self.delta[i - 1];
         (d != UNSET).then(|| LinePos::new(self.line + d as u64, self.cols[i]))
+    }
+
+    /// Its first row: its prompt's line, or the next one when the prompt
+    /// started after output on that line and moved itself to a new line
+    /// (zsh's PROMPT_SP), so the output's last line stays with its block.
+    pub fn first_row(&self) -> u64 {
+        let a = self.prompt();
+        match self.input() {
+            Some(i) if a.col > 0 && i.line > a.line => a.line + 1,
+            _ => a.line,
+        }
     }
 
     pub fn prompt(&self) -> LinePos {
@@ -207,11 +219,28 @@ impl BlockEvents {
     }
 }
 
+/// The rows a finished block's card covers, in absolute lines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CardRows {
+    /// Its first row: the prompt's line (`Block::first_row`).
+    pub first: u64,
+    /// The header's last row: `B`'s line (the input line).
+    pub header_last: u64,
+    /// Its last row.
+    pub last: u64,
+}
+
 /// The blocks of a terminal's primary screen and scrollback, oldest first.
 #[derive(Debug, Default)]
 pub struct BlockList {
     blocks: VecDeque<Block>,
     events: BlockEvents,
+    /// The first rows of the blocks before the newest that get no padding
+    /// (`padded_card`; normally none), oldest first: worked out on demand,
+    /// as the view asks every frame, and again after any change
+    /// (`unpadded_ok`).
+    unpadded: RefCell<Vec<u64>>,
+    unpadded_ok: Cell<bool>,
 }
 
 impl BlockList {
@@ -241,6 +270,93 @@ impl BlockList {
         self.blocks.iter().flat_map(|b| MARKS.iter().filter_map(|&m| b.pos(m)))
     }
 
+    /// The index of the first block whose first row (`Block::first_row`)
+    /// is not before `line`.
+    pub fn first_from(&self, line: u64) -> usize {
+        self.blocks.partition_point(|b| b.first_row() < line)
+    }
+
+    /// The rows block `i`'s card covers, if it finished: from its first row
+    /// to the line before its `D` when `D` is at a line's start (it
+    /// belongs to the next line), never past the row before the next
+    /// block's.
+    pub fn card_rows(&self, i: usize) -> Option<CardRows> {
+        let b = self.blocks.get(i)?;
+        let end = b.end()?;
+        let first = b.first_row();
+        let mut last = if end.col == 0 && end.line > first { end.line - 1 } else { end.line };
+        if let Some(next) = self.blocks.get(i + 1).map(Block::first_row).filter(|&n| n > first) {
+            last = last.min(next - 1);
+        }
+        let last = last.max(first);
+        let header_last = b.input().unwrap_or(b.prompt()).line.clamp(first, last);
+        Some(CardRows { first, header_last, last })
+    }
+
+    /// Block `i`'s card if it gets padding: a card is the one of the lines
+    /// from its first row to the next block's, so a block another one
+    /// starts on the same row as has none.
+    fn padded_card(&self, i: usize) -> Option<CardRows> {
+        let row = self.blocks.get(i)?.first_row();
+        if self.blocks.get(i + 1).is_some_and(|b| b.first_row() <= row) {
+            return None;
+        }
+        self.card_rows(i)
+    }
+
+    /// Padding below and above `line`: whether it is the last row, the
+    /// first, of the card of the lines it is in (`padded_card`).
+    pub fn pads_at(&self, line: u64) -> (bool, bool) {
+        let c = self.first_from(line + 1).checked_sub(1).and_then(|i| self.card_rows(i));
+        (c.is_some_and(|c| c.last == line), c.is_some_and(|c| c.first == line))
+    }
+
+    /// How many padding rows' sides lines `lo..hi` have: one for a card's
+    /// first row, one for its last (both for a card of one row). The cards
+    /// between the two blocks around the range have both, so only those
+    /// two are visited: a few binary searches, however long the range.
+    pub fn pad_sides(&self, lo: u64, hi: u64) -> usize {
+        if lo >= hi {
+            return 0;
+        }
+        let (start, end) = (self.first_from(lo), self.first_from(hi));
+        let sides = |i: usize| {
+            self.padded_card(i)
+                .map_or(0, |c| usize::from((lo..hi).contains(&c.first)) + usize::from((lo..hi).contains(&c.last)))
+        };
+        // The block before `lo`'s row, and the last one before `hi`'s.
+        let mut n = start.checked_sub(1).map_or(0, sides);
+        if end > start {
+            n += sides(end - 1);
+        }
+        if end > start + 1 {
+            // Those between, from `start` to `end - 2`: by their rows, from
+            // `lo` to the last one's (whose own entry, if any, is not
+            // theirs).
+            let last = self.blocks[end - 1].first_row();
+            let mut unpadded = self.unpadded_in(lo, last);
+            if end < self.len() && self.padded_card(end - 1).is_none() {
+                unpadded -= 1;
+            }
+            n += 2 * (end - 1 - start - unpadded);
+        }
+        n
+    }
+
+    /// How many blocks before the newest whose first rows are in
+    /// `lo..=hi` get no padding.
+    fn unpadded_in(&self, lo: u64, hi: u64) -> usize {
+        if !self.unpadded_ok.get() {
+            let mut rows = self.unpadded.borrow_mut();
+            rows.clear();
+            let older = 0..self.len().saturating_sub(1);
+            rows.extend(older.filter(|&i| self.padded_card(i).is_none()).map(|i| self.blocks[i].first_row()));
+            self.unpadded_ok.set(true);
+        }
+        let rows = self.unpadded.borrow();
+        rows.partition_point(|&r| r <= hi) - rows.partition_point(|&r| r < lo)
+    }
+
     /// The newest block, if it has not finished.
     pub fn open(&self) -> Option<&Block> {
         self.blocks.back().filter(|b| !b.is_finished())
@@ -268,6 +384,7 @@ impl BlockList {
 
     /// `A` at `pos`.
     pub fn prompt(&mut self, pos: LinePos) {
+        self.unpadded_ok.set(false);
         match self.blocks.back_mut() {
             // A prompt redrawn before the command ran: start over.
             Some(b) if !b.is_finished() && b.output().is_none() => {
@@ -301,6 +418,7 @@ impl BlockList {
 
     /// `B` at `pos`.
     pub fn input(&mut self, pos: LinePos) {
+        self.unpadded_ok.set(false);
         if self.at_prompt().is_none() {
             if self.open().is_some() {
                 // The command already runs.
@@ -315,6 +433,7 @@ impl BlockList {
 
     /// `C` at `pos`, `now` in milliseconds since the terminal was created.
     pub fn output(&mut self, pos: LinePos, now: u32) {
+        self.unpadded_ok.set(false);
         if self.at_prompt().is_none() {
             if self.open().is_some() {
                 return;
@@ -332,6 +451,7 @@ impl BlockList {
 
     /// `D` at `pos` with its exit code, if it gave one.
     pub fn end(&mut self, pos: LinePos, exit: Option<i32>, now: u32) {
+        self.unpadded_ok.set(false);
         let Some(b) = self.blocks.back_mut().filter(|b| !b.is_finished()) else { return };
         if b.input().is_none() {
             b.set(Mark::Input, pos);
@@ -353,6 +473,7 @@ impl BlockList {
     /// Drops the oldest blocks that finished above `first_line` (their lines
     /// were evicted). An open block stays, wherever it started.
     pub fn drop_before(&mut self, first_line: u64) {
+        self.unpadded_ok.set(false);
         let before = self.blocks.len();
         while self.blocks.front().and_then(Block::end).is_some_and(|e| e.line < first_line) {
             self.blocks.pop_front();
@@ -365,6 +486,7 @@ impl BlockList {
 
     /// Drops every block and gives the memory back (ED 3, RIS).
     pub fn clear(&mut self) {
+        self.unpadded_ok.set(false);
         if !self.blocks.is_empty() {
             self.events.insert(BlockEvents::DROPPED);
         }
@@ -376,6 +498,7 @@ impl BlockList {
     /// `None` means the line was evicted: such marks move to the block's
     /// first live mark after them, and a block with none left is dropped.
     pub fn remap(&mut self, mut f: impl FnMut(LinePos) -> Option<LinePos>) {
+        self.unpadded_ok.set(false);
         let before = self.blocks.len();
         self.blocks.retain_mut(|b| {
             let mut new = [None; 4];
@@ -407,6 +530,7 @@ impl BlockList {
     }
 
     fn push(&mut self, b: Block) {
+        self.unpadded_ok.set(false);
         if self.blocks.len() == self.blocks.capacity() {
             self.blocks.reserve_exact((self.blocks.capacity() / 8).max(16));
         }
