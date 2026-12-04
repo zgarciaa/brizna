@@ -46,6 +46,9 @@ integration = true  # inject OSC 133 / cwd marks into pwsh, PowerShell, WSL bash
 [editor]
 enabled = true      # brizna's line editor, docked at the bottom at a prompt
 anchor = "bottom"   # the shell's lines stack up from the editor ("top": from the pane's top)
+
+[blocks]
+padding = 1         # blank rows above and below every command's card (0 or 1)
 ```
 
 ## Contributing
