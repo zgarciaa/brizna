@@ -25,5 +25,5 @@ pub use style::{Attrs, Color, Style, StyleId, StyleTable};
 pub use tables::Tables;
 pub use term::{
     CursorStyle, Cwd, CwdKind, LinkHit, LinkSpan, MATCH_CAP, Modes, MouseMode, PromptInfo, SearchHit, SearchStatus,
-    SearchStep, SelectionKind, SelectionView, Side, Term, WORD_SEPARATORS,
+    SearchStep, SelectionKind, SelectionView, Side, Term, ViewMap, WORD_SEPARATORS,
 };

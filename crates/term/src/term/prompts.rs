@@ -58,12 +58,10 @@ impl Term {
     /// The view row showing absolute line `line` of the primary screen or
     /// the scrollback, if it is in view. `None` on the alternate screen.
     pub fn view_row(&self, line: u64) -> Option<usize> {
-        let s = &self.s;
-        if s.alt {
+        if self.s.alt {
             return None;
         }
-        let top = s.top_line - s.display_offset as u64;
-        line.checked_sub(top).map(|r| r as usize).filter(|&r| r < s.lines)
+        self.s.view_map().row_in(line)
     }
 
     /// The cells of absolute line `line` if it is a row of the primary

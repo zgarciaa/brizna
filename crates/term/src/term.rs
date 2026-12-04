@@ -35,11 +35,13 @@ mod links;
 mod prompts;
 mod search;
 mod selection;
+mod view;
 pub use cwd::{Cwd, CwdKind};
 pub use links::{LinkHit, LinkSpan};
 pub use prompts::PromptInfo;
 pub use search::{MATCH_CAP, SearchHit, SearchStatus, SearchStep};
 pub use selection::{SelectionKind, SelectionView, Side, WORD_SEPARATORS};
+pub use view::ViewMap;
 
 /// Cursor shape requested by the application (DECSCUSR).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -210,6 +212,9 @@ struct State {
     title: Option<String>,
     responses: Vec<u8>,
     display_offset: usize,
+    /// Blank rows a bottom-anchored view puts above the screen (see
+    /// `view.rs`), from the last `Term::anchor_view`.
+    view_shift: usize,
     /// Absolute line of the screen's first row: rows pushed into the
     /// scrollback so far (see `selection.rs`). Never below its length.
     top_line: u64,
@@ -273,6 +278,7 @@ impl Term {
                 title: None,
                 responses: Vec::new(),
                 display_offset: 0,
+                view_shift: 0,
                 top_line: 0,
                 selection: None,
                 blocks: BlockList::new(),
@@ -365,8 +371,8 @@ impl Term {
         if !s.modes.cursor_visible {
             return None;
         }
-        let off = s.view_offset();
-        let row = s.cursor.row + off;
+        let v = s.view_map();
+        let row = s.cursor.row + v.offset + v.shift;
         (row < s.lines).then_some((row, s.cursor.col))
     }
 
@@ -386,7 +392,8 @@ impl Term {
     /// scrollback's cache (the UI holds the lock anyway).
     pub fn for_each_dirty_row(&mut self, mut f: impl FnMut(usize, &[Cell], Tables<'_>)) {
         let s = &mut self.s;
-        let off = s.view_offset();
+        let v = s.view_map();
+        let off = v.offset;
         let tables = Tables::new(&s.styles, &s.graphemes, &s.links);
         let full = s.full_damage || off > 0;
         let scr = &s.screens[s.alt as usize];
@@ -397,8 +404,16 @@ impl Term {
             f(i, cells, t);
             i += 1;
         });
-        for i in sb_rows..s.lines {
-            let r = i - off;
+        // The blank rows of a bottom-anchored view (a shift change damages
+        // every row, so they are drawn whenever they move).
+        let gap_end = (off + v.shift).min(s.lines);
+        if full {
+            for i in sb_rows..gap_end {
+                f(i, &[], tables);
+            }
+        }
+        for i in gap_end..s.lines {
+            let r = i - off - v.shift;
             if full || scr.dirty[r] {
                 f(i, &scr.rows[r].cells, tables);
             }
@@ -479,6 +494,8 @@ impl Term {
         // Rows are laid out again: selected coordinates would not hold.
         s.drop_selection();
         s.layout_gen += 1;
+        // The next `anchor_view` finds the shift for the new layout.
+        s.view_shift = 0;
 
         // The blocks' marks are followed through the relayout.
         let mut spots = s.block_spots();

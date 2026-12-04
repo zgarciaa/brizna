@@ -126,9 +126,9 @@ impl State {
         self.top_line + self.lines as u64 - 1
     }
 
-    /// Line at the top of the view.
+    /// The first line in view (see `ViewMap::first`).
     pub(super) fn view_top(&self) -> u64 {
-        self.top_line - self.view_offset() as u64
+        self.view_map().first()
     }
 
     /// Cells of `line`, the tables that resolve them and whether the line
@@ -285,8 +285,13 @@ impl State {
         }
     }
 
+    /// The point at view cell (`row`, `col`); a blank row of a
+    /// bottom-anchored view is the start of the screen's first row.
     fn point(&self, row: usize, col: usize) -> Point {
-        Point { line: self.view_top() + row.min(self.lines - 1) as u64, col: col.min(self.cols - 1) }
+        match self.view_map().line(row.min(self.lines - 1)) {
+            Some(line) => Point { line, col: col.min(self.cols - 1) },
+            None => Point { line: self.top_line, col: 0 },
+        }
     }
 
     fn selection_text(&mut self, (start, end): (Point, Point), block: bool) -> String {
@@ -364,20 +369,20 @@ impl Term {
         let sel = s.selection?;
         let (start, end) = sel.range?;
         let block = sel.kind == SelectionKind::Block;
-        let top = s.view_top();
-        let bottom = top + s.lines as u64 - 1;
-        if end.line < top || start.line > bottom {
+        let v = s.view_map();
+        let (top, bottom) = (v.first(), v.end());
+        if end.line < top || start.line >= bottom {
             return None;
         }
         let start = if start.line < top {
             (0, if block { start.col } else { 0 })
         } else {
-            ((start.line - top) as usize, start.col)
+            (v.row(start.line) as usize, start.col)
         };
-        let end = if end.line > bottom {
+        let end = if end.line >= bottom {
             (s.lines - 1, if block { end.col } else { s.cols - 1 })
         } else {
-            ((end.line - top) as usize, end.col)
+            (v.row(end.line) as usize, end.col)
         };
         Some(SelectionView { start, end, block, cols: s.cols })
     }
@@ -390,8 +395,9 @@ impl Term {
         Some(self.s.selection_text(range, sel.kind == SelectionKind::Block))
     }
 
-    /// The absolute line at the top of the view (see the module docs).
-    /// On the alternate screen, the top of that screen.
+    /// The first absolute line in view (see the module docs): the top
+    /// row's, or below the blank rows of a bottom-anchored view
+    /// (`ViewMap::first`). On the alternate screen, the top of that screen.
     pub fn view_top_line(&self) -> u64 {
         self.s.view_top()
     }

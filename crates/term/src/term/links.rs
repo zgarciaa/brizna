@@ -4,7 +4,7 @@
 //! stored: they are looked for when asked. The `LinkHit` keeps its buffers,
 //! so asking again allocates nothing once they have grown.
 
-use super::{State, Term};
+use super::{State, Term, ViewMap};
 use crate::url;
 use std::ops::Range;
 
@@ -61,21 +61,22 @@ impl Term {
         if row >= s.lines || col >= s.cols {
             return false;
         }
-        let top = s.view_top();
-        s.explicit_link(top, row, col, hit) || s.plain_url(top, top + row as u64, col, hit)
+        let v = s.view_map();
+        let Some(line) = v.line(row) else { return false };
+        s.explicit_link(v, line, col, hit) || s.plain_url(v, line, col, hit)
     }
 }
 
 impl State {
-    fn explicit_link(&mut self, top: u64, row: usize, col: usize, hit: &mut LinkHit) -> bool {
-        let Some((cells, t, _)) = self.line(top + row as u64) else { return false };
+    fn explicit_link(&mut self, v: ViewMap, line: u64, col: usize, hit: &mut LinkHit) -> bool {
+        let Some((cells, t, _)) = self.line(line) else { return false };
         let Some(link) = cells.get(col).and_then(|&c| t.link(c)) else { return false };
         hit.uri.push_str(link.uri);
         hit.key.clear();
         hit.key.push_str(t.link_key(cells[col]));
         hit.explicit = true;
         for r in 0..self.lines {
-            let Some((cells, t, _)) = self.line(top + r as u64) else { continue };
+            let Some((cells, t, _)) = v.line(r).and_then(|l| self.line(l)) else { continue };
             // Neighbor cells share a link id: compare its key once per run.
             let mut last = (0, false);
             let mut run = None;
@@ -104,7 +105,7 @@ impl State {
         true
     }
 
-    fn plain_url(&mut self, top: u64, line: u64, col: usize, hit: &mut LinkHit) -> bool {
+    fn plain_url(&mut self, v: ViewMap, line: u64, col: usize, hit: &mut LinkHit) -> bool {
         // The logical line, from the row its first row is.
         let first = self.first_line();
         let mut start = line;
@@ -136,10 +137,11 @@ impl State {
         let Some(r) = url::find_at(&hit.text, at) else { return false };
         hit.uri.push_str(&hit.text[r.clone()]);
         // The URL's cells, run by run on each view row.
-        let lines = self.lines as u64;
         let mut push = |run: Option<(u64, usize, usize)>| {
-            if let Some((l, a, e)) = run.filter(|&(l, ..)| l >= top && l - top < lines) {
-                hit.spans.push(LinkSpan { row: (l - top) as usize, cols: a..e });
+            if let Some((l, a, e)) = run
+                && let Some(row) = v.row_in(l)
+            {
+                hit.spans.push(LinkSpan { row, cols: a..e });
             }
         };
         let mut run = None;
