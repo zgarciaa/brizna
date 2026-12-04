@@ -61,7 +61,7 @@ impl Term {
         if self.s.alt {
             return None;
         }
-        self.s.view_map().row_in(line)
+        self.s.view_row_in(line)
     }
 
     /// The cells of absolute line `line` if it is a row of the primary

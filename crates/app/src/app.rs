@@ -1364,7 +1364,8 @@ impl App {
                 let cursor = self.cfg.cursor.shape;
                 let enabled = self.cfg.editor.enabled != pane.editor_flip;
                 let bottom = self.cfg.editor.anchor == Anchor::Bottom;
-                dock::anchor(&pane.dock, &pane.editor, extras, enabled, bottom, &mut term, self.theme);
+                let padding = self.cfg.blocks.padding.min(1);
+                dock::anchor(&pane.dock, &pane.editor, extras, enabled, bottom, padding, &mut term, self.theme);
                 // The visible block cards; a pinned header that comes, goes
                 // or changes gives the top row back to the terminal first.
                 pane.view = blocks::collect(&term, pane.block_sel, &mut pane.cards);

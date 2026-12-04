@@ -25,7 +25,7 @@
 
 use crate::snapshot;
 use brizna_render::{CellMetrics, Frame, FrameCell, Prim, Rect, Scene, UiMetrics};
-use brizna_term::{Block, BlockList, LinePos, Term, ViewMap};
+use brizna_term::{Block, BlockList, CardRows, LinePos, Term};
 use brizna_theme::{Rgba, Theme};
 use std::fmt::Write as _;
 
@@ -45,6 +45,20 @@ pub struct Card {
     pub duration_ms: Option<u32>,
     /// Its selection is the grid's (the stripe takes the accent).
     pub selected: bool,
+    /// Where it is in the view it was collected for.
+    pub rows: Rows,
+}
+
+/// Where a card is in the view, in rows (counted on past the view's edges,
+/// padding not included).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rows {
+    /// Its first line's row.
+    pub first: i64,
+    /// The row after its header.
+    pub header_end: i64,
+    /// The row after its last line.
+    pub end: i64,
 }
 
 /// The block a header click selected, to tell later whether the grid's
@@ -60,12 +74,12 @@ pub struct BlockSel {
 /// The view a pane's cards were collected for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct View {
-    /// The first absolute line in view (`ViewMap::first`).
+    /// The first absolute line in view (`Term::view_lines`).
     pub top: u64,
     pub rows: usize,
-    /// Which line each row shows (a bottom-anchored view has blank rows
-    /// above the screen's).
-    pub map: ViewMap,
+    /// Blank rows above and below every card (`Term::view_padding`),
+    /// inside it.
+    pub padding: usize,
     /// The first card's header is pinned at the top row.
     pub sticky: bool,
 }
@@ -73,16 +87,8 @@ pub struct View {
 /// The card of block `i`, if it finished.
 pub fn card(blocks: &BlockList, i: usize) -> Option<Card> {
     let b = blocks.get(i)?;
-    let end = b.end()?;
-    let first = first_row(b);
-    // `D` at a line's start belongs to the next line, not to the block.
-    let mut last = if end.col == 0 && end.line > first { end.line - 1 } else { end.line };
-    if let Some(next) = blocks.get(i + 1).map(first_row).filter(|&n| n > first) {
-        last = last.min(next - 1);
-    }
-    let last = last.max(first);
+    let CardRows { first, header_last, last } = blocks.card_rows(i)?;
     let input = b.input().unwrap_or(b.prompt());
-    let header_last = input.line.clamp(first, last);
     Some(Card {
         first,
         header_last,
@@ -91,18 +97,13 @@ pub fn card(blocks: &BlockList, i: usize) -> Option<Card> {
         exit: b.exit(),
         duration_ms: b.duration_ms(),
         selected: false,
+        rows: Rows::default(),
     })
 }
 
-/// A block's first row: its prompt's line, or the next one when the
-/// prompt started after output on that line and moved itself to a new line
-/// (zsh's PROMPT_SP), so the output's last line stays with its block.
+/// A block's first row (`Block::first_row`).
 fn first_row(b: &Block) -> u64 {
-    let a = b.prompt();
-    match b.input() {
-        Some(i) if a.col > 0 && i.line > a.line => a.line + 1,
-        _ => a.line,
-    }
+    b.first_row()
 }
 
 /// The output lines of a block ending at `last` (`C`'s line, or the next
@@ -119,16 +120,7 @@ fn select_range(b: &Block, input: LinePos, last: u64) -> (u64, u64) {
 /// The index of the first block whose first row (`first_row`) is not before
 /// `line`.
 fn first_from(blocks: &BlockList, line: u64) -> usize {
-    let (mut lo, mut hi) = (0, blocks.len());
-    while lo < hi {
-        let mid = (lo + hi) / 2;
-        if blocks.get(mid).is_some_and(|b| first_row(b) < line) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    lo
+    blocks.first_from(line)
 }
 
 /// The card covering absolute line `line`, if any: its index and the card.
@@ -145,23 +137,31 @@ pub fn card_at(blocks: &BlockList, line: u64) -> Option<(usize, Card)> {
 pub fn collect(term: &Term, sel: Option<BlockSel>, out: &mut Vec<Card>) -> View {
     out.clear();
     let rows = term.lines();
-    let map = term.view();
-    let top = map.first();
-    let view = View { top, rows, map, sticky: false };
+    let (top, end) = term.view_lines();
+    let padding = term.view_padding();
+    let view = View { top, rows, padding, sticky: false };
     if term.is_alt_screen() || term.modes().reverse_screen || rows == 0 {
         return view;
     }
     let blocks = term.blocks();
-    let bottom = map.end().max(top + 1) - 1;
     let selected = term.selected_lines();
-    let mut i = first_from(blocks, top + 1).saturating_sub(1);
+    // Cards whose rows, padding included, reach into the view.
+    let pad = padding as i64;
+    let mut i = first_from(blocks, top.saturating_sub(padding as u64) + 1).saturating_sub(1);
     while let Some(b) = blocks.get(i) {
-        if first_row(b) > bottom {
+        if first_row(b) > end {
             break;
         }
-        if let Some(mut c) = card(blocks, i).filter(|c| c.last >= top) {
-            c.selected = sel.is_some_and(|s| s.prompt == c.first && Some(s.lines) == selected);
-            out.push(c);
+        if let Some(mut c) = card(blocks, i) {
+            c.rows = Rows {
+                first: term.view_row_of(c.first),
+                header_end: term.view_row_of(c.header_last) + 1,
+                end: term.view_row_of(c.last) + 1,
+            };
+            if c.rows.end + pad > 0 && c.rows.first - pad < rows as i64 {
+                c.selected = sel.is_some_and(|s| s.prompt == c.first && Some(s.lines) == selected);
+                out.push(c);
+            }
         }
         i += 1;
     }
@@ -210,9 +210,9 @@ impl Geom {
         (logical * self.scale).round().max(1.0)
     }
 
-    /// The top of the row showing absolute line `line`.
-    fn row_y(&self, view: View, line: u64) -> f32 {
-        self.origin_y + view.map.row(line) as f32 * self.cell_h
+    /// The top of view row `row`.
+    fn row_y(&self, row: i64) -> f32 {
+        self.origin_y + row as f32 * self.cell_h
     }
 }
 
@@ -236,9 +236,12 @@ pub struct Shape {
 
 /// Lays out `card`; `sticky`: its header is pinned at the view's top row.
 pub fn shape(card: &Card, view: View, g: &Geom, sticky: bool) -> Shape {
-    let top = g.row_y(view, card.first) + g.px(GAP);
-    let bottom = g.row_y(view, card.last + 1);
-    let header = if sticky { g.origin_y + g.cell_h } else { g.row_y(view, card.header_last + 1) };
+    // The padding rows are the card's, above its header and below its
+    // last line.
+    let pad = view.padding as i64;
+    let top = g.row_y(card.rows.first - pad) + g.px(GAP);
+    let bottom = g.row_y(card.rows.end + pad);
+    let header = if sticky { g.origin_y + g.cell_h } else { g.row_y(card.rows.header_end) };
     Shape {
         card: Rect::new(g.rect.x, top, g.rect.w, bottom - top),
         header_bottom: header.min(bottom),
@@ -353,7 +356,7 @@ pub fn build(
             scene.under.push(rounded(inner, s.radius, theme.block_header));
         }
         // The duration and exit code on the header's first row, if shown.
-        let row = if sticky { Some(0) } else { view.map.row_in(c.first) };
+        let row = if sticky { Some(0) } else { usize::try_from(c.rows.first).ok().filter(|&r| r < view.rows) };
         if let Some(row) = row.filter(|&r| dock_top.is_none_or(|d| r < d)) {
             meta(scene, c, row, sticky, frame, &g, theme, ui);
         }
@@ -408,7 +411,7 @@ pub fn header_at(term: &Term, row: usize) -> Option<(usize, Card)> {
         return None;
     }
     let top = term.view_top_line();
-    let line = term.view().line(row)?;
+    let line = term.view_line(row)?;
     let blocks = term.blocks();
     if row == 0
         && let Some((i, c)) = card_at(blocks, top)
@@ -504,6 +507,7 @@ pub fn last_output(term: &mut Term) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brizna_term::ViewLayout;
     use brizna_theme::DARK;
 
     const A: &str = "\x1b]133;A\x07";
@@ -535,7 +539,7 @@ mod tests {
         command(&mut t, "a", 2, 0);
         prompt(&mut t);
         // The prompt on line 3 goes to the last row: 4 blank rows above.
-        t.anchor_view(Some(0));
+        t.anchor_view(ViewLayout { bottom: true, ..Default::default() });
         let mut out = Vec::new();
         let v = collect(&t, None, &mut out);
         assert_eq!((v.top, v.sticky, out.len()), (0, false, 1));
@@ -545,6 +549,32 @@ mod tests {
         assert_eq!((s.card.y, s.card.h, s.header_bottom), (82.0, 58.0, 100.0));
         assert_eq!(header_at(&t, 4).map(|(i, _)| i), Some(0));
         assert!(header_at(&t, 0).is_none() && header_at(&t, 5).is_none());
+    }
+
+    #[test]
+    fn cards_cover_their_padding() {
+        let mut t = Term::new(20, 10, 100);
+        command(&mut t, "a", 1, 0);
+        command(&mut t, "b", 0, 0);
+        prompt(&mut t);
+        t.anchor_view(ViewLayout { bottom: true, reserve: 0, padding: 1 });
+        let mut out = Vec::new();
+        let v = collect(&t, None, &mut out);
+        // `$ a` on row 3, `a 0` on 4, `$ b` on 7: a blank row around each.
+        assert_eq!((v.padding, out.len()), (1, 2));
+        assert_eq!(out[0].rows, Rows { first: 3, header_end: 4, end: 5 });
+        assert_eq!(out[1].rows, Rows { first: 7, header_end: 8, end: 8 });
+        let g = Geom { rect: Rect::new(0.0, 0.0, 200.0, 200.0), origin_y: 0.0, cell_h: 20.0, scale: 1.0 };
+        // The card reaches from its top padding row to its bottom one; the
+        // header keeps its rows.
+        let a = shape(&out[0], v, &g, false);
+        assert_eq!((a.card.y, a.card.h, a.header_bottom), (42.0, 78.0, 80.0));
+        let b = shape(&out[1], v, &g, false);
+        assert_eq!((b.card.y, b.card.h, b.header_bottom), (122.0, 58.0, 160.0));
+        // Still 2 px between two cards.
+        assert_eq!(b.card.y - (a.card.y + a.card.h), 2.0);
+        assert_eq!(header_at(&t, 3).map(|(i, _)| i), Some(0));
+        assert!(header_at(&t, 2).is_none(), "a padding row is no header");
     }
 
     #[test]
@@ -642,7 +672,8 @@ mod tests {
         let n = shape(&out[1], v, &g, false);
         assert_eq!((n.card.y - (s.card.y + s.card.h), n.card.h), (3.0, 37.0));
         // Pinned: the header reaches the bottom of row 0 whatever the card.
-        let p = shape(&out[1], View { top: 4, map: ViewMap { screen: 4, ..v.map }, ..v }, &g, true);
+        let scrolled = Card { rows: Rows { first: -1, header_end: 0, end: 1 }, ..out[1] };
+        let p = shape(&scrolled, View { top: 4, ..v }, &g, true);
         assert_eq!((p.card.y < g.origin_y, p.header_bottom), (true, 82.0));
         // The scene: a clip, four shapes per card with a body, the meta.
         let mut scene = Scene::default();

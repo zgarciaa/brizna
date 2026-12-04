@@ -126,9 +126,9 @@ impl State {
         self.top_line + self.lines as u64 - 1
     }
 
-    /// The first line in view (see `ViewMap::first`).
+    /// The first line in view (`view_lines`).
     pub(super) fn view_top(&self) -> u64 {
-        self.view_map().first()
+        self.view_lines().0
     }
 
     /// Cells of `line`, the tables that resolve them and whether the line
@@ -285,16 +285,20 @@ impl State {
         }
     }
 
-    /// The point at view cell (`row`, `col`); a blank row of a
-    /// bottom-anchored view is the start of the screen's first row above
-    /// it, the end of its last row below it.
+    /// The point at view cell (`row`, `col`); a blank row of a laid-out
+    /// view (`view.rs`) is the start of the next line below it, or the end
+    /// of the last line above it when none is below.
     fn point(&self, row: usize, col: usize) -> Point {
-        let v = self.view_map();
         let row = row.min(self.lines - 1);
-        match v.line(row) {
-            Some(line) => Point { line, col: col.min(self.cols - 1) },
-            None if (row as i64) < v.row(self.top_line) => Point { line: self.top_line, col: 0 },
-            None => Point { line: self.last_line(), col: self.cols - 1 },
+        if let Some(line) = self.view_line(row) {
+            return Point { line, col: col.min(self.cols - 1) };
+        }
+        if let Some(line) = (row + 1..self.lines).find_map(|r| self.view_line(r)) {
+            return Point { line, col: 0 };
+        }
+        match (0..row).rev().find_map(|r| self.view_line(r)) {
+            Some(line) => Point { line, col: self.cols - 1 },
+            None => Point { line: self.top_line, col: 0 },
         }
     }
 
@@ -373,20 +377,19 @@ impl Term {
         let sel = s.selection?;
         let (start, end) = sel.range?;
         let block = sel.kind == SelectionKind::Block;
-        let v = s.view_map();
-        let (top, bottom) = (v.first(), v.end());
+        let (top, bottom) = s.view_lines();
         if end.line < top || start.line >= bottom {
             return None;
         }
         let start = if start.line < top {
             (0, if block { start.col } else { 0 })
         } else {
-            (v.row(start.line) as usize, start.col)
+            (s.view_row_of(start.line) as usize, start.col)
         };
         let end = if end.line >= bottom {
             (s.lines - 1, if block { end.col } else { s.cols - 1 })
         } else {
-            (v.row(end.line) as usize, end.col)
+            (s.view_row_of(end.line) as usize, end.col)
         };
         Some(SelectionView { start, end, block, cols: s.cols })
     }
@@ -401,7 +404,7 @@ impl Term {
 
     /// The first absolute line in view (see the module docs): the top
     /// row's, or below the blank rows of a bottom-anchored view
-    /// (`ViewMap::first`). On the alternate screen, the top of that screen.
+    /// (`Term::view_lines`). On the alternate screen, the top of that screen.
     pub fn view_top_line(&self) -> u64 {
         self.s.view_top()
     }

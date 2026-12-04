@@ -41,7 +41,7 @@ pub use links::{LinkHit, LinkSpan};
 pub use prompts::PromptInfo;
 pub use search::{MATCH_CAP, SearchHit, SearchStatus, SearchStep};
 pub use selection::{SelectionKind, SelectionView, Side, WORD_SEPARATORS};
-pub use view::ViewMap;
+pub use view::ViewLayout;
 
 /// Cursor shape requested by the application (DECSCUSR).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -212,11 +212,8 @@ struct State {
     title: Option<String>,
     responses: Vec<u8>,
     display_offset: usize,
-    /// Blank rows a bottom-anchored view puts above the screen (see
-    /// `view.rs`), from the last `Term::anchor_view`.
-    view_shift: usize,
-    /// Blank rows a bottom-anchored view puts below a full screen.
-    view_lift: usize,
+    /// The view laid out by the last `Term::anchor_view` (see `view.rs`).
+    vt: view::ViewTable,
     /// Absolute line of the screen's first row: rows pushed into the
     /// scrollback so far (see `selection.rs`). Never below its length.
     top_line: u64,
@@ -280,8 +277,7 @@ impl Term {
                 title: None,
                 responses: Vec::new(),
                 display_offset: 0,
-                view_shift: 0,
-                view_lift: 0,
+                vt: view::ViewTable::default(),
                 top_line: 0,
                 selection: None,
                 blocks: BlockList::new(),
@@ -374,9 +370,7 @@ impl Term {
         if !s.modes.cursor_visible {
             return None;
         }
-        let v = s.view_map();
-        let row = v.row(s.top_line + s.cursor.row as u64);
-        (0..s.lines as i64).contains(&row).then_some((row as usize, s.cursor.col))
+        s.view_row_in(s.top_line + s.cursor.row as u64).map(|row| (row, s.cursor.col))
     }
 
     /// Pending replies for the PTY (DSR, DA, ...).
@@ -395,31 +389,43 @@ impl Term {
     /// scrollback's cache (the UI holds the lock anyway).
     pub fn for_each_dirty_row(&mut self, mut f: impl FnMut(usize, &[Cell], Tables<'_>)) {
         let s = &mut self.s;
-        let v = s.view_map();
-        let lines = s.lines as i64;
+        let off = s.view_offset();
+        let full = s.full_damage || off > 0;
+        if s.laid_out() {
+            // A laid-out view (`view.rs`): its blank rows only change with
+            // the layout, which damages every row.
+            let table = std::mem::take(&mut s.vt.rows);
+            let m = s.vt.margin;
+            for (i, &line) in table[m..table.len() - m].iter().enumerate() {
+                match line {
+                    Some(l) if l >= s.top_line => {
+                        let r = (l - s.top_line) as usize;
+                        if r < s.lines && (full || s.screens[0].dirty[r]) {
+                            f(i, &s.screens[0].rows[r].cells, Tables::new(&s.styles, &s.graphemes, &s.links));
+                        }
+                    }
+                    Some(l) if full => match s.line(l) {
+                        Some((cells, t, _)) => f(i, cells, t),
+                        None => f(i, &[], Tables::new(&s.styles, &s.graphemes, &s.links)),
+                    },
+                    None if full => f(i, &[], Tables::new(&s.styles, &s.graphemes, &s.links)),
+                    _ => {}
+                }
+            }
+            s.vt.rows = table;
+            return;
+        }
         let tables = Tables::new(&s.styles, &s.graphemes, &s.links);
-        let full = s.full_damage || v.offset > 0;
         let scr = &s.screens[s.alt as usize];
-        // Rows above the screen's first row: the scrollback's.
-        let down = v.offset as i64 - v.lift as i64;
-        let sb_rows = down.clamp(0, lines) as usize;
-        let start = s.scrollback.len() - down.max(0) as usize;
+        let sb_rows = off.min(s.lines);
+        let start = s.scrollback.len() - off;
         let mut i = 0;
         s.scrollback.for_each_row(start, sb_rows, |cells, t| {
             f(i, cells, t);
             i += 1;
         });
         for i in sb_rows..s.lines {
-            let r = i as i64 - down - v.shift as i64;
-            // The blank rows of a bottom-anchored view (a change of them
-            // damages every row, so they are drawn whenever they move).
-            if r < 0 || r >= lines {
-                if full {
-                    f(i, &[], tables);
-                }
-                continue;
-            }
-            let r = r as usize;
+            let r = i - off;
             if full || scr.dirty[r] {
                 f(i, &scr.rows[r].cells, tables);
             }
@@ -469,17 +475,11 @@ impl Term {
         }
         let max = self.s.max_offset() as isize;
         let new = (self.s.display_offset as isize + delta).clamp(0, max) as usize;
-        if new != self.s.display_offset {
-            self.s.display_offset = new;
-            self.s.full_damage = true;
-        }
+        self.s.set_offset(new);
     }
 
     pub fn scroll_to_bottom(&mut self) {
-        if self.s.display_offset != 0 {
-            self.s.display_offset = 0;
-            self.s.full_damage = true;
-        }
+        self.s.set_offset(0);
     }
 
     pub fn display_offset(&self) -> usize {
@@ -500,8 +500,8 @@ impl Term {
         // Rows are laid out again: selected coordinates would not hold.
         s.drop_selection();
         s.layout_gen += 1;
-        // The next `anchor_view` finds the blank rows for the new layout.
-        (s.view_shift, s.view_lift) = (0, 0);
+        // The plain view until the next `anchor_view`.
+        s.vt.reset();
 
         // The blocks' marks are followed through the relayout.
         let mut spots = s.block_spots();
