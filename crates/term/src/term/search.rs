@@ -553,12 +553,12 @@ impl State {
         if self.alt {
             return;
         }
-        let third = (self.lines / 3) as u64;
-        let top = self.top_line - self.display_offset as u64;
-        if m.line >= top + third && m.end_line() < top + self.lines as u64 - third {
+        let third = (self.lines / 3) as i64;
+        let v = self.view_map();
+        if v.row(m.line) >= third && v.row(m.end_line()) < self.lines as i64 - third {
             return;
         }
-        let want = m.line.saturating_sub(third);
+        let want = m.line.saturating_sub(third as u64);
         let offset = self.top_line.saturating_sub(want).min(self.scrollback.len() as u64) as usize;
         if offset != self.display_offset {
             self.display_offset = offset;
@@ -733,15 +733,15 @@ impl Term {
         if st.alt {
             return;
         }
-        let top = st.top_line - st.display_offset as u64;
-        let bottom = top + st.lines as u64;
+        let v = st.view_map();
+        let (top, bottom) = (v.first(), v.end());
         let span = s.query.len() as u64;
         let cols = st.cols;
         let mut push = |m: &Match, current: bool| {
-            for line in m.line.max(top)..=m.end_line().min(bottom - 1) {
+            for line in m.line.max(top)..m.end_line().saturating_add(1).min(bottom) {
                 let start = if line == m.line { m.col as usize } else { 0 };
                 let end = if line == m.end_line() { m.end_col as usize } else { cols };
-                out.push(SearchHit { row: (line - top) as usize, start, end: end.min(cols), current });
+                out.push(SearchHit { row: v.row(line) as usize, start, end: end.min(cols), current });
             }
         };
         let mut seen = false;
