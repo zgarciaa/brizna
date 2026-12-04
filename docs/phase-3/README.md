@@ -54,7 +54,7 @@ once done, its results.
 | 10 | [Command palette](m10-command-palette.md) | Done 2026-12-02 |
 | 11 | [Hyperlinks](m11-hyperlinks.md) | Done 2026-12-03 |
 | 12 | [Suggestions and highlighting](m12-suggestions.md) | Done 2026-12-03 |
-| 13 | [Block padding](m13-block-padding.md) | Proposed 2026-12-04 |
+| 13 | [Block padding](m13-block-padding.md) | Done 2026-12-04 (100/150 % captures pending) |
 | 14 | [Gate round](m14-gate.md) | Proposed |
 
 Milestones 3 → 4 → 5/6 and 3 → 7 → 8 → 12 depend on each other; 9, 10
