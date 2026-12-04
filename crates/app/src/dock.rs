@@ -299,6 +299,39 @@ fn suggestion<F: FnMut(usize, usize, FrameCell)>(pen: &mut Pen<F>, ghost: &str, 
     }
 }
 
+/// Anchors `term`'s view for this frame (`Term::anchor_view`): at the
+/// bottom when `bottom` is set and the shell integration's marks came,
+/// without mouse reporting (its reports carry screen rows), keeping free
+/// the rows the dock has beyond the live prompt's (a multi-line buffer), so
+/// it pushes the lines above up instead of covering them. Called before
+/// anything reads the view (`blocks::collect`, `update`).
+#[allow(clippy::too_many_arguments)]
+pub fn anchor(
+    dock: &Dock,
+    editor: &Editor,
+    extras: Extras,
+    enabled: bool,
+    bottom: bool,
+    term: &mut Term,
+    theme: &Theme,
+) {
+    if !bottom || term.prompt_count() == 0 || term.modes().mouse != MouseMode::Off {
+        term.anchor_view(None);
+        return;
+    }
+    let mut reserve = 0;
+    if let Some(p) = active_prompt(term, enabled, dock.parked) {
+        let (rows, cols) = (term.lines(), term.cols());
+        let reverse = term.modes().reverse_screen;
+        let (total, _) = lay_out(term, p, editor, &dock.preedit, extras, cols, theme, reverse, |_, _, _| {});
+        let lines = total.min(MAX_LINES).min(rows);
+        let input_line = p.input.map_or(p.prompt.line, |i| i.line);
+        let prompt_rows = term.cursor_line().max(input_line) + 1 - first_line(term, p);
+        reserve = lines.saturating_sub(prompt_rows as usize);
+    }
+    term.anchor_view(Some(reserve));
+}
+
 /// Copies the damaged rows of `term` into `frame` (`snapshot::update`)
 /// with the dock of `editor` over them while it is active. Runs under the
 /// terminal's lock. Returns whether the dock is shown.
@@ -494,6 +527,51 @@ mod tests {
         e.reset();
         assert!(draw(&mut dock, &e, &mut t, &mut f));
         assert_eq!(row_text(&mut f, 5), "$");
+    }
+
+    /// `draw` on a bottom-anchored view (`anchor` first, as a frame does).
+    fn draw_anchored(dock: &mut Dock, e: &Editor, t: &mut Term, f: &mut Frame) -> bool {
+        anchor(dock, e, Extras::default(), true, true, t, &DARK);
+        draw(dock, e, t, f)
+    }
+
+    #[test]
+    fn an_anchored_view_stacks_the_output_on_the_dock() {
+        let mut t = at_prompt();
+        let (mut dock, mut e, mut f) = (Dock::default(), Editor::default(), Frame::default());
+        e.type_text("ls");
+        assert!(draw_anchored(&mut dock, &e, &mut t, &mut f));
+        // The output sits right above the dock, which hides nothing.
+        let text = |f: &mut Frame| (0..6).map(|r| row_text(f, r)).collect::<Vec<_>>();
+        assert_eq!(text(&mut f), ["", "", "", "out 1", "out 2", "$ ls"]);
+        assert_eq!((dock.top(), dock.caret), (Some(5), Some((5, 4))));
+        // A multi-line buffer pushes the output up instead of covering it.
+        e.newline();
+        e.type_text("pwd");
+        assert!(draw_anchored(&mut dock, &e, &mut t, &mut f));
+        assert_eq!(text(&mut f), ["", "", "out 1", "out 2", "$ ls", "pwd"]);
+        // Enter: the shell's echo shows where the dock was, no jump.
+        e.reset();
+        e.type_text("ls");
+        dock.parked = Some(t.prompt_count());
+        t.advance(b"ls");
+        assert!(!draw_anchored(&mut dock, &e, &mut t, &mut f));
+        assert_eq!(text(&mut f), ["", "", "", "out 1", "out 2", "$ ls"]);
+        // Its output pushes everything up.
+        t.advance(b"\r\na.txt\r\n");
+        draw_anchored(&mut dock, &e, &mut t, &mut f);
+        assert_eq!(text(&mut f), ["", "out 1", "out 2", "$ ls", "a.txt", ""]);
+        // The next prompt goes into the dock, the block right above it.
+        t.advance(A);
+        t.advance(b"$ ");
+        t.advance(B);
+        e.reset();
+        assert!(draw_anchored(&mut dock, &e, &mut t, &mut f));
+        assert_eq!(text(&mut f), ["", "out 1", "out 2", "$ ls", "a.txt", "$"]);
+        // Mouse reporting: rows go back to the screen's.
+        t.advance(b"\x1b[?1000h");
+        draw_anchored(&mut dock, &e, &mut t, &mut f);
+        assert_eq!(row_text(&mut f, 0), "out 1");
     }
 
     #[test]
