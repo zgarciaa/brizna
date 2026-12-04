@@ -510,6 +510,12 @@ mod tests {
         // Ctrl+C as the app sends it in win32-input-mode (a bare ^C does not
         // reach PSReadLine as the key).
         s.empty_line_and_ctrl_c("\x1b[67;46;3;1;8;1_\x1b[67;46;3;0;8;1_");
+        // The user's prompt sees the previous command's $? (a prompt that
+        // colors a failure, or emits its own D with the exit code).
+        s.run("$global:__brizna_prompt = { if ($?) { 'OK> ' } else { 'FAIL> ' } }");
+        let at = s.log.len();
+        assert_eq!(s.run("cmd /c exit 3"), Some(3));
+        assert!(String::from_utf8_lossy(&s.log[at..]).contains("FAIL> "), "the prompt saw $? as true");
         // A prompt that emits its own marks (oh-my-posh, starship) keeps
         // them: none of brizna's are added, so each mark comes once.
         s.run(
