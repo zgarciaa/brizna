@@ -109,6 +109,12 @@ pub fn editor_sample() -> Result<(), String> {
 }
 
 fn editor(s: &mut String) {
+    prompt_after_block(s);
+    s.push_str(&format!("\x1b]0;bench:editor-type#1 {EDITOR_TYPED}\x07"));
+}
+
+/// A finished command block, then a prompt with its OSC 133 marks.
+fn prompt_after_block(s: &mut String) {
     const A: &str = "\x1b]133;A\x07";
     const B: &str = "\x1b]133;B\x07";
     let prompt = "\x1b[32mPS\x1b[0m \x1b[34mC:\\src\\brizna\x1b[0m> ";
@@ -119,7 +125,41 @@ fn editor(s: &mut String) {
     s.push_str("\x1b[33m6e70215\x1b[0m feat(term): track the working directory\r\n");
     s.push_str("\x1b]133;D;0\x07\r\n");
     s.push_str(&format!("{A}{prompt}{B}"));
-    s.push_str(&format!("\x1b]0;bench:editor-type#1 {EDITOR_TYPED}\x07"));
+}
+
+/// The shell of `screenshot --sample dock`: the prompt of the editor
+/// sample, then a three-line buffer (Shift+Enter between the lines), a
+/// selection from the end back across a line break and an IME pre-edit at
+/// the cursor, each step a `bench:` title; the last one,
+/// `bench:editor-preedit`, is the ready line. Then stays alive until
+/// killed.
+pub fn dock_sample() -> Result<(), String> {
+    let mut out = open_console().map_err(|e| format!("open CONOUT$: {e}"))?;
+    let mut s = String::with_capacity(4 * 1024);
+    prompt_after_block(&mut s);
+    out.write_all(s.as_bytes()).and_then(|()| out.flush()).map_err(|e| format!("write: {e}"))?;
+    // `done`, the line break and `"$f"`: from the end of the last line back
+    // into the middle one.
+    let steps = [
+        "editor-type for f in *.rs; do",
+        "editor-newline",
+        "editor-type   rustfmt --check \"$f\"",
+        "editor-newline",
+        "editor-type done",
+        "editor-select 9",
+        "editor-preedit 日本",
+    ];
+    for (n, step) in steps.iter().enumerate() {
+        // ConPTY forwards a title only when it changed, and two sent within
+        // one of its frames may arrive as the last one alone.
+        std::thread::sleep(Duration::from_millis(150));
+        let (op, args) = step.split_once(' ').unwrap_or((step, ""));
+        let title = format!("\x1b]0;bench:{op}#{n} {args}\x07");
+        out.write_all(title.as_bytes()).and_then(|()| out.flush()).map_err(|e| format!("write: {e}"))?;
+    }
+    loop {
+        std::thread::sleep(Duration::from_secs(3600));
+    }
 }
 
 /// What `screenshot --sample editor` types: a command, a parameter, a
@@ -561,6 +601,10 @@ pub fn screenshot(args: &[String]) -> Result<bool, String> {
                     (shot.shell, shot.prefix, shot.ready) = ("editor-sample", "editor-", "bench op=editor-type");
                     shot.dock = true;
                 }
+                Some("dock") => {
+                    (shot.shell, shot.prefix, shot.ready) = ("dock-sample", "dock-", "bench op=editor-preedit");
+                    shot.dock = true;
+                }
                 Some("blocks") => {
                     (shot.shell, shot.prefix, shot.ready) = ("blocks-sample", "blocks-", SAMPLE_TITLE);
                     shot.dock = true;
@@ -572,7 +616,11 @@ pub fn screenshot(args: &[String]) -> Result<bool, String> {
                     (shot.shell, shot.prefix, shot.ready) = ("palette-sample", "palette-", "bench op=palette ");
                 }
                 Some("links") => (shot.shell, shot.prefix, shot.ready) = ("links-sample", "links-", "bench op=hover "),
-                _ => return Err("--sample needs themes, glyphs, ui, editor, blocks, search, palette or links".into()),
+                _ => {
+                    return Err(
+                        "--sample needs themes, glyphs, ui, editor, dock, blocks, search, palette or links".into()
+                    );
+                }
             },
             "--fallback" => shot.fallback = it.next().ok_or("--fallback needs a font family")?.clone(),
             "--line-height" => {
