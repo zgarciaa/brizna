@@ -51,6 +51,23 @@ Milestone 2 comes first. 3 → 4 and 5 → 8 → 9 depend on each other; 6 and 7
 only need 2 and can go in any order after it. 4 measures with the inbox
 ConPTY, and with both once 5 has landed.
 
+### Before milestone 2: update `windows`
+
+The `windows` crate goes from 0.62 to the current release (0.101 as of
+2026-12-05) in its own `chore:` pull request, before any Phase 4 code. The
+phase adds Win32 code (loading `conpty.dll`, the RGBA atlas in D3D11, the
+version resource) that should not be written against an API about to
+change, and milestone 2's baseline should measure the build the phase
+starts from. It also drops the second `syn`: `windows-implement` and
+`windows-interface` 0.62 pull `syn` 2, while `serde_derive` and
+`bytemuck_derive` already use `syn` 3 (`cargo deny` warns about the pair).
+The update touches every crate that uses `windows` (`brizna-pty`,
+`brizna-render`, `brizna-app`, `xtask`) and passes the whole check, as if
+it were a gate round: `cargo test --workspace` and clippy, the `live_`
+tests, every `mem-bench` scenario, `chrome-check` and `window-check`, and
+the `screenshot` samples in both themes, compared with the
+[Phase 3 gate](../phase-3/m14-gate.md#results).
+
 ## Keybindings
 
 No new key in the phase. The fixed table of `crates/app/src/keymap.rs`
