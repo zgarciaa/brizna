@@ -1,6 +1,6 @@
 # Phase 3 — Blocks + input editor
 
-Proposed 2026-11-25. Scope, budget and the other phases are in the
+Done 2026-12-05. Scope, budget and the other phases are in the
 [roadmap](../ROADMAP.md).
 
 Injected shell integration (pwsh, and bash/zsh in WSL) emitting OSC 133 and
@@ -42,7 +42,7 @@ once done, its results.
 
 | # | Milestone | Status |
 |---|---|---|
-| 1 | Phase 3 design (these documents) | Proposed 2026-11-25 |
+| 1 | Phase 3 design (these documents) | Done 2026-11-25 |
 | 2 | [Measurement first](m02-measurement.md) | Done 2026-11-25 |
 | 3 | [Semantic prompts and cwd](m03-semantic-prompts.md) | Done 2026-11-25 |
 | 4 | [Shell integration](m04-shell-integration.md) | Done 2026-11-30 |
@@ -54,8 +54,8 @@ once done, its results.
 | 10 | [Command palette](m10-command-palette.md) | Done 2026-12-02 |
 | 11 | [Hyperlinks](m11-hyperlinks.md) | Done 2026-12-03 |
 | 12 | [Suggestions and highlighting](m12-suggestions.md) | Done 2026-12-03 |
-| 13 | [Block padding](m13-block-padding.md) | Done 2026-12-04 (100/150 % captures pending) |
-| 14 | [Gate round](m14-gate.md) | Proposed |
+| 13 | [Block padding](m13-block-padding.md) | Done 2026-12-04 |
+| 14 | [Gate round](m14-gate.md) | Done 2026-12-05 |
 
 Milestones 3 → 4 → 5/6 and 3 → 7 → 8 → 12 depend on each other; 9, 10
 and 11 only need milestone 2 and can go in any order after it; 13 needs 5
@@ -88,19 +88,18 @@ shell as before.
 
 ## Budget
 
-The roadmap budget stays. Proposed additions (they move into the roadmap
-with their measured values at the gate):
+The roadmap budget stays. Additions (now in the roadmap, measured at the gate):
 
 | Scenario | Target |
 |---|---|
-| Idle with the integration and the editor dock | < 35 MB (Phase 2: 9.3 MB) |
-| Each finished block | < 64 B (10k blocks < 1 MB), freed with its lines |
-| History loaded (10k entries) | < 1 MB (loaded at the first keystroke in an editor, [milestone 12](m12-suggestions.md)) |
-| Suggestion lookup (10k entries) | < 1 ms per keystroke, even with no match |
-| Scrollback search open on 100k lines | < 1 MB while open, returned on close |
-| Scrollback search speed | every match of 100k lines in < 250 ms, never more than one frame of UI work per tick |
-| Command palette open | < 0.5 MB, returned on close |
-| 100k-line scrollback with an OSC 8 link on every line | still < 15 MB |
+| Idle with the integration and the editor dock | < 35 MB (Phase 2: 9.3 MB; measured 9.3 MB) |
+| Each finished block | < 64 B (10k blocks < 1 MB), freed with its lines (measured 52.7 B) |
+| History loaded (10k entries) | < 1 MB (loaded at the first keystroke in an editor, [milestone 12](m12-suggestions.md); measured 0.43 MB) |
+| Suggestion lookup (10k entries) | < 1 ms per keystroke, even with no match (measured 201 µs) |
+| Scrollback search open on 100k lines | < 1 MB while open, returned on close (measured −0.14 MB) |
+| Scrollback search speed | every match of 100k lines in < 250 ms, never more than one frame of UI work per tick (measured 69 ms) |
+| Command palette open | < 0.5 MB, returned on close (measured 0.00 MB) |
+| 100k-line scrollback with an OSC 8 link on every line | still < 15 MB (measured 10.7 MB) |
 
 ## Gate criteria
 

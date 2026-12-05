@@ -16,6 +16,11 @@ and each tab's shell are reported separately (every Windows terminal needs them)
 | Each extra split pane | **< 3 MB** | measured 0.20–0.21 MB (Phase 2) |
 | Each extra window | **< 8 MB** | measured 0.35–0.37 MB private (+18.4 MB of GPU memory, outside Private Bytes) |
 | First use of the font fallback | **< 2 MB** | measured 0.46 MB |
+| Each finished OSC 133 block | **< 64 B**, freed with its lines | measured 52.7 B (`BlockList` heap; +35.2 B private) |
+| Command history loaded (10k entries) | **< 1 MB**, dropped when every window is minimized | measured 0.43 MB |
+| Scrollback search open on 100k lines | **< 1 MB**, returned on close | measured −0.14 MB |
+| Command palette open | **< 0.5 MB**, returned on close | measured 0.00 MB |
+| 100k scrollback lines with an OSC 8 link each | **< 15 MB** | measured 10.7 MB |
 | 100k scrollback lines × 120 cols (typical text) | **< 15 MB** | `alacritty_terminal` would use ~290 MB (24 B/cell) |
 | After closing tabs or `clear` | memory **is returned** | |
 
@@ -94,15 +99,19 @@ and each tab's shell are reported separately (every Windows terminal needs them)
   syntax highlighting, command palette, scrollback search, OSC 8
   hyperlinks. *Gate: idle still < 35 MB with the integration
   and the editor dock; each finished block < 64 B; search, palette and
-  history return their memory when closed.* Design:
-  [phase-3/](phase-3/README.md) (proposed).
+  history return their memory when closed.* Design and results:
+  [phase-3/](phase-3/README.md).
 - **Phase 4 — Polish:** WT OpenConsole, Tracy, portable build, open-source
   prep (MIT/Apache-2.0).
 
 ## Performance
 
 - Startup to first frame **< 150 ms**; key-to-pixel latency **≤ 1 frame**;
-  ~0% CPU when idle.
+  ~0% CPU when idle, at a prompt with the input editor too.
+- Scrollback search: every match of 100k lines in **< 250 ms** (measured
+  69 ms), never more than one frame of UI work per tick.
+- Suggestion lookup over 10k history entries: **< 1 ms** per keystroke
+  (measured ~200 µs), even with no match.
 - `vtebench` in the Alacritty/WezTerm range; `cat` of 100 MB without freezing
   the UI.
 
@@ -163,9 +172,25 @@ Design, per-milestone measurements and the gate round:
 | Hidden tab under output | 0 frames, 0 % UI thread CPU — **PASS** |
 | Window and rendering checklists | **PASS** at 100, 125 and 150 %, both themes, vttest menu 3 |
 
-### Phase 3 — proposed (2026-11-25)
+### Phase 3 — done (2026-12-05)
 
-Design and milestones: [phase-3/](phase-3/README.md).
+Design, per-milestone measurements and the gate round:
+[phase-3/](phase-3/README.md) ([milestone 14](phase-3/m14-gate.md)).
+
+| Criterion | Result |
+|---|---|
+| Idle with the shell integration and the editor dock | **9.3 MB** private — < 35 MB **PASS** |
+| First frame | **122–150 ms** in 20 launches at 125 %, the same as the Phase 2 binary alternated with it — < 150 ms **PASS** |
+| Each finished block | **52.7 B** (`BlockList` heap), +35.2 B private, returned on `clear`; prompt jumps land on every prompt — < 64 B **PASS** |
+| Scrollback search on 100k lines | every match in **67–69 ms**, −0.14 MB open, returned on close — < 250 ms, < 1 MB **PASS** |
+| Command palette | **+0.00 MB** open, returned on close — < 0.5 MB **PASS** |
+| Command history (10k entries) | lazy, **+0.43 MB** loaded in 3.4 ms, a suggestion in ~200 µs, dropped when minimized — < 1 MB, < 1 ms **PASS** |
+| 100k lines with an OSC 8 link each | **+10.7 MB** — < 15 MB **PASS** |
+| Tabs, panes, windows, minimized, fallback, scrollback | within their budgets, as in Phase 2 — **PASS** |
+| 0 allocations per frame | typing with a suggestion and highlighting, search matches through cold pages, the palette filtering — **PASS** |
+| Idle CPU at a prompt with the editor | 0–31 ms over 30 s — **PASS** |
+| Shell integration checklist | pwsh 7, PowerShell 5.1, bash and zsh in WSL, oh-my-posh with its own marks — **PASS** after two fixes |
+| vttest menus 1, 2, 3, 6, 8 and rendering checklists | **PASS**, known failures as in Phase 1; every sample at 100, 125 and 150 %, both themes |
 
 ### Known risks
 
@@ -181,4 +206,6 @@ Design and milestones: [phase-3/](phase-3/README.md).
   created on a thread from process start (Phase 2,
   [milestone 14](phase-2/m14-gate.md)), ~12 ms off the mean; 101–141 ms
   since. Device creation is still most of the startup and moves with the
-  driver's state.
+  driver's state: 122–150 ms at the Phase 3 gate on a quiet machine, the
+  same as the Phase 2 binary that day, and 164–196 ms with a game sharing
+  the integrated GPU ([milestone 14](phase-3/m14-gate.md#results)).
