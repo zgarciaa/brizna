@@ -63,7 +63,7 @@ and each tab's shell are reported separately (every Windows terminal needs them)
 | Clipboard | Win32 clipboard API via the `windows` crate |
 | Graphemes | own clustering on top of `unicode-width` (no `unicode-segmentation`) |
 | Input editor | own `String` buffer with a grapheme-aware cursor (no `ropey`); literal search, own fuzzy scorer (no `regex`) |
-| Profiling | `tracing` + `tracing-tracy` (optional feature), `dhat` (optional feature) |
+| Profiling | `tracy-client` (optional `profile` feature, compiled out of release builds); the `alloc-count` feature for allocations per frame |
 
 ## Threads (one process for all windows and tabs)
 
@@ -101,8 +101,15 @@ and each tab's shell are reported separately (every Windows terminal needs them)
   and the editor dock; each finished block < 64 B; search, palette and
   history return their memory when closed.* Design and results:
   [phase-3/](phase-3/README.md).
-- **Phase 4 — Polish:** WT OpenConsole, Tracy, portable build, open-source
-  prep (MIT/Apache-2.0).
+- **Phase 4 — Polish and a first release:** Windows Terminal's ConPTY
+  (`conpty.dll` + `OpenConsole.exe`) as an option, a Tracy profiling
+  build, throughput and latency measured and met, configurable
+  keybindings, color emoji, a portable zip (`cargo xtask dist`) and a
+  release workflow, the docs of a first release. *Gate: idle still
+  < 35 MB with the bundled ConPTY; the first color emoji < 2 MB and none
+  at idle; key-to-pixel ≤ 1 frame; a `cat` of 100 MB never freezes the
+  UI; no profiling code in the release binary.* Design:
+  [phase-4/](phase-4/README.md) (proposed).
 
 ## Performance
 
@@ -120,7 +127,7 @@ and each tab's shell are reported separately (every Windows terminal needs them)
 - `cargo xtask mem-bench`: launches the terminal, reads Private Bytes and
   Working Set (`GetProcessMemoryInfo`), fails above budget.
 - `cargo test`: cell packing, style dedup, VT behavior, reflow, OSC 133 → blocks.
-- `vttest` via WSL, `vtebench`, `dhat` (0 allocations per frame in steady state).
+- `vttest` via WSL, `vtebench`, `alloc-count` (0 allocations per frame in steady state).
 - Screenshot review of a fixed test script in each theme and scale.
 
 ## Status
@@ -191,6 +198,10 @@ Design, per-milestone measurements and the gate round:
 | Idle CPU at a prompt with the editor | 0–31 ms over 30 s — **PASS** |
 | Shell integration checklist | pwsh 7, PowerShell 5.1, bash and zsh in WSL, oh-my-posh with its own marks — **PASS** after two fixes |
 | vttest menus 1, 2, 3, 6, 8 and rendering checklists | **PASS**, known failures as in Phase 1; every sample at 100, 125 and 150 %, both themes |
+
+### Phase 4 — proposed (2026-12-05)
+
+Design and milestones: [phase-4/](phase-4/README.md).
 
 ### Known risks
 
