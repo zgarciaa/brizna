@@ -1,6 +1,6 @@
 # Phase 3, milestone 13 — Block padding
 
-[Phase 3](README.md) · Done 2026-12-04 (the 100 and 150 % captures pending)
+[Phase 3](README.md) · Done 2026-12-04
 
 ## Goal
 
@@ -104,7 +104,7 @@ logical window at 125 %.
 | Done when | Result |
 |---|---|
 | `[blocks] padding` works on a bottom-anchored view and while scrolling through the scrollback | **Pass**: the view tests (below); the scrollbar's range and every scroll count the padding rows. Anchored at the top the padding works too, the room left going below the lines |
-| `screenshot --sample blocks` shows the padded cards in both themes at 100, 125 and 150 %, compared with `padding = 0` | **Partial**: dark, light and dark after a switch while minimized at 125 %, with `--padding 0` and the default 1, reviewed: a blank row inside each card above its header and below its last row, 2 px between cards, the last card's bottom padding above the dock, the pinned header at the top. `--sample editor`: the card's bottom padding above the live prompt. 100 and 150 % need the display's scale changed |
+| `screenshot --sample blocks` shows the padded cards in both themes at 100, 125 and 150 %, compared with `padding = 0` | **Pass**: dark, light and dark after a switch while minimized at 125 %, with `--padding 0` and the default 1, reviewed: a blank row inside each card above its header and below its last row, 2 px between cards, the last card's bottom padding above the dock, the pinned header at the top. `--sample editor`: the card's bottom padding above the live prompt. At 100 and 150 % in the gate round ([milestone 14](m14-gate.md#results)): the same, both paddings, both themes |
 | Prompt jumps land with the header's padding in view | **Pass**: `the_scroll_counts_padding_rows`; `--scenario blocks`: 9997 jumps up and 9997 down, all on a prompt. Before a scroll laid the view out at once, the bench's jumps (several before a frame) stopped after one |
 | The search, the selection and links skip the padding rows | **Pass**: `selection_search_and_links_use_the_laid_out_rows`, `the_scroll_counts_padding_rows` (a drag from a padding row selects from the next line) |
 | 0 allocations per frame with `alloc-count` scrolling through 10k blocks of cold pages | **Pass**: `--scenario blocks` on an `alloc-count` build: the frames that drew each step of 450 prompts allocated nothing but the first into cold pages (8, the decode cache, as in [milestone 5](m05-block-cards.md#results)); the frames that took each `bench:` title allocated 4 (the bench's own sync). During the marked ingest, 98 frames allocated 1: a new OSC 7 cwd every 100 blocks (milestone 4) |

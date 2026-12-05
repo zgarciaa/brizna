@@ -67,11 +67,12 @@ cargo xtask screenshot          # captures of the theme sample in both themes (t
 cargo xtask screenshot --sample glyphs [--line-height 1.5]   # box drawing, blocks, Powerline, underlines
 cargo xtask screenshot --sample ui   # rounded rects, segments, UI text, the pane scissor
 cargo xtask screenshot --sample editor   # the input editor dock at a prompt: token colors and a suggestion
+cargo xtask screenshot --sample dock     # the dock with a three-line buffer, a selection and an IME pre-edit
 cargo xtask screenshot --sample blocks [--padding 0]   # block cards: success, failure, a pinned header, colored output
 cargo xtask screenshot --sample search   # the search bar and its matches (colored, wide, across a wrap)
 cargo xtask screenshot --sample palette  # the command palette filtered by "pane"
 cargo xtask screenshot --sample links    # a hovered OSC 8 link over two rows, plain URLs
-cargo test -p brizna-app -- --ignored live_   # shell integration + editor bytes on real pwsh, PowerShell 5.1, WSL bash
+cargo test -p brizna-app -- --ignored live_   # shell integration + editor bytes on real pwsh, PowerShell 5.1, WSL bash and zsh (vim, htop), oh-my-posh ≥ 14
 cargo xtask screenshot --sample glyphs --fallback "<Nerd Font family>"   # the fallback block with an installed Nerd Font
 cargo xtask chrome-check        # title bar: hit tests, hover, buttons, maximize (moves the mouse)
 cargo xtask window-check        # the window checklist on a second window (moves the mouse)
