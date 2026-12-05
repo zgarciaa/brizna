@@ -58,10 +58,11 @@ The `windows` crate goes from 0.62 to the current release (0.101 as of
 phase adds Win32 code (loading `conpty.dll`, the RGBA atlas in D3D11, the
 version resource) that should not be written against an API about to
 change, and milestone 2's baseline should measure the build the phase
-starts from. It also drops the second `syn`: `windows-implement` and
-`windows-interface` 0.62 pull `syn` 2, while `serde_derive` and
-`bytemuck_derive` already use `syn` 3 (`cargo deny` warns about the pair).
-The update touches every crate that uses `windows` (`brizna-pty`,
+starts from. It does not remove `cargo deny`'s duplicate warnings, which
+are build-time crates only: `windows-implement` and `windows-interface`
+0.101 still pull `syn` 2 next to the `syn` 3 of `serde_derive` and
+`bytemuck_derive`, and `windows-link` 0.101 now sits next to the 0.2 that
+`parking_lot_core` uses. The update touches every crate that uses `windows` (`brizna-pty`,
 `brizna-render`, `brizna-app`, `xtask`) and passes the whole check, as if
 it were a gate round: `cargo test --workspace` and clippy, the `live_`
 tests, every `mem-bench` scenario, `chrome-check` and `window-check`, and
