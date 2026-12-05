@@ -270,7 +270,7 @@ impl Pty {
     }
 }
 
-unsafe extern "system" fn exit_trampoline(ctx: *mut c_void, _timed_out: bool) {
+unsafe extern "system" fn exit_trampoline(ctx: *mut c_void, _timed_out: u8) {
     let ctx = unsafe { &mut *(ctx as *mut ExitCtx) };
     let mut code = 0u32;
     unsafe {
