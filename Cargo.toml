@@ -17,10 +17,10 @@ brizna-render = { path = "crates/render" }
 brizna-theme = { path = "crates/theme" }
 
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
-windows = "0.62"
+windows = "0.101"
 # For `#[implement]`, whose expansion names `windows_core`; already in the
 # tree through `windows`.
-windows-core = "0.62"
+windows-core = "0.101"
 vte = { version = "0.15", default-features = false }
 swash = { version = "0.2", default-features = false, features = ["std", "scale", "render"] }
 etagere = "0.3"
