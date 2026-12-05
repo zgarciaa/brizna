@@ -6,7 +6,8 @@
 
 Measure first: `cargo xtask mem-bench --scenario throughput | latency |
 emoji`, a `--conpty inbox|bundled` switch for every scenario, and a vtebench
-round, with a baseline recorded before any Phase 4 feature lands. Done
+round, with a baseline recorded before any Phase 4 feature lands (after the
+[`windows` update](README.md#before-milestone-2-update-windows)). Done
 when: the three scenarios run to the end on today's build (the ops and the
 ConPTY not there yet are skipped and reported as such), the baseline is in
 *Results*, and idle and the Phase 3 scenarios are unchanged.
