@@ -7,16 +7,16 @@ default.
   lines in < 15 MB ([budget](docs/ROADMAP.md#ram-budget-a-requirement-not-a-goal)).
 - Direct D3D11 renderer, own compact grid (8-byte cells), ConPTY.
 - Command blocks, an input editor docked at the prompt, command history,
-  scrollback search and a command palette (Phase 3).
+  scrollback search, a command palette and hyperlinks.
 
-Status: **Phase 3 in progress** (blocks and input editor). Phases 0–2 are
-done: own grid and VT (9 MB private idle, 100k scrollback lines in
-+9.5 MB, vttest menus 1, 2, 3, 6 and 8 pass), then the window, tabs,
-splits and themes (9.3 MB private idle with the title and tab bars). In
-Phase 3, shell integration, block cards, the input editor, history,
-scrollback search and the command palette are done. No releases yet: build
-from source. See [docs/ROADMAP.md](docs/ROADMAP.md) and
-[docs/phase-3/](docs/phase-3/README.md).
+Status: **Phases 0–3 done**: own grid and VT (9 MB private idle, 100k
+scrollback lines in +9.5 MB, vttest menus 1, 2, 3, 6 and 8 pass), the
+window, tabs, splits and themes, then shell integration, block cards, the
+input editor with history and suggestions, scrollback search, the command
+palette and OSC 8 links, still at 9.3 MB private idle. Phase 4 (polish and
+a first release) is in design. No releases yet: build from source. See
+[docs/ROADMAP.md](docs/ROADMAP.md) and
+[docs/phase-4/](docs/phase-4/README.md).
 
 ## Build
 
