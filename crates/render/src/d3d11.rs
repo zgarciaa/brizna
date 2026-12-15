@@ -394,6 +394,7 @@ impl D3D11Gpu {
         if let Some(e) = self.cache.get(ch, font, si) {
             return Ok(e);
         }
+        brizna_trace::span!("glyph miss");
         let c = char::from_u32(ch).unwrap_or('\u{fffd}');
         let m = self.text.metrics(set);
         // Size and placement: `left` to the right of the pen, `top` above
@@ -840,15 +841,18 @@ impl Renderer for D3D11Gpu {
     where
         I: Iterator<Item = &'f Frame> + Clone,
     {
+        brizna_trace::span!("draw");
         if s.rtv.is_none() {
             self.create_rtv(s)?;
         }
         let rtv = s.rtv.as_ref().unwrap();
         self.draw_scene(rtv, s.width, s.height, scene, panes)?;
+        brizna_trace::plot!("atlas r8 KiB", self.atlas_bytes().r8 / 1024);
         Ok(())
     }
 
     fn present(&mut self, s: &mut D3D11Surface) -> Result<Presented> {
+        brizna_trace::span!("present");
         unsafe { presented(s.swapchain()?.Present(1, DXGI_PRESENT(0))) }
     }
 

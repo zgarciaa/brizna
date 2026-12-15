@@ -292,6 +292,7 @@ impl Fallback {
     }
 
     fn lookup(&mut self, ch: char, style: u8) -> Option<FaceId> {
+        brizna_trace::span!("fallback lookup");
         if self.dw.is_none() && !self.failed {
             let t0 = std::time::Instant::now();
             match DWrite::new(&self.names) {

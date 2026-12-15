@@ -99,6 +99,7 @@ dependencies = [
 name = "brizna-render"
 version = "0.1.0"
 dependencies = [
+ "brizna-trace",
  "etagere",
  "swash",
  "unicode-width",
