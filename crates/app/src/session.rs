@@ -99,12 +99,22 @@ impl Session {
                 let mut buf = vec![0u8; READ_BUF];
                 let mut replies = Vec::new();
                 loop {
-                    let n = match reader.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => n,
+                    let n = {
+                        brizna_trace::span!("pty read");
+                        match reader.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        }
                     };
+                    brizna_trace::plot!("pty read bytes", n);
                     {
-                        let mut t = term.lock();
+                        let mut t = {
+                            brizna_trace::span!("term lock wait");
+                            term.lock()
+                        };
+                        // Under the lock only, so it never overlaps the UI's
+                        // copy of the rows.
+                        brizna_trace::span!("parse");
                         t.advance(&buf[..n]);
                         t.take_responses(&mut replies);
                         if let Some(at) = &title_at

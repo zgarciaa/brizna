@@ -37,6 +37,7 @@ use windows::core::HSTRING;
 
 fn main() {
     let start = std::time::Instant::now();
+    brizna_trace::name_thread("ui");
     #[cfg(feature = "alloc-count")]
     alloc_count::track_this_thread();
     if let Err(e) = app::run(start) {
