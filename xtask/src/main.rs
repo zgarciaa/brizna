@@ -160,6 +160,13 @@ const LINK_URIS: usize = 1000;
 const SKIP_AFTER: Duration = Duration::from_secs(2);
 /// A search that takes this long fails instead of being skipped.
 const SEARCH_WAIT: Duration = Duration::from_secs(10);
+/// The blocks scenario's private delta, a leak check: rounds of a plain
+/// and a marked run (alternating which goes first), and the per-block
+/// median above which it fails (twice `BLOCK_BUDGET_B`, past any heap
+/// noise seen).
+const BLOCK_ROUNDS: usize = 3;
+const BLOCK_LEAK_B: f64 = 128.0;
+
 /// Budgets proposed for Phase 4 (docs/phase-4/README.md).
 const EMOJI_BUDGET_MB: f64 = 2.0;
 /// No UI frame longer than this while flooding (up to the present).
@@ -204,8 +211,9 @@ tasks:
       of chars Hack lacks and a CJK title, < 2 MB), with nothing of it at
       idle.
       blocks: 10000 blocks of 8 lines with OSC 133 marks (< 64 B per block
-      over the same output without marks), and whether a clear gives it
-      back.
+      by the BlockList's heap; the private delta over the same output
+      without marks, median of 3 rounds, < 128 B), and whether a clear
+      gives it back.
       search: scrollback search over <n> lines (< 1 MB while open, back on
       close, < 250 ms per search, no frame over 16 ms), then the command
       palette (< 0.5 MB, back on close).
@@ -1872,19 +1880,39 @@ fn bench_blocks(o: &Opts) -> Result<bool, String> {
     let idle = sample(t.pid);
     let ingest = Duration::from_secs(600);
 
-    // The output alone, cleared, then the same output with the marks.
-    cmds.send(&format!("blocks {BLOCKS} {BLOCK_LINES} plain"))?;
-    let plain_stats = bench_sync(&mut t, &mut cmds, "plain", ingest)?;
-    let plain = sample_stable(t.pid, Duration::from_secs(30));
-    cmds.send("clear")?;
-    bench_sync(&mut t, &mut cmds, "cleared", Duration::from_secs(60))?;
-    let plain_cleared = sample_stable(t.pid, Duration::from_secs(30));
-    let t0 = Instant::now();
-    cmds.send(&format!("blocks {BLOCKS} {BLOCK_LINES}"))?;
-    let marked_stats = bench_sync(&mut t, &mut cmds, "marked", ingest)?;
-    let ingest_s = t0.elapsed().as_secs_f64();
-    let marked = sample_stable(t.pid, Duration::from_secs(30));
-    let list = bench_try(&mut t, &mut cmds, "blocks", "", SKIP_AFTER)?;
+    // The output alone and the same output with the marks, each cleared
+    // after its sample, in rounds that alternate which goes first: the
+    // second run of a round finds the heap the first one grew and gave
+    // back (Phase 4, milestone 2).
+    let mut rounds = Vec::new();
+    let mut list = None;
+    let mut ingest_s = 0.0;
+    for round in 0..BLOCK_ROUNDS {
+        let mut runs = [None, None];
+        for k in 0..2 {
+            let marks = (round + k) % 2 == 1;
+            let t0 = Instant::now();
+            let plain_arg = if marks { "" } else { " plain" };
+            cmds.send(&format!("blocks {BLOCKS} {BLOCK_LINES}{plain_arg}"))?;
+            let stats = bench_sync(&mut t, &mut cmds, if marks { "marked" } else { "plain" }, ingest)?;
+            if marks {
+                ingest_s = t0.elapsed().as_secs_f64();
+            }
+            let mem = sample_stable(t.pid, Duration::from_secs(30));
+            if marks {
+                list = bench_try(&mut t, &mut cmds, "blocks", "", SKIP_AFTER)?;
+            }
+            // The last round ends with the marked run: the prompt jumps
+            // walk its blocks before the clear.
+            if round + 1 < BLOCK_ROUNDS || k == 0 {
+                cmds.send("clear")?;
+                bench_sync(&mut t, &mut cmds, "cleared", Duration::from_secs(60))?;
+            }
+            runs[usize::from(marks)] = Some((mem, stats));
+        }
+        let [Some(plain), Some(marked)] = runs else { unreachable!() };
+        rounds.push((round % 2 == 1, plain, marked));
+    }
     // Ctrl+Shift+Up from the bottom to the oldest prompt, then Down back
     // to the bottom, through the cold pages.
     // First in steps of `BLOCKS_STEP` prompts, each drawn: frames over cold
@@ -1905,48 +1933,75 @@ fn bench_blocks(o: &Opts) -> Result<bool, String> {
 
     let name = exe_name(&exe);
     println!(
-        "mem-bench: blocks, {BLOCKS} blocks of 1 + {BLOCK_LINES} lines, with and without OSC 133 marks (settle {} s)",
+        "mem-bench: blocks, {BLOCKS} blocks of 1 + {BLOCK_LINES} lines, with and without OSC 133 marks, \
+         {BLOCK_ROUNDS} rounds (settle {} s)",
         o.settle
     );
     print_header();
     print_mem(&format!("{name} idle"), idle, "");
-    print_mem(&format!("{name} output, no marks"), plain, &format!("   {:+.2} MB", delta_mb(idle, plain)));
-    print_mem(&format!("{name} cleared"), plain_cleared, "");
-    print_mem(&format!("{name} output with marks"), marked, &format!("   {:+.2} MB", delta_mb(idle, marked)));
+    for (r, (marked_first, (plain, _), (marked, _))) in rounds.iter().enumerate() {
+        let runs = [("no marks", plain), ("with marks", marked)];
+        for (label, m) in if *marked_first { [runs[1], runs[0]] } else { runs } {
+            print_mem(&format!("{name} {} {label}", r + 1), *m, &format!("   {:+.2} MB", delta_mb(idle, *m)));
+        }
+    }
     print_mem(&format!("{name} after clear"), cleared, "");
     print_children(&kids);
     print_first_frame(first_frame);
-    for (label, s) in [("no marks", &plain_stats), ("with marks", &marked_stats)] {
+    let lines = BLOCKS * (1 + BLOCK_LINES);
+    let mut evicted = false;
+    let mut per_round = Vec::new();
+    for (r, (marked_first, (plain, ps), (marked, ms))) in rounds.iter().enumerate() {
+        let per_block = (marked.private as f64 - plain.private as f64) / BLOCKS as f64;
+        let heap_per_block = (ms.heap_bytes as f64 - ps.heap_bytes as f64) / BLOCKS as f64;
         println!(
-            "  terminal {label}: {} cols, {} scrollback lines, {:.2} MB heap by Term accounting",
-            s.cols,
-            s.lines,
-            mb(s.heap_bytes)
+            "  round {} ({} first): {} cols, {} / {} scrollback lines, {:.2} / {:.2} MB heap by Term accounting; \
+             {per_block:+.1} B private per block ({heap_per_block:+.1} B by Term accounting)",
+            r + 1,
+            if *marked_first { "marks" } else { "no marks" },
+            ms.cols,
+            ps.lines,
+            ms.lines,
+            mb(ps.heap_bytes),
+            mb(ms.heap_bytes),
         );
+        evicted |= ps.lines != ms.lines || ms.lines + 64 < lines;
+        per_round.push(per_block);
     }
     println!("  ingest with marks: {ingest_s:.1} s");
-    let lines = BLOCKS * (1 + BLOCK_LINES);
-    let evicted = plain_stats.lines != marked_stats.lines || marked_stats.lines + 64 < lines;
     if evicted {
-        println!("  WARNING: expected ~{lines} scrollback lines in both runs");
+        println!("  WARNING: expected ~{lines} scrollback lines in every run");
     }
     print_log(&log);
 
-    let per_block = (marked.private as f64 - plain.private as f64) / BLOCKS as f64;
-    let heap_per_block = (marked_stats.heap_bytes as f64 - plain_stats.heap_bytes as f64) / BLOCKS as f64;
-    let block_ok = per_block < BLOCK_BUDGET_B;
-    println!(
-        "  per block {per_block:+.1} B private over the output alone ({heap_per_block:+.1} B by Term accounting), \
-         budget {BLOCK_BUDGET_B:.0} B: {}",
-        verdict(block_ok)
-    );
-    match &list {
+    // The budget is the BlockList's own heap, which is exact; the private
+    // delta only catches a cost it does not account for.
+    let block_ok = match &list {
         Some(ack) => {
             let (n, bytes) = (field(ack, "blocks").unwrap_or(0), field(ack, "bytes").unwrap_or(0));
-            println!("  bench:blocks: {n} blocks, {bytes} B ({:.1} B per block)", bytes as f64 / n.max(1) as f64);
+            let per = bytes as f64 / n.max(1) as f64;
+            let ok = n as usize == BLOCKS && per < BLOCK_BUDGET_B;
+            println!(
+                "  bench:blocks: {n} blocks, {bytes} B, {per:.1} B per block, budget {BLOCK_BUDGET_B:.0} B: {}",
+                verdict(ok)
+            );
+            ok
         }
-        None => println!("  bench:blocks: skipped (no BlockList yet)"),
-    }
+        None => {
+            println!("  bench:blocks: no ack: FAIL");
+            false
+        }
+    };
+    per_round.sort_by(f64::total_cmp);
+    let median = per_round[per_round.len() / 2];
+    let leak_ok = median < BLOCK_LEAK_B;
+    println!(
+        "  private per block over the output alone: median {median:+.1} B of {:+.1} .. {:+.1} B, \
+         leak check {BLOCK_LEAK_B:.0} B: {}",
+        per_round[0],
+        per_round[per_round.len() - 1],
+        verdict(leak_ok)
+    );
     // Every jump lands on a block's first row (Down's last ones on the
     // bottom); Up stops at the oldest block, Down at the bottom. The few
     // blocks on the last page are not reached by Up from there.
@@ -1971,7 +2026,7 @@ fn bench_blocks(o: &Opts) -> Result<bool, String> {
     let left = delta_mb(idle, cleared);
     let returned = left < RETURNED_SLACK_MB;
     println!("  after clear: {left:.1} MB above idle, memory returned: {}", if returned { "yes" } else { "NO" });
-    Ok(block_ok && returned && !evicted && walk_ok)
+    Ok(block_ok && leak_ok && returned && !evicted && walk_ok)
 }
 
 fn bench_search(o: &Opts) -> Result<bool, String> {
