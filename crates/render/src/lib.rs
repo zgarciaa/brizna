@@ -138,6 +138,16 @@ pub enum Presented {
     Occluded,
 }
 
+/// Bytes of GPU texture each glyph atlas holds (`mem-bench`'s
+/// `bench:atlas`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AtlasBytes {
+    /// The coverage masks, one byte per texel.
+    pub r8: usize,
+    /// Color glyphs (none yet: Phase 4, milestone 7).
+    pub rgba: usize,
+}
+
 /// A GPU shared by every window of the process; each window draws into its
 /// own `Surface`. Construction is backend specific (`D3D11Gpu::new`,
 /// `D3D11Gpu::create_surface`).
@@ -180,4 +190,6 @@ pub trait Renderer {
     /// buffer, an atlas grown past its initial size (or holding a removed
     /// set's glyphs) and the driver's transient memory.
     fn trim(&mut self);
+    /// The size of every glyph atlas texture.
+    fn atlas_bytes(&self) -> AtlasBytes;
 }

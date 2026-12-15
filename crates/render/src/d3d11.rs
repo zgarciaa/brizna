@@ -17,7 +17,7 @@ use crate::atlas::{self, Alloc, GlyphCache, GlyphEntry};
 use crate::scene::{Prim, Rect, Scene};
 use crate::sprite;
 use crate::text::{self, Acquired, CellMetrics, FontId, Text, UiMetrics};
-use crate::{CursorShape, Frame, GpuPreference, Presented, RenderError, Renderer, Result, cell_flags};
+use crate::{AtlasBytes, CursorShape, Frame, GpuPreference, Presented, RenderError, Renderer, Result, cell_flags};
 use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0,
@@ -906,6 +906,11 @@ impl Renderer for D3D11Gpu {
                 d.Trim();
             }
         }
+    }
+
+    fn atlas_bytes(&self) -> AtlasBytes {
+        let side = self.cache.size() as usize;
+        AtlasBytes { r8: side * side, rgba: 0 }
     }
 }
 
