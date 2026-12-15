@@ -38,12 +38,13 @@
 
 use crate::cell::{Cell, GRAPHEME, SPACER, WIDE};
 use crate::grapheme::GraphemeTable;
+use crate::hash::FastMap;
 use crate::link::{LinkStore, LinkTable};
 use crate::reflow::{Content, Spot, content_len, count_rows, offset_at, pos_at, row_end};
 use crate::search::{Layout, Sink};
 use crate::style::{Style, StyleId, StyleTable};
 use crate::tables::Tables;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 
@@ -487,12 +488,12 @@ fn hash(s: &str) -> u64 {
 /// Lookup maps of the newest page.
 #[derive(Default)]
 struct Dedup {
-    styles: HashMap<Style, StyleId>,
+    styles: FastMap<Style, StyleId>,
     /// Cluster hash -> page id. On a (rare) collision the second cluster is
     /// stored again.
-    clusters: HashMap<u64, u32>,
+    clusters: FastMap<u64, u32>,
     /// Store slot -> page id.
-    links: HashMap<u32, u16>,
+    links: FastMap<u32, u16>,
 }
 
 impl Dedup {

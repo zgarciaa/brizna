@@ -6,6 +6,7 @@ pub mod cell;
 pub mod corpus;
 pub mod grapheme;
 pub mod grid;
+mod hash;
 pub mod link;
 mod osc52;
 mod reflow;
