@@ -58,6 +58,7 @@
 
 mod chrome;
 mod icon;
+mod profile;
 mod screenshot;
 mod window_check;
 
@@ -234,6 +235,10 @@ tasks:
       --conpty: the ConPTY the scenario's shell runs in (default inbox);
       bundled is skipped until Windows Terminal's ConPTY lands.
       Ops a later milestone answers are reported as skipped.
+  profile [--check] [--no-build]
+      Build the Tracy build (profile `profiling`, feature `profile`) and run
+      it; connect the Tracy profiler to it. --check: fail if the release
+      brizna.exe or its PDB holds any Tracy symbol or string.
   screenshot [--theme dark|light] [--sample themes|glyphs|ui|editor|dock|blocks|search|palette|links]
              [--line-height <x>] [--fallback <family>] [--no-build]
              [--exe <path>]
@@ -2691,6 +2696,7 @@ fn main() -> ExitCode {
         Some("bench-shell") => bench_shell(&args[1..]).map(|()| true),
         Some("bench-attach") => bench_attach(&args[1..]).map(|()| true),
         Some("icon") => icon::icon().map(|()| true),
+        Some("profile") => profile::profile(&args[1..]),
         Some("screenshot") => screenshot::screenshot(&args[1..]),
         Some("chrome-check") => chrome::chrome_check(&args[1..]),
         Some("window-check") => window_check::window_check(&args[1..]),
