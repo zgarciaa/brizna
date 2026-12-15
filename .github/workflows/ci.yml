@@ -52,6 +52,11 @@ jobs:
       - name: clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      # Keeps the `profile` (Tracy, whose C++ builds with the runner's MSVC)
+      # and `alloc-count` code compiling.
+      - name: clippy (all features)
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
       - name: test
         run: cargo test --workspace --locked
 
