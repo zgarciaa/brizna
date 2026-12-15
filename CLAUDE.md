@@ -59,6 +59,10 @@ cargo xtask mem-bench --scenario blocks       # per-block cost of OSC 133 blocks
 cargo xtask mem-bench --scenario search       # scrollback search and palette: memory open/closed, speed, frames
 cargo xtask mem-bench --scenario links        # 100k lines with an OSC 8 link each (< 15 MB)
 cargo xtask mem-bench --scenario history      # 10k history entries: load time and memory, lazy, suggestion lookup, dropped when minimized
+cargo xtask mem-bench --scenario throughput   # 100 MiB flood: MB/s, longest frame, pings answered within a frame, memory after clear
+cargo xtask mem-bench --scenario latency      # key-to-present at a pwsh prompt: the editor (budgeted) and the shell's echo (needs pwsh 7)
+cargo xtask mem-bench --scenario emoji        # 200 lines of emoji: memory over idle, glyph atlases at idle / drawn / minimized
+cargo xtask mem-bench --conpty inbox|bundled  # any scenario; bundled is skipped until Phase 4's milestone 5
 cargo fmt --all                 # rustfmt.toml: max_width 120 (CI checks it)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo deny check                # licenses, bans (no async runtime), advisories
