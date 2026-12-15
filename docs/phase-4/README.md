@@ -38,7 +38,7 @@ once done, its results.
 |---|---|---|
 | 1 | Phase 4 design (these documents) | Proposed 2026-12-05 |
 | 2 | [Measurement first](m02-measurement.md) | Proposed |
-| 3 | [Profiling build](m03-profiling.md) | Proposed |
+| 3 | [Profiling build](m03-profiling.md) | Done 2026-12-15 |
 | 4 | [Throughput and latency](m04-throughput-latency.md) | Proposed |
 | 5 | [Windows Terminal's ConPTY](m05-openconsole.md) | Proposed |
 | 6 | [Configurable keybindings](m06-keybindings.md) | Proposed |
