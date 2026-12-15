@@ -800,6 +800,8 @@ impl Scrollback {
         self.evict_to_max();
         if self.compress_pending {
             self.compress_old();
+            brizna_trace::plot!("scrollback hot pages", self.page_counts().0 - self.page_counts().1);
+            brizna_trace::plot!("scrollback cold pages", self.page_counts().1);
         }
         evicted
     }
@@ -809,6 +811,7 @@ impl Scrollback {
     /// in it). Older pages are cold already, except a draining oldest page
     /// (thawed to evict from it) and pages that cannot be compressed.
     fn compress_old(&mut self) {
+        brizna_trace::span!("scrollback compress");
         self.compress_pending = false;
         let Some(mut k) = self.pages.len().checked_sub(1) else { return };
         let mut acc = self.pages[k].rows;
@@ -1264,6 +1267,8 @@ impl Scrollback {
         self.enc_meta = Vec::new();
         self.enc_text = String::new();
         self.seg_rows = Vec::new();
+        brizna_trace::plot!("scrollback hot pages", 0);
+        brizna_trace::plot!("scrollback cold pages", 0);
     }
 
     /// Frees the decoded copies of cold pages (a hidden or minimized
