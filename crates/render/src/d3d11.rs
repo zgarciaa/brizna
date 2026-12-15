@@ -836,7 +836,7 @@ impl Renderer for D3D11Gpu {
         self.create_rtv(s)
     }
 
-    fn render<'f, I>(&mut self, s: &mut D3D11Surface, scene: &Scene, panes: I) -> Result<Presented>
+    fn draw<'f, I>(&mut self, s: &mut D3D11Surface, scene: &Scene, panes: I) -> Result<()>
     where
         I: Iterator<Item = &'f Frame> + Clone,
     {
@@ -845,6 +845,10 @@ impl Renderer for D3D11Gpu {
         }
         let rtv = s.rtv.as_ref().unwrap();
         self.draw_scene(rtv, s.width, s.height, scene, panes)?;
+        Ok(())
+    }
+
+    fn present(&mut self, s: &mut D3D11Surface) -> Result<Presented> {
         unsafe { presented(s.swapchain()?.Present(1, DXGI_PRESENT(0))) }
     }
 

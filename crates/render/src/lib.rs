@@ -173,11 +173,14 @@ pub trait Renderer {
     /// New backbuffer size in physical px. Zero sizes are ignored.
     fn resize(&mut self, surface: &mut Self::Surface, width: u32, height: u32) -> Result<()>;
     /// Draws `scene.under`, then each pane clipped to its `rect`, then
-    /// `scene.over`, all with the font set `scene.font`, and presents. `panes` is walked again if the atlas
-    /// has to be reset midway.
-    fn render<'f, I>(&mut self, surface: &mut Self::Surface, scene: &Scene, panes: I) -> Result<Presented>
+    /// `scene.over`, all with the font set `scene.font`, into the surface's
+    /// back buffer. `panes` is walked again if the atlas has to be reset
+    /// midway.
+    fn draw<'f, I>(&mut self, surface: &mut Self::Surface, scene: &Scene, panes: I) -> Result<()>
     where
         I: Iterator<Item = &'f Frame> + Clone;
+    /// Presents what `draw` drew; waits for the display (vsync).
+    fn present(&mut self, surface: &mut Self::Surface) -> Result<Presented>;
     /// Asks whether a frame would be seen now, without drawing one.
     fn probe(&mut self, surface: &mut Self::Surface) -> Result<Presented>;
     /// Releases a closing window's surface now: its swapchain is freed
