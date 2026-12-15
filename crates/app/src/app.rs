@@ -928,7 +928,8 @@ pub struct App {
     /// Background ticks so far (`bench:stats`).
     ticks: u64,
     /// `BRIZNA_BENCH` only: the longest frame since the last `bench:stats`,
-    /// in µs, up to the present (which waits for vsync).
+    /// in µs: the panes' rows, the scene and the draw calls, up to the
+    /// present (which waits for vsync).
     frame_max_us: u64,
     /// The next `PaneId`.
     next_pane: u32,
@@ -1403,11 +1404,15 @@ impl App {
     fn draw(&mut self, w: usize) {
         #[cfg(feature = "alloc-count")]
         let start = crate::alloc_count::frame_start();
+        let since = self.bench.then(Instant::now);
         let drawn = {
             brizna_trace::span!("frame");
             self.build_frame(w);
             self.draw_scene(w)
         };
+        if let Some(since) = since {
+            self.frame_max_us = self.frame_max_us.max(since.elapsed().as_micros() as u64);
+        }
         if let Some(drawn) = drawn {
             self.present_frame(w, drawn);
         }
@@ -1656,9 +1661,6 @@ impl App {
             let (m, um) = (win.cell, win.ui);
             let frame = &mut win.tabs[t].focused_mut().frame;
             ui_sample::build(&mut win.scene, frame, theme, m, um, win.scale);
-        }
-        if self.bench {
-            self.frame_max_us = self.frame_max_us.max(now.elapsed().as_micros() as u64);
         }
     }
 
