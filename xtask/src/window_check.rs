@@ -30,7 +30,7 @@ use crate::chrome::{
     wait_layout,
 };
 use crate::screenshot::{SETTLE, capture, theme_named};
-use crate::{Launched, Opts, Scenario, field, show, terminal_exe, window_of, workspace_root};
+use crate::{Conpty, Launched, Opts, Scenario, field, show, terminal_exe, window_of, workspace_root};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
@@ -54,7 +54,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const DRAG: i32 = 50;
 
 pub fn window_check(args: &[String]) -> Result<bool, String> {
-    let mut opts = Opts { build: true, settle: 0, exe: None, budget: None, scenario: Scenario::Idle, lines: 0 };
+    let mut opts = Opts {
+        build: true,
+        settle: 0,
+        exe: None,
+        budget: None,
+        scenario: Scenario::Idle,
+        lines: 0,
+        conpty: Conpty::Inbox,
+    };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {

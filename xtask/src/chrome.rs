@@ -44,7 +44,9 @@
 //! the mouse: leave the machine alone while it runs.
 
 use crate::screenshot::{SETTLE, capture, theme_named, write_bmp};
-use crate::{Commands, Launched, Opts, Scenario, client_size, field, show, terminal_exe, window_of, workspace_root};
+use crate::{
+    Commands, Conpty, Launched, Opts, Scenario, client_size, field, show, terminal_exe, window_of, workspace_root,
+};
 use brizna_theme::{Rgba, Theme};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -399,7 +401,15 @@ fn capture_regions(
 pub fn chrome_check(args: &[String]) -> Result<bool, String> {
     let mut themes = vec!["dark", "light"];
     let mut verbose = false;
-    let mut opts = Opts { build: true, settle: 0, exe: None, budget: None, scenario: Scenario::Idle, lines: 0 };
+    let mut opts = Opts {
+        build: true,
+        settle: 0,
+        exe: None,
+        budget: None,
+        scenario: Scenario::Idle,
+        lines: 0,
+        conpty: Conpty::Inbox,
+    };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {

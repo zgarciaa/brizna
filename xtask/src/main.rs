@@ -42,9 +42,19 @@
 //!   cache is the view's and not the search's: `bench:scroll-end` takes
 //!   the view back to the bottom before the closed sample.
 //! - `links`: 100k lines with an OSC 8 link each, like `scrollback`.
+//! - `throughput`: `bench-shell` floods 100 MiB of corpus text with a
+//!   `bench:ping` title in the stream every 250 ms. Reports MB/s, the
+//!   longest frame, the slowest ping and the memory after a clear.
+//! - `latency`: the shell is a real pwsh with the shell integration, driven
+//!   by `bench-attach` (attached to pwsh's console); 200 chars, each
+//!   followed by a Backspace, through `bench:key`: typed into the editor,
+//!   then, in a second launch with the editor off, echoed by the shell.
+//!   Reports p50, p99 and max from the key to the present that shows it.
+//! - `emoji`: 200 lines of emoji after an ASCII-only warm-up, the glyph
+//!   atlases (`bench:atlas`) at idle, with them drawn and minimized.
 //!
-//! The Phase 3 scenarios run on any build: an op nobody answers yet is
-//! reported as skipped, not as a failure.
+//! The Phase 3 and 4 scenarios run on any build: an op nobody answers yet
+//! is reported as skipped, not as a failure.
 
 mod chrome;
 mod icon;
@@ -53,6 +63,7 @@ mod window_check;
 
 use brizna_term::corpus::Corpus;
 use std::io::{BufRead, BufReader, Write};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -149,15 +160,33 @@ const LINK_URIS: usize = 1000;
 const SKIP_AFTER: Duration = Duration::from_secs(2);
 /// A search that takes this long fails instead of being skipped.
 const SEARCH_WAIT: Duration = Duration::from_secs(10);
+/// Budgets proposed for Phase 4 (docs/phase-4/README.md).
+const EMOJI_BUDGET_MB: f64 = 2.0;
+/// No UI frame longer than this while flooding (up to the present).
+const FLOOD_FRAME_BUDGET_US: u64 = 50_000;
+/// One frame at 60 Hz: a ping is answered, and a key shown, within it.
+const ONE_FRAME_US: u64 = 17_000;
+/// The throughput scenario's flood, and its pings.
+const FLOOD_MB: usize = 100;
+const PING_EVERY: Duration = Duration::from_millis(250);
+/// The latency scenario: chars typed (each followed by a Backspace), and
+/// the pause after each key.
+const KEYS: usize = 200;
+const KEY_EVERY: Duration = Duration::from_millis(50);
+/// Lines the emoji scenario prints.
+const EMOJI_LINES: usize = 200;
+/// `DETACHED_PROCESS`: `bench-attach` starts without a console.
+const DETACHED_PROCESS: u32 = 0x0000_0008;
 
 const USAGE: &str = "\
 usage: cargo xtask <task>
 
 tasks:
   mem-bench [--scenario idle|scrollback|tabs|minimized|windows|fallback|
-                        blocks|search|links|history]
-            [--lines <n>] [--no-build] [--settle <secs>] [--exe <path>]
-            [--budget <MB>]
+                        blocks|search|links|history|throughput|latency|
+                        emoji]
+            [--conpty inbox|bundled] [--lines <n>] [--no-build]
+            [--settle <secs>] [--exe <path>] [--budget <MB>]
       Launch the terminal and check its RAM against the budget.
       idle (default): 1 window, 1 tab, shell idle (< 35 MB).
       scrollback: memory added by <n> lines of scrollback (default 100000,
@@ -186,6 +215,16 @@ tasks:
       < 20 ms), nothing read before it, a suggestion looked up over them
       with a match and without one (< 1 ms each), and dropped when every
       window is minimized.
+      throughput: 100 MiB flooded into a 100k-line scrollback with a ping
+      every 250 ms: MB/s, no frame over 50 ms, every ping answered within
+      a frame (17 ms), memory back within 1 MB of idle after a clear.
+      latency: 200 keys and their Backspaces at a pwsh prompt (needs pwsh
+      7): from the key to the present that shows it, p99 within a frame
+      with the editor; the shell's own echo with it off, unbudgeted.
+      emoji: 200 lines of emoji (< 2 MB over idle), no color atlas at idle
+      or minimized.
+      --conpty: the ConPTY the scenario's shell runs in (default inbox);
+      bundled is skipped until Windows Terminal's ConPTY lands.
       Ops a later milestone answers are reported as skipped.
   screenshot [--theme dark|light] [--sample themes|glyphs|ui|editor|dock|blocks|search|palette|links]
              [--line-height <x>] [--fallback <family>] [--no-build]
@@ -214,7 +253,9 @@ tasks:
       Internal: the shell used by the scrollback scenario.
   bench-shell <dir> [ascii]
       Internal: the shell used by the tabs, minimized, windows, fallback,
-      blocks, search, links and history scenarios.
+      blocks, search, links, history, throughput and emoji scenarios.
+  bench-attach <dir> <pid>
+      Internal: the latency scenario's driver, attached to pwsh's console.
 ";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -229,6 +270,16 @@ enum Scenario {
     Search,
     Links,
     History,
+    Throughput,
+    Latency,
+    Emoji,
+}
+
+/// The ConPTY a scenario's shell runs in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Conpty {
+    Inbox,
+    Bundled,
 }
 
 struct Opts {
@@ -238,11 +289,19 @@ struct Opts {
     budget: Option<f64>,
     scenario: Scenario,
     lines: usize,
+    conpty: Conpty,
 }
 
 fn parse(args: &[String]) -> Result<Opts, String> {
-    let mut o =
-        Opts { build: true, settle: 5, exe: None, budget: None, scenario: Scenario::Idle, lines: SCROLLBACK_LINES };
+    let mut o = Opts {
+        build: true,
+        settle: 5,
+        exe: None,
+        budget: None,
+        scenario: Scenario::Idle,
+        lines: SCROLLBACK_LINES,
+        conpty: Conpty::Inbox,
+    };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -251,6 +310,13 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--exe" => o.exe = Some(it.next().ok_or("--exe needs a path")?.into()),
             "--budget" => o.budget = Some(it.next().and_then(|v| v.parse().ok()).ok_or("--budget needs MB")?),
             "--lines" => o.lines = it.next().and_then(|v| v.parse().ok()).ok_or("--lines needs a count")?,
+            "--conpty" => {
+                o.conpty = match it.next().map(String::as_str) {
+                    Some("inbox") => Conpty::Inbox,
+                    Some("bundled") => Conpty::Bundled,
+                    _ => return Err("--conpty needs inbox or bundled".into()),
+                }
+            }
             "--scenario" => {
                 o.scenario = match it.next().map(String::as_str) {
                     Some("idle") => Scenario::Idle,
@@ -263,9 +329,12 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                     Some("search") => Scenario::Search,
                     Some("links") => Scenario::Links,
                     Some("history") => Scenario::History,
+                    Some("throughput") => Scenario::Throughput,
+                    Some("latency") => Scenario::Latency,
+                    Some("emoji") => Scenario::Emoji,
                     _ => {
                         return Err("--scenario needs idle, scrollback, tabs, minimized, windows, fallback, blocks, \
-                                    search, links or history"
+                                    search, links, history, throughput, latency or emoji"
                             .into());
                     }
                 }
@@ -623,25 +692,34 @@ fn parse_stats(s: &str) -> TermStats {
     st
 }
 
-/// Creates an empty `target\mem-bench\<name>` and writes a config there
-/// that makes `xtask <task> <dir> <args...>` the shell, plus `extra` TOML.
-/// Returns the directory to use as `APPDATA`.
-fn bench_setup(name: &str, task: &str, args: &[String], extra: &str) -> Result<PathBuf, String> {
+/// Creates an empty `target\mem-bench\<name>` and writes `config` there as
+/// brizna's config, its window 1400×800. Returns the directory to use as
+/// `APPDATA`.
+///
+/// The ConPTY is left to the build: until milestone 5 adds `[shell]
+/// conpty` (whose default will be `auto`), the key would make the config
+/// invalid, and inbox is the only one there is. Milestone 5 writes
+/// `conpty = "inbox"` here for `--conpty inbox`.
+fn bench_config(name: &str, config: &str) -> Result<PathBuf, String> {
     let dir = workspace_root().join("target").join("mem-bench").join(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("brizna")).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let config = format!("[window]\nwidth = 1400\nheight = 800\n\n{config}");
+    std::fs::write(dir.join("brizna").join("config.toml"), config).map_err(|e| format!("write config: {e}"))?;
+    Ok(dir)
+}
+
+/// `bench_config` with `xtask <task> <dir> <args...>` as the shell, plus
+/// `extra` TOML.
+fn bench_setup(name: &str, task: &str, args: &[String], extra: &str) -> Result<PathBuf, String> {
+    let dir = workspace_root().join("target").join("mem-bench").join(name);
     let me = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
     // TOML literal strings: no escaping needed for Windows paths.
     let mut shell_args = format!("'{task}', '{}'", dir.display());
     for a in args {
         shell_args.push_str(&format!(", '{a}'"));
     }
-    let config = format!(
-        "[window]\nwidth = 1400\nheight = 800\n\n{extra}[shell]\nprogram = '{me}'\nargs = [{shell_args}]\n",
-        me = me.display(),
-    );
-    std::fs::write(dir.join("brizna").join("config.toml"), config).map_err(|e| format!("write config: {e}"))?;
-    Ok(dir)
+    bench_config(name, &format!("{extra}[shell]\nprogram = '{me}'\nargs = [{shell_args}]\n", me = me.display()))
 }
 
 fn scrollback_setup(o: &Opts) -> Result<PathBuf, String> {
@@ -817,17 +895,11 @@ impl Commands {
     }
 }
 
-/// The shell of the tabs, minimized, windows and fallback scenarios. Every
-/// tab and pane runs it, so the first instance to create `<dir>/driver` is
-/// the driver; the others print one line and stay idle. The driver warms
-/// the renderer (with ASCII only after `ascii`), then runs `<dir>/cmd.0`,
-/// `cmd.1`, ... in order: `title <name>` sets the title `bench:<name>`,
-/// `fill` prints one screen of corpus text, `stream <ms>` keeps printing
-/// screens of it for that long, `fallback` prints the fallback block and
-/// sets the title `bench:fallback <CJK>`, `lines <n>` prints `n` corpus
-/// lines (from `LINES_SEED`), `links <n>` the same lines with an OSC 8
-/// link each, `blocks <n> <lines> [plain]` prints `n` command blocks (see
-/// `push_block`) and `clear` clears the screen and the scrollback.
+/// The shell of the scenarios driven through command files. Every tab and
+/// pane runs it, so the first instance to create `<dir>/driver` is the
+/// driver; the others print one line and stay idle. The driver warms the
+/// renderer (with ASCII only after `ascii`), then runs the commands (see
+/// `run_commands`).
 fn bench_shell(args: &[String]) -> Result<(), String> {
     let (dir, ascii) = match args {
         [dir] => (dir, false),
@@ -848,6 +920,41 @@ fn bench_shell(args: &[String]) -> Result<(), String> {
     let mut corpus = Corpus::new(1);
     let mut buf = String::with_capacity(16 * 1024);
     warm_up(&mut out, &mut corpus, &mut buf, ascii).map_err(io)?;
+    run_commands(&mut out, &dir, &mut corpus, &mut buf)
+}
+
+/// The driver of the latency scenario, whose shell is a real pwsh: started
+/// by xtask without a console, it attaches to the pseudo console of `pid`
+/// (the pwsh brizna started), sets the title `bench:attached`, then runs
+/// the commands like `bench-shell` (its titles reach brizna as pwsh's
+/// would; it never reads input, which stays pwsh's).
+fn bench_attach(args: &[String]) -> Result<(), String> {
+    use windows::Win32::System::Console::{AttachConsole, FreeConsole};
+    let [dir, pid] = args else { return Err("bench-attach needs <dir> <pid>".into()) };
+    let pid: u32 = pid.parse().map_err(|_| format!("bench-attach: bad pid {pid:?}"))?;
+    unsafe {
+        let _ = FreeConsole();
+        AttachConsole(pid).map_err(|e| format!("attach to the console of {pid}: {e}"))?;
+    }
+    let dir = PathBuf::from(dir);
+    let mut out = open_console().map_err(|e| format!("open CONOUT$: {e}"))?;
+    out.write_all(b"\x1b]0;bench:attached\x07").and_then(|()| out.flush()).map_err(|e| format!("write: {e}"))?;
+    let mut corpus = Corpus::new(1);
+    let mut buf = String::with_capacity(16 * 1024);
+    run_commands(&mut out, &dir, &mut corpus, &mut buf)
+}
+
+/// Runs `<dir>/cmd.0`, `cmd.1`, ... in order: `title <name>` sets the title
+/// `bench:<name>`, `fill` prints one screen of corpus text, `stream <ms>`
+/// keeps printing screens of it for that long, `fallback` prints the
+/// fallback block and sets the title `bench:fallback <CJK>`, `lines <n>`
+/// prints `n` corpus lines (from `LINES_SEED`), `links <n>` the same lines
+/// with an OSC 8 link each, `blocks <n> <lines> [plain]` prints `n` command
+/// blocks (see `push_block`), `flood <mb>` floods the pipe (see `flood`),
+/// `emoji <n>` prints `n` lines of emoji (see `push_emoji_line`) and
+/// `clear` clears the screen and the scrollback.
+fn run_commands(out: &mut std::fs::File, dir: &Path, corpus: &mut Corpus, buf: &mut String) -> Result<(), String> {
+    let io = |e: std::io::Error| format!("write: {e}");
     for i in 0.. {
         let path = dir.join(format!("cmd.{i}"));
         wait_for_file(&path);
@@ -859,12 +966,20 @@ fn bench_shell(args: &[String]) -> Result<(), String> {
             }
             Some(("stream", ms)) => {
                 let ms = ms.parse().map_err(|_| format!("bench-shell: bad stream time {ms:?}"))?;
-                stream(&mut out, &mut corpus, &mut buf, ms).map_err(io)?;
+                stream(out, corpus, buf, ms).map_err(io)?;
+            }
+            Some(("flood", mb)) => {
+                let mb = mb.parse().map_err(|_| format!("bench-shell: bad flood size {mb:?}"))?;
+                flood(out, buf, mb, i).map_err(io)?;
+            }
+            Some(("emoji", n)) => {
+                let n = n.parse().map_err(|_| format!("bench-shell: bad line count {n:?}"))?;
+                emit_chunked(out, buf, n, push_emoji_line).map_err(io)?;
             }
             Some(("lines", n)) => {
                 let n = n.parse().map_err(|_| format!("bench-shell: bad line count {n:?}"))?;
                 let mut corpus = Corpus::new(LINES_SEED);
-                emit_chunked(&mut out, &mut buf, n, |_, buf| {
+                emit_chunked(out, buf, n, |_, buf| {
                     corpus.line(buf);
                 })
                 .map_err(io)?;
@@ -872,8 +987,7 @@ fn bench_shell(args: &[String]) -> Result<(), String> {
             Some(("links", n)) => {
                 let n = n.parse().map_err(|_| format!("bench-shell: bad line count {n:?}"))?;
                 let (mut corpus, mut line) = (Corpus::new(LINES_SEED), String::with_capacity(512));
-                emit_chunked(&mut out, &mut buf, n, |i, buf| push_link_line(buf, &mut line, &mut corpus, i))
-                    .map_err(io)?;
+                emit_chunked(out, buf, n, |i, buf| push_link_line(buf, &mut line, &mut corpus, i)).map_err(io)?;
             }
             Some(("blocks", a)) => {
                 let bad = || format!("bench-shell: blocks needs <n> <lines> [plain], got {a:?}");
@@ -886,14 +1000,13 @@ fn bench_shell(args: &[String]) -> Result<(), String> {
                     Some(_) => return Err(bad()),
                 };
                 let mut corpus = Corpus::new(BLOCKS_SEED);
-                emit_chunked(&mut out, &mut buf, n, |i, buf| push_block(buf, &mut corpus, i, lines, marks))
-                    .map_err(io)?;
+                emit_chunked(out, buf, n, |i, buf| push_block(buf, &mut corpus, i, lines, marks)).map_err(io)?;
             }
             _ if cmd == "clear" => {
                 out.write_all(b"\x1b[H\x1b[2J\x1b[3J").map_err(io)?;
                 out.flush().map_err(io)?;
             }
-            _ if cmd == "fill" => fill_screen(&mut out, &mut corpus, &mut buf).map_err(io)?,
+            _ if cmd == "fill" => fill_screen(out, corpus, buf).map_err(io)?,
             _ if cmd == "fallback" => {
                 let [a, b, c] = screenshot::FALLBACK;
                 let title = screenshot::FALLBACK_TITLE;
@@ -932,6 +1045,59 @@ fn emit_chunked(
     out.write_all(buf.as_bytes())?;
     buf.clear();
     out.flush()
+}
+
+/// `flood <mb>` (command `cmd`): `mb` MiB of corpus text (`LINES_SEED`,
+/// with its SGR runs) as fast as the pipe takes it, in writes of about
+/// 64 KiB. Starts with the title `bench:flood-start#<cmd>`, puts a
+/// `bench:ping#<cmd>.<k>` title in the stream every `PING_EVERY`, and ends
+/// with `bench:flood-done#<cmd> bytes=<b> ms=<wall time> pings=<k>`.
+fn flood(out: &mut std::fs::File, buf: &mut String, mb: usize, cmd: usize) -> std::io::Result<()> {
+    use std::fmt::Write as _;
+    let mut corpus = Corpus::new(LINES_SEED);
+    let total = mb << 20;
+    out.write_all(format!("\x1b]0;bench:flood-start#{cmd}\x07").as_bytes())?;
+    out.flush()?;
+    let t0 = Instant::now();
+    let (mut sent, mut pings) = (0, 0);
+    let mut next_ping = t0 + PING_EVERY;
+    buf.clear();
+    while sent < total {
+        while buf.len() < 64 * 1024 {
+            corpus.line(buf);
+        }
+        sent += buf.len();
+        if Instant::now() >= next_ping {
+            pings += 1;
+            let _ = write!(buf, "\x1b]0;bench:ping#{cmd}.{pings}\x07");
+            next_ping += PING_EVERY;
+        }
+        out.write_all(buf.as_bytes())?;
+        buf.clear();
+    }
+    let ms = t0.elapsed().as_millis();
+    out.write_all(format!("\x1b]0;bench:flood-done#{cmd} bytes={sent} ms={ms} pings={pings}\x07").as_bytes())?;
+    out.flush()
+}
+
+/// Emoji with the default emoji presentation, and symbols whose default is
+/// text: `push_emoji_line` writes the symbols once with U+FE0F (emoji) and
+/// once without.
+const EMOJI: [&str; 12] = ["😀", "🚀", "✅", "🎉", "🔥", "👍", "🐍", "🦀", "📦", "💡", "❌", "⭐"];
+const EMOJI_SYMBOLS: [&str; 8] = ["❤", "⚠", "☀", "✔", "☎", "✂", "✈", "♻"];
+
+/// Appends line `i` of the `emoji` command: its number, four emoji, then
+/// two symbols with U+FE0F and the same two without, cycling through both
+/// lists.
+fn push_emoji_line(i: usize, out: &mut String) {
+    use std::fmt::Write as _;
+    let _ = write!(out, "{i:>4} ");
+    for k in 0..4 {
+        out.push_str(EMOJI[(i + k) % EMOJI.len()]);
+        out.push(' ');
+    }
+    let (a, b) = (EMOJI_SYMBOLS[i % EMOJI_SYMBOLS.len()], EMOJI_SYMBOLS[(i + 3) % EMOJI_SYMBOLS.len()]);
+    let _ = write!(out, "{a}\u{fe0f} {b}\u{fe0f} {a} {b}\r\n");
 }
 
 /// Appends block `i` of the blocks scenario: a prompt line with its
@@ -2095,6 +2261,318 @@ fn bench_history(o: &Opts) -> Result<bool, String> {
     Ok(lazy && entries_ok && load_ok && mem_ok && suggest_ok && dropped)
 }
 
+/// The `us=` of every `bench op=<op>` line in `log`.
+fn acks_us(log: &[String], op: &str) -> Vec<u64> {
+    let prefix = format!("bench op={op} ");
+    log.iter().filter_map(|l| field(l.strip_prefix(&prefix)?, "us")).collect()
+}
+
+/// The value at quantile `q` of `sorted` (0 when empty).
+fn quantile(sorted: &[u64], q: f64) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    sorted[((sorted.len() - 1) as f64 * q).round() as usize]
+}
+
+fn bench_throughput(o: &Opts) -> Result<bool, String> {
+    let exe = terminal_exe(o)?;
+    let extra = format!("[scrollback]\nlines = {SCROLLBACK_LINES}\n\n");
+    let dir = bench_setup("throughput", "bench-shell", &[], &extra)?;
+    let mut cmds = Commands { dir: dir.clone(), next: 0 };
+    let mut t = Launched::spawn(&exe, &[("APPDATA", &dir)])?;
+    let first_frame = t.first_frame_ms()?;
+    std::thread::sleep(Duration::from_secs(o.settle));
+    let idle = sample(t.pid);
+
+    let s0 = bench_stats(&mut t, &mut cmds)?;
+    cmds.send(&format!("flood {FLOOD_MB}"))?;
+    t.wait_line("bench title=bench:flood-start#", Duration::from_secs(30))?
+        .ok_or("the flood never started (no bench:flood-start title)")?;
+    let t0 = Instant::now();
+    let done = t
+        .wait_line("bench title=bench:flood-done#", Duration::from_secs(600))?
+        .ok_or("the flood never finished (no bench:flood-done title)")?;
+    let wall = t0.elapsed();
+    let s1 = bench_stats(&mut t, &mut cmds)?;
+    let full = sample_stable(t.pid, Duration::from_secs(30));
+    cmds.send("clear")?;
+    bench_sync(&mut t, &mut cmds, "cleared", Duration::from_secs(60))?;
+    let cleared = sample_stable(t.pid, Duration::from_secs(30));
+    let (kids, log) = t.finish();
+
+    let stats = parse_stats(&done);
+    let bytes = field(&done, "bytes").unwrap_or(0);
+    let (shell_ms, pings_sent) = (field(&done, "ms").unwrap_or(0), field(&done, "pings").unwrap_or(0));
+    let mut pings = acks_us(&log, "ping");
+    pings.sort_unstable();
+    let name = exe_name(&exe);
+    println!(
+        "mem-bench: throughput, {FLOOD_MB} MiB of corpus into a {SCROLLBACK_LINES}-line scrollback (settle {} s)",
+        o.settle
+    );
+    print_header();
+    print_mem(&format!("{name} idle"), idle, "");
+    print_mem(&format!("{name} after the flood"), full, &format!("   {:+.2} MB", delta_mb(idle, full)));
+    print_mem(&format!("{name} after clear"), cleared, "");
+    print_children(&kids);
+    print_first_frame(first_frame);
+    println!(
+        "  terminal: {} cols, {} scrollback lines, {:.2} MB heap by Term accounting",
+        stats.cols,
+        stats.lines,
+        mb(stats.heap_bytes)
+    );
+    print_log(&log);
+    let mbs = mb(bytes as usize) / wall.as_secs_f64();
+    println!(
+        "  throughput: {:.1} MiB in {:.2} s from the first byte to the last parsed, {mbs:.1} MiB/s \
+         (the shell wrote it in {:.2} s)",
+        mb(bytes as usize),
+        wall.as_secs_f64(),
+        shell_ms as f64 / 1000.0
+    );
+    let frames = s1.frames - s0.frames;
+    let frame_ok = s1.frame_max_us <= FLOOD_FRAME_BUDGET_US;
+    println!(
+        "  longest frame: {} µs over {frames} frames (budget {FLOOD_FRAME_BUDGET_US} µs): {}",
+        s1.frame_max_us,
+        verdict(frame_ok)
+    );
+    let slowest = pings.last().copied().unwrap_or(0);
+    let ping_ok = pings.len() as u64 == pings_sent && pings_sent > 0 && slowest <= ONE_FRAME_US;
+    println!(
+        "  pings: {} of {pings_sent} answered, p50 {} µs, slowest {slowest} µs (budget {ONE_FRAME_US} µs): {}",
+        pings.len(),
+        quantile(&pings, 0.5),
+        verdict(ping_ok)
+    );
+    let left = delta_mb(idle, cleared);
+    let returned = left < RETURNED_SLACK_MB;
+    println!("  after clear: {left:.1} MB above idle, memory returned: {}", if returned { "yes" } else { "NO" });
+    Ok(frame_ok && ping_ok && returned)
+}
+
+/// A child process killed when dropped (a scenario that fails midway).
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// One launch of the latency scenario.
+struct KeyRun {
+    idle: Mem,
+    first_frame: Option<u64>,
+    kids: Vec<(String, Mem)>,
+    log: Vec<String>,
+    /// Keys sent, and the acks: µs from the key to the present that showed
+    /// it, the presents in between, and whether the editor took it.
+    sent: usize,
+    acks: Vec<(u64, u64, bool)>,
+}
+
+/// pwsh with the shell integration, the editor on or off: its driver
+/// attached, the prompt up (a block open), then `KEYS` chars, each followed
+/// by a Backspace, `KEY_EVERY` apart.
+fn latency_run(exe: &Path, o: &Opts, editor: bool) -> Result<KeyRun, String> {
+    let name = if editor { "latency" } else { "latency-echo" };
+    let dir = bench_config(
+        name,
+        &format!(
+            "[editor]\nenabled = {editor}\n\n[shell]\nprogram = 'pwsh.exe'\nargs = ['-NoLogo', '-NoProfile']\n\
+             integration = true\n"
+        ),
+    )?;
+    let mut t = Launched::spawn(exe, &[("APPDATA", &dir)])?;
+    let first_frame = t.first_frame_ms()?;
+    let t0 = Instant::now();
+    let pwsh = loop {
+        let kids = descendants(t.pid);
+        if let Some((pid, _)) = kids.iter().find(|(_, n)| n.eq_ignore_ascii_case("pwsh.exe")) {
+            break *pid;
+        }
+        if t0.elapsed() > Duration::from_secs(15) {
+            return Err("pwsh.exe never started (the latency scenario needs PowerShell 7)".into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let me = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
+    let driver = Command::new(me)
+        .arg("bench-attach")
+        .arg(&dir)
+        .arg(pwsh.to_string())
+        .creation_flags(DETACHED_PROCESS)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("start bench-attach: {e}"))?;
+    let _driver = KillOnDrop(driver);
+    t.wait_line("bench title=bench:attached", Duration::from_secs(15))?
+        .ok_or("the driver never attached to pwsh's console (no bench:attached title)")?;
+    std::thread::sleep(Duration::from_secs(o.settle));
+    let idle = sample(t.pid);
+    let mut cmds = Commands { dir: dir.clone(), next: 0 };
+    // The prompt: the integration's marks opened a block (and, with the
+    // editor on, it is active there).
+    let t0 = Instant::now();
+    loop {
+        let blocks = bench_try(&mut t, &mut cmds, "blocks", "", SKIP_AFTER)?;
+        if blocks.as_deref().and_then(|a| field(a, "blocks")).is_some_and(|n| n > 0) {
+            break;
+        }
+        if t0.elapsed() > Duration::from_secs(30) {
+            return Err("pwsh's prompt never came (no block from the shell integration)".into());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    if editor {
+        let t0 = Instant::now();
+        while !bench_try(&mut t, &mut cmds, "editor-type", "", SKIP_AFTER)?
+            .is_some_and(|a| field(&a, "active") == Some(1))
+        {
+            if t0.elapsed() > Duration::from_secs(10) {
+                return Err("the editor never became active at pwsh's prompt".into());
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+    // PSReadLine reads keys a moment after the prompt is drawn.
+    std::thread::sleep(Duration::from_secs(1));
+    let (mut sent, mut acks) = (0, Vec::with_capacity(2 * KEYS));
+    for i in 0..KEYS {
+        let c = char::from(b'a' + (i % 26) as u8).to_string();
+        for arg in [c.as_str(), "BS"] {
+            sent += 1;
+            if let Some(a) = bench_try(&mut t, &mut cmds, "key", arg, SKIP_AFTER)? {
+                let get = |k| field(&a, k).unwrap_or(u64::MAX);
+                acks.push((get("us"), get("presents"), get("editor") == 1));
+            }
+            std::thread::sleep(KEY_EVERY);
+        }
+    }
+    let (kids, log) = t.finish();
+    Ok(KeyRun { idle, first_frame, kids, log, sent, acks })
+}
+
+/// Prints a latency run's quantiles; returns p99 in µs and in presents.
+fn print_keys(label: &str, run: &KeyRun) -> (u64, u64) {
+    let mut us: Vec<u64> = run.acks.iter().map(|a| a.0).collect();
+    let mut presents: Vec<u64> = run.acks.iter().map(|a| a.1).collect();
+    us.sort_unstable();
+    presents.sort_unstable();
+    let q = |v: &[u64]| (quantile(v, 0.5), quantile(v, 0.99), v.last().copied().unwrap_or(0));
+    let ((u50, u99, umax), (p50, p99, pmax)) = (q(&us), q(&presents));
+    println!(
+        "  {label}: {} of {} keys shown; p50 {u50} µs, p99 {u99} µs, max {umax} µs; \
+         presents in between p50 {p50}, p99 {p99}, max {pmax}",
+        run.acks.len(),
+        run.sent
+    );
+    (u99, p99)
+}
+
+fn bench_latency(o: &Opts) -> Result<bool, String> {
+    let exe = terminal_exe(o)?;
+    let editor = latency_run(&exe, o, true)?;
+    let echo = latency_run(&exe, o, false)?;
+
+    let name = exe_name(&exe);
+    println!(
+        "mem-bench: latency, {KEYS} chars each followed by a Backspace, {} ms apart, at a pwsh prompt (settle {} s)",
+        KEY_EVERY.as_millis(),
+        o.settle
+    );
+    print_header();
+    print_mem(&format!("{name} idle, editor on"), editor.idle, "");
+    print_children(&editor.kids);
+    print_first_frame(editor.first_frame);
+    print_log(&editor.log);
+    print_log(&echo.log);
+    let (u99, p99) = print_keys("editor (local echo)", &editor);
+    let all = editor.acks.len() == editor.sent && editor.acks.iter().all(|a| a.2);
+    let ok = all && u99 <= ONE_FRAME_US && p99 == 0;
+    println!(
+        "  key-to-pixel with the editor: every key taken by the editor and shown, p99 by the next present \
+         within {ONE_FRAME_US} µs: {}",
+        verdict(ok)
+    );
+    print_keys("shell echo through ConPTY (editor off, no budget)", &echo);
+    if echo.acks.iter().any(|a| a.2) {
+        println!("  WARNING: the editor took keys with [editor] enabled = false");
+    }
+    Ok(ok)
+}
+
+fn bench_emoji(o: &Opts) -> Result<bool, String> {
+    let exe = terminal_exe(o)?;
+    // ASCII only before the idle sample: the emoji are the first non-ASCII
+    // text, so their cost includes the font fallback's first use.
+    let dir = bench_setup("emoji", "bench-shell", &["ascii".into()], "")?;
+    let mut cmds = Commands { dir: dir.clone(), next: 0 };
+    let mut t = Launched::spawn(&exe, &[("APPDATA", &dir)])?;
+    let first_frame = t.first_frame_ms()?;
+    std::thread::sleep(Duration::from_secs(o.settle));
+    let idle = sample(t.pid);
+    let atlas_idle = bench_try(&mut t, &mut cmds, "atlas", "", SKIP_AFTER)?;
+    cmds.send(&format!("emoji {EMOJI_LINES}"))?;
+    bench_sync(&mut t, &mut cmds, "emoji", Duration::from_secs(60))?;
+    let drawn = sample_stable(t.pid, Duration::from_secs(30));
+    let atlas_drawn = bench_try(&mut t, &mut cmds, "atlas", "", SKIP_AFTER)?;
+    let Some(hwnd) = window_of(t.pid) else {
+        let (_, log) = t.finish();
+        print_log(&log);
+        return Err("no visible window found for the terminal".into());
+    };
+    show(hwnd, SW_MINIMIZE);
+    let minimized_ack = t.wait_line("bench op=minimized", Duration::from_secs(10))?;
+    let minimized = sample_stable(t.pid, Duration::from_secs(30));
+    let atlas_minimized = bench_try(&mut t, &mut cmds, "atlas", "", SKIP_AFTER)?;
+    show(hwnd, SW_RESTORE);
+    t.wait_line("bench op=restored ", Duration::from_secs(10))?;
+    let (kids, log) = t.finish();
+
+    let name = exe_name(&exe);
+    println!("mem-bench: emoji, {EMOJI_LINES} lines of emoji after an ASCII-only warm-up (settle {} s)", o.settle);
+    print_header();
+    print_mem(&format!("{name} idle"), idle, "");
+    print_mem(&format!("{name} emoji drawn"), drawn, &format!("   {:+.2} MB", delta_mb(idle, drawn)));
+    print_mem(&format!("{name} minimized"), minimized, &format!("   {:+.2} MB", delta_mb(idle, minimized)));
+    print_children(&kids);
+    print_first_frame(first_frame);
+    print_log(&log);
+    let atlas = |a: &Option<String>| a.as_deref().map(|a| (field(a, "r8").unwrap_or(0), field(a, "rgba").unwrap_or(0)));
+    let mut ok = true;
+    for (label, a) in [("idle", &atlas_idle), ("emoji drawn", &atlas_drawn), ("minimized", &atlas_minimized)] {
+        match atlas(a) {
+            Some((r8, rgba)) => println!("  atlas {label}: R8 {} KiB, RGBA {} KiB", r8 / 1024, rgba / 1024),
+            None => println!("  atlas {label}: skipped"),
+        }
+    }
+    let budget = o.budget.unwrap_or(EMOJI_BUDGET_MB);
+    let added = delta_mb(idle, drawn);
+    let small = added < budget;
+    println!("  emoji private delta {added:+.2} MB, budget {budget:.0} MB: {}", verdict(small));
+    ok &= small;
+    if let (Some((_, idle_rgba)), Some((_, min_rgba))) = (atlas(&atlas_idle), atlas(&atlas_minimized)) {
+        let none = idle_rgba == 0 && min_rgba == 0;
+        println!("  no color atlas at idle or minimized: {}", verdict(none));
+        ok &= none;
+    }
+    if atlas(&atlas_drawn).is_some_and(|(_, rgba)| rgba == 0) {
+        println!("  (no color atlas yet: the emoji are drawn as masks in the R8 atlas until Phase 4, milestone 7)");
+    }
+    if minimized_ack.is_none() {
+        println!("  minimized: not observed (no bench op=minimized line)");
+        ok = false;
+    }
+    Ok(ok)
+}
+
 /// The shell of the scrollback scenario: draws and erases one screen of
 /// corpus text (warming the renderer for the idle sample), waits for
 /// `<dir>/start`, prints
@@ -2136,6 +2614,10 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("mem-bench") => parse(&args[1..]).and_then(|o| match o.scenario {
+            _ if o.conpty == Conpty::Bundled => {
+                println!("mem-bench --conpty bundled: skipped (no bundled ConPTY before Phase 4, milestone 5)");
+                Ok(true)
+            }
             Scenario::Idle => bench_idle(&o),
             Scenario::Scrollback => bench_scrollback(&o),
             Scenario::Tabs => bench_tabs(&o),
@@ -2146,9 +2628,13 @@ fn main() -> ExitCode {
             Scenario::Search => bench_search(&o),
             Scenario::Links => bench_links(&o),
             Scenario::History => bench_history(&o),
+            Scenario::Throughput => bench_throughput(&o),
+            Scenario::Latency => bench_latency(&o),
+            Scenario::Emoji => bench_emoji(&o),
         }),
         Some("emit-corpus") => emit_corpus(&args[1..]).map(|()| true),
         Some("bench-shell") => bench_shell(&args[1..]).map(|()| true),
+        Some("bench-attach") => bench_attach(&args[1..]).map(|()| true),
         Some("icon") => icon::icon().map(|()| true),
         Some("screenshot") => screenshot::screenshot(&args[1..]),
         Some("chrome-check") => chrome::chrome_check(&args[1..]),
@@ -2215,6 +2701,19 @@ mod tests {
             plain.line(&mut want);
             assert_eq!(a.replace(&open, "").replace("\x1b]8;;\x1b\\", ""), want);
         }
+    }
+
+    #[test]
+    fn emoji_lines() {
+        let mut s = String::new();
+        for i in 0..EMOJI_LINES {
+            push_emoji_line(i, &mut s);
+        }
+        assert_eq!(s.matches("\r\n").count(), EMOJI_LINES);
+        // Two symbols with U+FE0F on every line, and every emoji used.
+        assert_eq!(s.matches('\u{fe0f}').count(), 2 * EMOJI_LINES);
+        assert!(EMOJI.iter().chain(&EMOJI_SYMBOLS).all(|e| s.contains(e)));
+        assert!(s.lines().next().unwrap().starts_with("   0 😀 🚀 ✅ 🎉 ❤\u{fe0f} ✔\u{fe0f} ❤ ✔"));
     }
 
     #[test]
