@@ -16,7 +16,9 @@ use crate::dock;
 use crate::editor::{self, Editor, Multiline};
 use crate::highlight::Dialect;
 use crate::history::{self, History};
-use crate::input::{ALT_ENTER, ALT_V, Mods, encode_key, encode_paste, encode_win32, is_modifier, shift_enter_as_alt};
+use crate::input::{
+    ALT_ENTER, ALT_V, Mods, Win32Key, encode_key, encode_paste, encode_win32, is_modifier, shift_enter_as_alt,
+};
 use crate::keymap::{self, Action as KeyAction};
 use crate::kitty;
 use crate::links;
@@ -39,13 +41,14 @@ use brizna_render::{
 };
 use brizna_term::{BlockEvents, Cwd, CwdKind, MouseMode, SelectionKind, Side, Term};
 use brizna_theme::{DARK, LIGHT, Theme};
+use parking_lot::Mutex;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{FILETIME, HWND};
 use windows::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
-use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, MAPVK_VK_TO_VSC, MapVirtualKeyW};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
@@ -123,6 +126,9 @@ enum BenchOp {
     Palette,
     PaletteClose,
     Hover,
+    Ping,
+    Key,
+    Atlas,
 }
 
 impl BenchOp {
@@ -162,6 +168,9 @@ impl BenchOp {
             "palette" => Self::Palette,
             "palette-close" => Self::PaletteClose,
             "hover" => Self::Hover,
+            "ping" => Self::Ping,
+            "key" => Self::Key,
+            "atlas" => Self::Atlas,
             _ => return None,
         })
     }
@@ -197,8 +206,27 @@ impl BenchOp {
             Self::Palette => "palette",
             Self::PaletteClose => "palette-close",
             Self::Hover => "hover",
+            Self::Ping => "ping",
+            Self::Key => "key",
+            Self::Atlas => "atlas",
         }
     }
+}
+
+/// A `bench:key` waiting for the frame that shows it.
+#[derive(Clone, Copy, Debug)]
+struct BenchKey {
+    /// When the op typed it.
+    at: Instant,
+    /// The window's frame count then.
+    frames: u64,
+    /// Typed into the editor (shown by the next frame), or sent to the
+    /// shell (shown once its echo moves the cursor).
+    editor: bool,
+    /// The focused pane's cursor when it was sent, and as the last frame
+    /// drew it.
+    cursor: Option<(usize, usize)>,
+    drawn: Option<(usize, usize)>,
 }
 
 /// What a bench op opened, so `bench:close` closes the newest one: the tab
@@ -207,6 +235,43 @@ impl BenchOp {
 enum Opened {
     Tab(PaneId),
     Pane(PaneId),
+}
+
+/// The bytes a key sends to the shell for `bench:key`: `c` (an ASCII
+/// letter or digit) or, with `backspace`, Backspace; its press and release
+/// in win32-input-mode, else what `encode_key` sends for it.
+fn bench_key_bytes(c: char, backspace: bool, win32: bool, out: &mut Vec<u8>) {
+    if !win32 {
+        match backspace {
+            true => out.push(0x7f),
+            false => out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+        }
+        return;
+    }
+    let (vk, uc) = if backspace { (0x08, 0x08) } else { (c.to_ascii_uppercase() as u16, c as u16) };
+    let sc = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) } as u16;
+    for down in [true, false] {
+        encode_win32(Win32Key { vk, sc, uc: if down { uc } else { 0 }, down, cs: 0 }, out);
+    }
+}
+
+/// `BRIZNA_BENCH` only: acks the pending `bench:key` once a presented
+/// frame shows it: the next one for the editor; for the shell, the first
+/// that drew the cursor moved by its echo. Acked with the time since the
+/// key and the presents in between (0: the next frame showed it).
+fn ack_bench_key(win: &mut WindowState) {
+    let Some(k) = win.bench_key else { return };
+    if !k.editor && k.drawn == k.cursor {
+        return;
+    }
+    win.bench_key = None;
+    eprintln!(
+        "bench op=key window={} us={} presents={} editor={}",
+        win.num,
+        k.at.elapsed().as_micros(),
+        win.frames - k.frames - 1,
+        u8::from(k.editor)
+    );
 }
 
 /// Everything one window owns.
@@ -244,8 +309,11 @@ struct WindowState {
     /// `BRIZNA_BENCH` only: what bench ops opened in this window, newest
     /// last.
     bench_opened: Vec<Opened>,
-    /// `BRIZNA_BENCH` only: ops waiting for the frame or tick to end.
-    bench_ops: Vec<(BenchOp, String)>,
+    /// `BRIZNA_BENCH` only: ops waiting for the frame or tick to end, with
+    /// when the reader parsed their title.
+    bench_ops: Vec<(BenchOp, String, Option<Instant>)>,
+    /// `BRIZNA_BENCH` only: the `bench:key` not shown yet.
+    bench_key: Option<BenchKey>,
     scale: f64,
     visibility: Visibility,
     /// DWM cloaks the window (another virtual desktop); the last state the
@@ -554,6 +622,8 @@ fn thread_cpu() -> u64 {
 /// of an undrawn one.
 struct Outbox {
     title: Option<String>,
+    /// `BRIZNA_BENCH` only: when the reader parsed the title.
+    title_at: Option<Instant>,
     stats: Option<(usize, usize, usize)>,
     clip: Option<String>,
     /// The last part of a new working directory (the title until the shell
@@ -574,14 +644,15 @@ fn cwd_name(cwd: &Cwd) -> String {
 }
 
 impl Outbox {
-    fn take(term: &mut Term, bench: bool) -> Self {
+    fn take(term: &mut Term, bench: bool, title_at: Option<&Mutex<Option<Instant>>>) -> Self {
         let title = term.take_title();
+        let title_at = title_at.and_then(|at| at.lock().take());
         // A title arrives after all output before it has been parsed, so
         // `mem-bench` uses `bench:*` titles as sync points.
         let stats = (bench && title.as_deref().is_some_and(|t| t.starts_with("bench:")))
             .then(|| (term.cols(), term.scrollback_len(), term.scrollback_heap_bytes()));
         let cwd = term.take_block_event().contains(BlockEvents::CWD).then(|| term.cwd().map(cwd_name)).flatten();
-        Self { title, stats, clip: term.take_clipboard_write(), cwd }
+        Self { title, title_at, stats, clip: term.take_clipboard_write(), cwd }
     }
 
     /// Applies what came from pane `p` of tab `t` of `win`. Returns whether
@@ -611,7 +682,7 @@ impl Outbox {
             eprintln!("bench title={title} cols={cols} scrollback_lines={lines} scrollback_heap_bytes={bytes}");
             if let Some(op) = BenchOp::parse(&title) {
                 let args = title.split_once(' ').map_or("", |(_, a)| a);
-                win.bench_ops.push((op, args.to_string()));
+                win.bench_ops.push((op, args.to_string(), self.title_at));
             }
         }
         let tab = &mut win.tabs[t];
@@ -1190,6 +1261,7 @@ impl App {
             cursor: CursorIcon::Default,
             bench_opened: Vec::new(),
             bench_ops: Vec::new(),
+            bench_key: None,
             scale,
             // The first frame is drawn below either way, so the window
             // shows.
@@ -1415,7 +1487,10 @@ impl App {
                     link_pane = Some(pane.id);
                 }
                 term.clear_damage();
-                Outbox::take(&mut term, self.bench)
+                if focused && let Some(k) = win.bench_key.as_mut() {
+                    k.drawn = term.cursor();
+                }
+                Outbox::take(&mut term, self.bench, pane.session.title_at.as_deref())
             };
             outbox.apply(win, t, p);
         }
@@ -1567,6 +1642,7 @@ impl App {
         let mut lost = false;
         match gpu.render(&mut win.surface, &win.scene, frames) {
             Ok(Presented::Shown) => {
+                ack_bench_key(win);
                 if let Some((at, h)) = win.restored.take() {
                     eprintln!(
                         "bench op=restored window={} frame_ms={} hidden_ms={} frames_hidden={} ticks={} ui_cpu_ms={}",
@@ -1646,7 +1722,8 @@ impl App {
     /// second per pane under output, none when idle.
     fn background_tick(&mut self, w: usize, t: usize, p: usize) {
         let win = &mut self.windows[w];
-        let outbox = Outbox::take(&mut win.tabs[t].panes[p].session.term.lock(), self.bench);
+        let session = &win.tabs[t].panes[p].session;
+        let outbox = Outbox::take(&mut session.term.lock(), self.bench, session.title_at.as_deref());
         // A hidden tab's new title shows in the bar.
         if outbox.apply(win, t, p) {
             win.redraw();
@@ -2726,10 +2803,10 @@ impl App {
             let id = self.windows[i].id;
             // Taken and put back, so the buffer is reused.
             let mut ops = std::mem::take(&mut self.windows[i].bench_ops);
-            for (op, args) in ops.drain(..) {
+            for (op, args, at) in ops.drain(..) {
                 // An op may close a window and move the others.
                 let Some(w) = self.window_index(id) else { break };
-                self.bench_op(w, op, &args);
+                self.bench_op(w, op, &args, at);
             }
             if let Some(w) = self.window_index(id) {
                 self.windows[w].bench_ops = ops;
@@ -2748,8 +2825,24 @@ impl App {
     /// panes=<n>` (`tab-new`, `split`, `close` and the window ops by the
     /// code that does them). Dropping a `Session` closes its pseudoconsole
     /// after unregistering the exit wait, so it never sends `ChildExited`.
-    fn bench_op(&mut self, w: usize, op: BenchOp, args: &str) {
+    fn bench_op(&mut self, w: usize, op: BenchOp, args: &str, title_at: Option<Instant>) {
         match op {
+            // Run after the frame (or tick) that took the title: acked with
+            // the time since the reader parsed it.
+            BenchOp::Ping => {
+                let us = title_at.map_or(0, |at| at.elapsed().as_micros());
+                eprintln!("bench op=ping window={} us={us}", self.windows[w].num);
+                return;
+            }
+            BenchOp::Key => {
+                self.bench_key(w, args.trim());
+                return;
+            }
+            BenchOp::Atlas => {
+                let a = self.gpu.as_ref().map(Renderer::atlas_bytes).unwrap_or_default();
+                eprintln!("bench op=atlas r8={} rgba={}", a.r8, a.rgba);
+                return;
+            }
             BenchOp::TabNew => {
                 if let Some(id) = self.open_tab(w) {
                     self.windows[w].bench_opened.push(Opened::Tab(id));
@@ -3035,6 +3128,36 @@ impl App {
         }
         let active = self.windows.get(w).map_or(0, |win| win.active);
         eprintln!("bench op={} panes={} active={active}", op.name(), self.pane_count());
+    }
+
+    /// `bench:key <c>` (`BS` for Backspace): typed into the focused pane's
+    /// editor as `bench:editor-type` does or, with no editor active, sent
+    /// to the shell as the key would be. Acked by the frame that shows it
+    /// (`ack_bench_key`); a key not shown yet is forgotten.
+    fn bench_key(&mut self, w: usize, arg: &str) {
+        let backspace = arg == "BS";
+        let c = arg.chars().next().unwrap_or('a');
+        let editor = self
+            .editor_target(w)
+            .map(|(pane, ..)| match backspace {
+                true => pane.editor.backspace(false),
+                false => pane.editor.type_text(arg),
+            })
+            .is_some();
+        let win = &mut self.windows[w];
+        let mut cursor = None;
+        if !editor {
+            let pane = win.pane();
+            let term = pane.session.term.lock();
+            cursor = term.cursor();
+            let win32 = term.modes().win32_input;
+            drop(term);
+            let mut buf = Vec::new();
+            bench_key_bytes(c, backspace, win32, &mut buf);
+            pane.session.write(buf);
+        }
+        win.bench_key = Some(BenchKey { at: Instant::now(), frames: win.frames, editor, cursor, drawn: cursor });
+        win.window.request_redraw();
     }
 
     /// `editor_target` on this app's windows.
@@ -4583,5 +4706,30 @@ pub fn run(start: Instant) -> Result<(), String> {
     match app.error.take() {
         Some(e) => Err(e),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bench_key_bytes_encode_a_press_and_release() {
+        let mut out = Vec::new();
+        bench_key_bytes('a', false, false, &mut out);
+        bench_key_bytes('a', true, false, &mut out);
+        assert_eq!(out, b"a\x7f");
+        // The scan code depends on the layout.
+        out.clear();
+        bench_key_bytes('a', false, true, &mut out);
+        let s = String::from_utf8(out.clone()).unwrap();
+        let events: Vec<&str> = s.split_inclusive('_').collect();
+        assert_eq!(events.len(), 2, "{s:?}");
+        assert!(events[0].starts_with("\x1b[65;") && events[0].ends_with(";97;1;0;1_"), "{s:?}");
+        assert!(events[1].starts_with("\x1b[65;") && events[1].ends_with(";0;0;0;1_"), "{s:?}");
+        out.clear();
+        bench_key_bytes('a', true, true, &mut out);
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.starts_with("\x1b[8;") && s.contains(";8;1;0;1_"), "{s:?}");
     }
 }

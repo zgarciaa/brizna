@@ -11,12 +11,13 @@ use crate::tabs::PaneId;
 use brizna_config::Config;
 use brizna_pty::{Pty, PtyConfig};
 use brizna_term::Term;
-use parking_lot::FairMutex;
+use parking_lot::{FairMutex, Mutex};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::time::Instant;
 use winit::event_loop::EventLoopProxy;
 
 const THREAD_STACK: usize = 256 * 1024;
@@ -27,6 +28,10 @@ pub struct Session {
     pub wakeup_pending: Arc<AtomicBool>,
     /// What the shell is, from its program's file stem.
     pub kind: ShellKind,
+    /// `BRIZNA_BENCH` only: when the reader thread parsed the title that
+    /// waits in the `Term` (`bench:ping` answers from it), cleared by
+    /// whoever takes the title, under the `Term`'s lock.
+    pub title_at: Option<Arc<Mutex<Option<Instant>>>>,
     tx: mpsc::Sender<Vec<u8>>,
     pty: Pty,
 }
@@ -73,6 +78,7 @@ impl Session {
 
         let term = Arc::new(FairMutex::new(Term::new(cols, rows, cfg.scrollback.lines)));
         let wakeup_pending = Arc::new(AtomicBool::new(false));
+        let title_at = std::env::var_os("BRIZNA_BENCH").map(|_| Arc::new(Mutex::new(None)));
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
 
         std::thread::Builder::new().name("pty-writer".into()).stack_size(THREAD_STACK).spawn(move || {
@@ -88,6 +94,7 @@ impl Session {
             let wake = wakeup_pending.clone();
             let tx = tx.clone();
             let proxy = proxy.clone();
+            let title_at = title_at.clone();
             std::thread::Builder::new().name("pty-reader".into()).stack_size(THREAD_STACK).spawn(move || {
                 let mut buf = vec![0u8; READ_BUF];
                 let mut replies = Vec::new();
@@ -100,6 +107,11 @@ impl Session {
                         let mut t = term.lock();
                         t.advance(&buf[..n]);
                         t.take_responses(&mut replies);
+                        if let Some(at) = &title_at
+                            && t.has_title()
+                        {
+                            at.lock().get_or_insert_with(Instant::now);
+                        }
                     }
                     if !replies.is_empty() {
                         let _ = tx.send(std::mem::take(&mut replies));
@@ -115,7 +127,7 @@ impl Session {
             let _ = proxy.send_event(UserEvent::ChildExited(id, code));
         })?;
 
-        Ok((Self { term, wakeup_pending, kind, tx, pty }, program))
+        Ok((Self { term, wakeup_pending, kind, title_at, tx, pty }, program))
     }
 
     pub fn write(&self, bytes: Vec<u8>) {
