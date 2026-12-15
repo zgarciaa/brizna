@@ -25,14 +25,20 @@ cargo xtask mem-bench --scenario blocks                # per OSC 133 block, retu
 cargo xtask mem-bench --scenario search                # search and palette, open / closed
 cargo xtask mem-bench --scenario links                 # 100k lines with OSC 8 links
 cargo xtask mem-bench --scenario history               # 10k history entries loaded
+cargo xtask mem-bench --scenario throughput            # 100 MiB flood, pings, frames
+cargo xtask mem-bench --scenario latency               # key to present at a pwsh prompt
+cargo xtask mem-bench --scenario emoji                 # emoji drawn, glyph atlases
+cargo xtask mem-bench --conpty bundled                 # skipped until Phase 4, milestone 5
 ```
 
 The `blocks`, `search` and `links` scenarios (Phase 3) also use
 `bench-shell`. `blocks` prints 10k command blocks without and then with
-OSC 133 / OSC 7 marks (same text, same seed) and reports the per-block
-cost as the difference at full scrollback (< 64 B), plus `bench:blocks`
-(the `BlockList`'s own heap: ~52.7 B per block at 10k). The private delta
-moves by ±10 B between runs; `bench:blocks` is the stable number.
+OSC 133 / OSC 7 marks (same text, same seed), in three rounds that
+alternate which run goes first. The < 64 B budget is checked on
+`bench:blocks` (the `BlockList`'s own heap: ~52.7 B per block at 10k,
+exact); the private delta at full scrollback (median of the rounds) is a
+leak check that fails only above 128 B, since heap noise moves it by
+±30 B per block.
 `search` prints 100k corpus lines and runs `bench:search <text>`,
 `bench:search-next`, `bench:search-close`, then `bench:palette <filter>`
 and `bench:palette-close`; it checks memory while open and after closing,
@@ -50,6 +56,22 @@ the editor's suggestion over it with a match and with none
 (`bench:history suggest <text>`: < 1 ms each), then minimizes the window
 and checks that it was dropped. Design: `docs/phase-3/m08-history.md`,
 `docs/phase-3/m12-suggestions.md`.
+
+Phase 4 (`docs/phase-4/m02-measurement.md`): `throughput` has
+`bench-shell flood 100` write 100 MiB of corpus with a `bench:ping` title
+in the stream every 250 ms; `bench:ping` acks with the µs from the reader
+parsing the title to the end of the frame that took it. Passes with no
+frame > 50 ms, every ping within 17 ms, memory within 1 MB of idle after
+`clear`; MB/s is reported. `latency` runs a real pwsh (`-NoProfile`, the
+shell integration on): `xtask bench-attach` attaches to pwsh's console and
+sets the titles, so the keys stay pwsh's. `bench:key <c>` / `bench:key BS`
+types into the editor (or, with it off, sends the key to the shell) and
+acks with `us=` and `presents=` once a present shows it (for the shell:
+the cursor moved by the echo). Passes with p99 shown by the next present
+within 17 ms; the second launch, editor off, is unbudgeted. `emoji` warms
+up with ASCII, prints 200 lines of emoji and reads `bench:atlas` (bytes of
+the R8 and RGBA atlases) at idle, drawn and minimized: < 2 MB over idle,
+no RGBA atlas at idle or minimized.
 
 The `tabs`, `minimized` and `windows` scenarios use `xtask bench-shell` as the shell
 (config under `target\mem-bench\<scenario>`) and drive it through command
