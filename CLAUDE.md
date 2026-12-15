@@ -35,6 +35,7 @@ milestones it cites, not the whole phase.
 | `crates/render` | `brizna-render` | `Renderer` trait, D3D11 backend (shared `Gpu`, per-window `Surface`, font sets per scale), `Scene`, glyph atlas, HLSL (`fxc` in `build.rs`) |
 | `crates/theme` | `brizna-theme` | color tokens, dark and light themes, 256-color palette |
 | `crates/config` | `brizna-config` | TOML config at `%APPDATA%\brizna\config.toml` |
+| `crates/trace` | `brizna-trace` | Tracy macros (`span!`, `frame_mark!`, `plot!`), nothing without the `profile` feature; the only crate that names `tracy-client` |
 | `xtask` | `xtask` | `mem-bench` and other dev tasks |
 | `assets/fonts` | | embedded Hack TTFs (MIT/Bitstream, see `LICENSE-Hack.md`) |
 | `assets/shell` | | shell integration scripts (pwsh, bash, zsh, the WSL wrapper), embedded; LF line ends |
@@ -67,6 +68,8 @@ cargo fmt --all                 # rustfmt.toml: max_width 120 (CI checks it)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo deny check                # licenses, bans (no async runtime), advisories
 cargo build --release --features alloc-count   # logs frames that allocate on the UI thread
+cargo xtask profile             # Tracy build (profile `profiling`, feature `profile`), run it; Tracy 0.15.0
+cargo xtask profile --check     # the release brizna.exe and its PDB hold no Tracy symbol or string
 cargo xtask screenshot          # captures of the theme sample in both themes (target\screenshots)
 cargo xtask screenshot --sample glyphs [--line-height 1.5]   # box drawing, blocks, Powerline, underlines
 cargo xtask screenshot --sample ui   # rounded rects, segments, UI text, the pane scissor

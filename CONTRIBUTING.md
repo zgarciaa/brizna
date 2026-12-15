@@ -70,6 +70,21 @@ And, depending on the change:
 - **A new dependency:** open an issue first. Dependencies are added only
   after discussion, and `cargo deny` enforces licenses and bans.
 
+## Profiling
+
+`cargo xtask profile` builds brizna with the `profiling` profile (release
+with line tables) and the `profile` feature, and runs it; connect the
+[Tracy](https://github.com/wolfpld/tracy) profiler to it. The profiler's
+version must match the Tracy client in `Cargo.lock`'s `tracy-client-sys`:
+**Tracy 0.15.0** for `tracy-client-sys` 0.31. Nothing is collected until the
+profiler connects, and the client listens on localhost only.
+
+The spans, frame marks and plots come from the `brizna-trace` macros
+(`span!`, `frame_mark!`, `plot!`), which expand to nothing without the
+feature: call sites need no `cfg`, and `cargo xtask profile --check` makes
+sure no Tracy symbol or string reaches a release build. Keep spans few and
+coarse (a frame, a lock, a read), never one per cell or per byte.
+
 ## Rules the code follows
 
 - No allocations per frame in steady state.
