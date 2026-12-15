@@ -15,6 +15,7 @@ brizna-pty = { path = "crates/pty" }
 brizna-term = { path = "crates/term" }
 brizna-render = { path = "crates/render" }
 brizna-theme = { path = "crates/theme" }
+brizna-trace = { path = "crates/trace" }
 
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 windows = "0.101"
@@ -28,6 +29,9 @@ unicode-width = { version = "0.2", default-features = false }
 parking_lot = "0.13"
 serde = { version = "1", features = ["derive"] }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+# Behind brizna-trace's `profile` feature only: no listening on the network,
+# nothing collected until a profiler connects.
+tracy-client = { version = "0.19", default-features = false, features = ["enable", "ondemand", "only-localhost"] }
 
 [profile.release]
 opt-level = 3
