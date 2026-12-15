@@ -133,10 +133,14 @@ impl Seg {
 
 /// Compressed content of a cold page.
 struct Cold {
-    /// The live segment headers (8 bytes each, little endian, from the
-    /// page's `first`), then the runs: per segment, `(len, attr)` varint
-    /// pairs covering its cells (see `compress`).
+    /// The segment headers live when it was compressed (8 bytes each,
+    /// little endian, from `first`), then the runs: per segment,
+    /// `(len, attr)` varint pairs covering its cells (see `compress`).
     meta: Box<[u8]>,
+    /// The page's `first` when it was compressed: rows are evicted from a
+    /// cold page by moving the page's `first` past whole segments, without
+    /// touching the encoding.
+    first: usize,
     /// Chars of every cell in order (a space for empty cells, the whole
     /// cluster for grapheme cells; nothing for spacers).
     text: Box<str>,
@@ -217,7 +221,7 @@ impl Page {
     fn seg(&self, i: usize) -> Seg {
         match &self.cold {
             None => Seg::unpack(self.buf[PAGE_WORDS - 1 - i]),
-            Some(c) => c.seg(i - self.first),
+            Some(c) => c.seg(i - c.first),
         }
     }
 
@@ -225,7 +229,7 @@ impl Page {
     fn set_seg(&mut self, i: usize, s: Seg) {
         match &mut self.cold {
             None => self.buf[PAGE_WORDS - 1 - i] = s.pack(),
-            Some(c) => c.set_seg(i - self.first, s),
+            Some(c) => c.set_seg(i - c.first, s),
         }
     }
 
@@ -388,7 +392,7 @@ fn compress(p: &mut Page, meta: &mut Vec<u8>, text: &mut String) -> Option<Box<[
             return None;
         }
     }
-    p.cold = Some(Cold { meta: meta.as_slice().into(), text: text.as_str().into(), wide });
+    p.cold = Some(Cold { meta: meta.as_slice().into(), first: p.first, text: text.as_str().into(), wide });
     p.styles.shrink_to_fit();
     p.links.shrink_to_fit();
     p.clusters = String::new();
@@ -398,7 +402,9 @@ fn compress(p: &mut Page, meta: &mut Vec<u8>, text: &mut String) -> Option<Box<[
 
 /// Decodes cold page `src` into `out`, a hot page with a buffer, which
 /// becomes an identical hot copy (same segments at the same positions).
-/// Reuses `out`'s tables, so it does not allocate once they have grown.
+/// The segments evicted since it was compressed are decoded too, and stay
+/// dead before `first`, as in a hot page. Reuses `out`'s tables, so it
+/// does not allocate once they have grown.
 fn decode(src: &Page, out: &mut Page) {
     let c = src.cold.as_ref().expect("a cold page");
     debug_assert_eq!(out.buf.len(), PAGE_WORDS);
@@ -416,12 +422,12 @@ fn decode(src: &Page, out: &mut Page) {
     out.clusters.clear();
     out.cluster_ends.clear();
     out.cluster_ends.push(0);
-    let live = src.segs - src.first;
-    let mut runs = Varints { bytes: &c.meta[live * 8..], pos: 0 };
+    let stored = src.segs - c.first;
+    let mut runs = Varints { bytes: &c.meta[stored * 8..], pos: 0 };
     let mut chars = c.text.chars();
-    for k in 0..live {
+    for k in 0..stored {
         let s = c.seg(k);
-        out.set_seg(src.first + k, s);
+        out.set_seg(c.first + k, s);
         let (mut pos, end) = (s.start as usize, s.start as usize + s.len as usize);
         while pos < end {
             let n = runs.next() as usize;
@@ -457,13 +463,13 @@ fn decode(src: &Page, out: &mut Page) {
     }
 }
 
-/// The runs and the text of cold page content `c` (live segments
-/// `first..segs`) from segment `si` on: the earlier segments' runs and
-/// chars are skipped.
-fn cold_cursor(c: &Cold, first: usize, si: usize, segs: usize) -> (Varints<'_>, &str) {
-    let mut runs = Varints { bytes: &c.meta[(segs - first) * 8..], pos: 0 };
+/// The runs and the text of cold page content `c` (of a page with `segs`
+/// segments) from segment `si` on: the earlier segments' runs and chars
+/// are skipped.
+fn cold_cursor(c: &Cold, si: usize, segs: usize) -> (Varints<'_>, &str) {
+    let mut runs = Varints { bytes: &c.meta[(segs - c.first) * 8..], pos: 0 };
     let mut chars = c.text.chars();
-    for k in 0..si - first {
+    for k in 0..si - c.first {
         let len = c.seg(k).len as usize;
         let mut cells = 0;
         while cells < len {
@@ -857,9 +863,20 @@ impl Scrollback {
     }
 
     fn evict_oldest_row(&mut self) {
-        if self.pages.is_empty() {
+        let Some(p) = self.pages.front_mut() else { return };
+        if p.is_cold() && p.seg(p.first).rows == 1 {
+            // A whole segment goes: the encoding stays as it is.
+            p.first += 1;
+            p.rows -= 1;
+            self.rows -= 1;
+            let (seq, done) = (p.seq, p.first == p.segs);
+            self.forget_cached(seq);
+            if done && let Some(page) = self.pages.pop_front() {
+                self.recycle(page);
+            }
             return;
         }
+        // Dropping a row of a longer line changes the segment's cells.
         self.thaw(0);
         let cols = self.cols;
         let Some(p) = self.pages.front_mut() else { return };
@@ -1407,7 +1424,7 @@ impl Scrollback {
                     }
                 }
                 Some(c) => {
-                    let (runs, text) = cold.get_or_insert_with(|| cold_cursor(c, p.first, si, p.segs));
+                    let (runs, text) = cold.get_or_insert_with(|| cold_cursor(c, si, p.segs));
                     let mut chars = text.chars();
                     let mut cells = 0;
                     while cells < s.len as usize {
@@ -2129,7 +2146,7 @@ mod tests {
     }
 
     #[test]
-    fn eviction_thaws_only_the_oldest_page() {
+    fn eviction_drops_whole_segments_of_cold_pages_without_thawing() {
         let src = Src::new();
         let mut sb = Scrollback::new(1000, 100);
         sb.hot_rows = 200;
@@ -2140,11 +2157,32 @@ mod tests {
         for k in (0..1000).step_by(37) {
             assert_eq!(text(&mut sb, k), format!("{:0>100}", 4000 + k), "row {k}");
         }
-        // The oldest page is draining (hot), then cold pages, then about
-        // `hot_rows` worth of hot pages.
-        assert!(sb.pages[0].draining() && !sb.pages[0].is_cold());
-        let hot: usize = sb.pages.iter().skip(1).filter(|p| !p.is_cold()).map(|p| p.rows).sum();
+        // The oldest page is draining and still cold, then cold pages, then
+        // about `hot_rows` worth of hot pages.
+        assert!(sb.pages[0].draining() && sb.pages[0].is_cold());
+        let hot: usize = sb.pages.iter().filter(|p| !p.is_cold()).map(|p| p.rows).sum();
         assert!((200..200 + 81 * 2).contains(&hot), "{hot} hot rows");
+        // Reading the draining page, then evicting from it again, reads
+        // the new oldest row (its decoded copy was dropped).
+        assert_eq!(text(&mut sb, 0), format!("{:0>100}", 4000));
+        sb.push(&row("next", 100), false, src.t());
+        assert_eq!(text(&mut sb, 0), format!("{:0>100}", 4001));
+        assert!(sb.pages[0].is_cold());
+    }
+
+    #[test]
+    fn evicting_a_row_of_a_longer_line_thaws_only_the_oldest_page() {
+        let src = Src::new();
+        let mut sb = Scrollback::new(1000, 100);
+        sb.hot_rows = 200;
+        // Each line takes two rows.
+        for i in 0..5000 {
+            sb.push(&row(&format!("{i:0>150}"), 150), false, src.t());
+        }
+        assert_eq!(sb.len(), 1000);
+        assert_eq!(text(&mut sb, 0), format!("{:0>150}", 4500)[..100]);
+        assert!(sb.pages[0].draining() && !sb.pages[0].is_cold());
+        assert!(sb.pages.iter().skip(1).take(3).all(|p| p.is_cold()));
     }
 
     #[test]
