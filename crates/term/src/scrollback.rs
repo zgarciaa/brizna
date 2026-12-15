@@ -324,6 +324,35 @@ fn encode(cells: &[Cell], t: Tables<'_>, meta: &mut Vec<u8>, text: &mut String) 
     let mut i = 0;
     while i < cells.len() {
         let c = cells[i];
+        if c.flags() == 0 {
+            // The common case: a stretch of plain cells sharing the style
+            // and the link, taken in one pass.
+            let (bits, start) = (c.attr_bits(), i);
+            while let Some(&c) = cells.get(i).filter(|c| c.attr_bits() == bits) {
+                match c.codepoint() {
+                    0 => text.push(' '),
+                    // Would come back as an empty cell.
+                    0x20 => return false,
+                    cp @ 0x21..0x80 => text.push(cp as u8 as char),
+                    cp => match char::from_u32(cp) {
+                        Some(ch) => text.push(ch),
+                        None => return false,
+                    },
+                }
+                i += 1;
+            }
+            let (a, n) = (attr(c), (i - start) as u64);
+            match &mut run {
+                Some((ra, rn)) if *ra == a => *rn += n,
+                _ => {
+                    if let Some((ra, rn)) = run.replace((a, n)) {
+                        put_varint(meta, rn);
+                        put_varint(meta, ra);
+                    }
+                }
+            }
+            continue;
+        }
         if c.is_spacer() {
             return false;
         }

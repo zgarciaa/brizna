@@ -114,6 +114,13 @@ impl Cell {
         self.flags() & GRAPHEME != 0
     }
 
+    /// Flags, style and link: equal for two cells that differ only in their
+    /// char (a whole run of text at once).
+    #[inline]
+    pub(crate) const fn attr_bits(self) -> u64 {
+        self.0 >> FLAG_SHIFT
+    }
+
     #[inline]
     pub const fn raw(self) -> u64 {
         self.0
