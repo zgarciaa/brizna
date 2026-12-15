@@ -1397,16 +1397,25 @@ impl App {
         }
     }
 
+    /// A frame of window `w`: its work (the panes' rows, the scene, the
+    /// draw calls), then the present, which waits for the display.
     fn draw(&mut self, w: usize) {
         #[cfg(feature = "alloc-count")]
         let start = crate::alloc_count::frame_start();
-        self.draw_frame(w);
+        self.build_frame(w);
+        if let Some(drawn) = self.draw_scene(w) {
+            self.present_frame(w, drawn);
+        }
         #[cfg(feature = "alloc-count")]
         crate::alloc_count::frame_end(start);
     }
 
-    fn draw_frame(&mut self, w: usize) {
-        let Some(gpu) = self.gpu.as_mut() else { return };
+    /// Copies window `w`'s panes out of their terminals and builds its
+    /// scene.
+    fn build_frame(&mut self, w: usize) {
+        if self.gpu.is_none() {
+            return;
+        }
         let win = &mut self.windows[w];
         let t = win.active;
         let now = Instant::now();
@@ -1638,9 +1647,22 @@ impl App {
         if self.bench {
             self.frame_max_us = self.frame_max_us.max(now.elapsed().as_micros() as u64);
         }
-        let frames = win.tabs[t].panes.iter().map(|p| &p.frame);
+    }
+
+    /// Draws window `w`'s scene into its back buffer; `None` without a GPU.
+    fn draw_scene(&mut self, w: usize) -> Option<Result<(), RenderError>> {
+        let gpu = self.gpu.as_mut()?;
+        let win = &mut self.windows[w];
+        let frames = win.tabs[win.active].panes.iter().map(|p| &p.frame);
+        Some(gpu.draw(&mut win.surface, &win.scene, frames))
+    }
+
+    /// Presents what `draw_scene` drew in window `w`, or handles its error.
+    fn present_frame(&mut self, w: usize, drawn: Result<(), RenderError>) {
+        let Some(gpu) = self.gpu.as_mut() else { return };
+        let win = &mut self.windows[w];
         let mut lost = false;
-        match gpu.render(&mut win.surface, &win.scene, frames) {
+        match drawn.and_then(|()| gpu.present(&mut win.surface)) {
             Ok(Presented::Shown) => {
                 ack_bench_key(win);
                 if let Some((at, h)) = win.restored.take() {
