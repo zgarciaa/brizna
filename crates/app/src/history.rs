@@ -316,6 +316,7 @@ impl History {
     /// one too (tried again after the next unload).
     pub fn load(&mut self) -> &Entries {
         if self.entries.is_none() {
+            brizna_trace::span!("history load");
             let t0 = Instant::now();
             let data = match self.path.as_deref().map(std::fs::read) {
                 Some(Ok(d)) => d,

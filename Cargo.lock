@@ -75,6 +75,7 @@ dependencies = [
  "brizna-render",
  "brizna-term",
  "brizna-theme",
+ "brizna-trace",
  "parking_lot",
  "windows",
  "winit",

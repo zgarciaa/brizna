@@ -12,6 +12,9 @@ path = "src/main.rs"
 [features]
 # Logs every frame that allocates on the UI thread (steady state must be 0).
 alloc-count = []
+# Tracy spans, frames and plots, here and in the crates below (brizna-trace);
+# built with `cargo xtask profile`.
+profile = ["brizna-trace/profile", "brizna-term/profile", "brizna-render/profile"]
 
 [dependencies]
 brizna-config.workspace = true
@@ -19,6 +22,7 @@ brizna-pty.workspace = true
 brizna-term.workspace = true
 brizna-render.workspace = true
 brizna-theme.workspace = true
+brizna-trace.workspace = true
 winit.workspace = true
 parking_lot.workspace = true
 

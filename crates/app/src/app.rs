@@ -1398,14 +1398,20 @@ impl App {
     }
 
     /// A frame of window `w`: its work (the panes' rows, the scene, the
-    /// draw calls), then the present, which waits for the display.
+    /// draw calls), then the present, which waits for the display and so
+    /// stays out of the frame's span.
     fn draw(&mut self, w: usize) {
         #[cfg(feature = "alloc-count")]
         let start = crate::alloc_count::frame_start();
-        self.build_frame(w);
-        if let Some(drawn) = self.draw_scene(w) {
+        let drawn = {
+            brizna_trace::span!("frame");
+            self.build_frame(w);
+            self.draw_scene(w)
+        };
+        if let Some(drawn) = drawn {
             self.present_frame(w, drawn);
         }
+        brizna_trace::frame_mark!();
         #[cfg(feature = "alloc-count")]
         crate::alloc_count::frame_end(start);
     }
@@ -1442,7 +1448,13 @@ impl App {
                 suggestion: suggestion.flatten(),
             };
             let outbox = {
-                let mut term = pane.session.term.lock();
+                let mut term = {
+                    brizna_trace::span!("term lock wait");
+                    pane.session.term.lock()
+                };
+                // Under the lock only, so it never overlaps the reader's
+                // parse.
+                brizna_trace::span!("pane rows");
                 pane.mouse_mode = term.modes().mouse;
                 let scroll =
                     ScrollInfo { offset: term.display_offset(), len: term.scroll_range(), alt: term.is_alt_screen() };
@@ -1534,6 +1546,7 @@ impl App {
         win.set_cursor_icon(icon, self.bench);
         self.frames += 1;
         win.frames += 1;
+        brizna_trace::span!("scene");
         let theme = self.theme;
         win.scene.reset(win.pane().frame.default_bg, theme.text_contrast, win.font);
         let layout = win.chrome.layout.get();
@@ -1984,6 +1997,7 @@ impl App {
     /// window size only apply on the next start, so they keep their running
     /// values (new windows and tabs take those too).
     fn apply_config(&mut self, mut new: Config) {
+        brizna_trace::span!("config reload");
         let old = &self.cfg;
         let mut restart = Vec::new();
         if new.gpu != old.gpu {
@@ -2755,6 +2769,7 @@ impl App {
             let mut redraw = false;
             for pane in &mut win.tabs[t].panes {
                 let Some(bar) = pane.search.as_deref_mut().filter(|b| b.busy) else { continue };
+                brizna_trace::span!("search tick");
                 let mut term = pane.session.term.lock();
                 let step = term.search_step(SEARCH_CHUNK);
                 let total = term.search_status().map_or(0, |s| s.total);
