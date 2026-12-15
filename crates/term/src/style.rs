@@ -5,7 +5,8 @@
 //! the owner marks every id still referenced and calls `sweep`, which frees
 //! the rest for reuse. Writing a cell never touches a refcount.
 
-use std::collections::HashMap;
+use crate::hash::FastMap;
+use std::hash::{Hash, Hasher};
 
 pub type StyleId = u16;
 
@@ -53,7 +54,7 @@ impl Attrs {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Style {
     pub fg: Color,
     pub bg: Color,
@@ -65,6 +66,28 @@ impl Style {
     /// Style of an erased cell: keeps only the background (BCE).
     pub fn blank_of(&self) -> Style {
         Style { bg: self.bg, ..Style::default() }
+    }
+}
+
+impl Color {
+    /// `kind:2 | payload:24`, distinct for every color.
+    #[inline]
+    fn packed(self) -> u64 {
+        match self {
+            Color::Default => 0,
+            Color::Indexed(i) => 1 << 24 | i as u64,
+            Color::Rgb(r, g, b) => 2 << 24 | (r as u64) << 16 | (g as u64) << 8 | b as u64,
+        }
+    }
+}
+
+/// Two words instead of a field at a time (see `hash.rs`); consistent with
+/// `Eq`, as the packing is one-to-one.
+impl Hash for Style {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.fg.packed() | self.bg.packed() << 32);
+        state.write_u64(self.underline_color.packed() | (self.attrs.0 as u64) << 32);
     }
 }
 
@@ -81,7 +104,7 @@ pub(crate) fn next_gc_at(live: usize, min: usize, max: usize) -> usize {
 pub struct StyleTable {
     /// Slot 0 is the default style. Freed slots are listed in `free`.
     styles: Vec<Style>,
-    lookup: HashMap<Style, StyleId>,
+    lookup: FastMap<Style, StyleId>,
     free: Vec<StyleId>,
     gc_at: usize,
 }
@@ -94,7 +117,7 @@ impl Default for StyleTable {
 
 impl StyleTable {
     pub fn new() -> Self {
-        Self { styles: vec![Style::default()], lookup: HashMap::new(), free: Vec::new(), gc_at: MIN_GC_AT }
+        Self { styles: vec![Style::default()], lookup: FastMap::default(), free: Vec::new(), gc_at: MIN_GC_AT }
     }
 
     /// Id of an already interned style.
