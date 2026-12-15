@@ -10,7 +10,9 @@
 //! back to dark while minimized and captures after the restore. Every
 //! capture's padding is checked against the theme's background.
 
-use crate::{Launched, Opts, Scenario, client_size, open_console, show, terminal_exe, window_of, workspace_root};
+use crate::{
+    Conpty, Launched, Opts, Scenario, client_size, open_console, show, terminal_exe, window_of, workspace_root,
+};
 use brizna_theme::{DARK, LIGHT, Theme};
 use std::io::Write;
 use std::path::Path;
@@ -586,7 +588,15 @@ pub fn screenshot(args: &[String]) -> Result<bool, String> {
         ready: SAMPLE_TITLE,
         dock: false,
     };
-    let mut opts = Opts { build: true, settle: 0, exe: None, budget: None, scenario: Scenario::Idle, lines: 0 };
+    let mut opts = Opts {
+        build: true,
+        settle: 0,
+        exe: None,
+        budget: None,
+        scenario: Scenario::Idle,
+        lines: 0,
+        conpty: Conpty::Inbox,
+    };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
