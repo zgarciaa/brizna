@@ -382,6 +382,11 @@ impl Term {
         self.s.title.take()
     }
 
+    /// A title is waiting for `take_title`.
+    pub fn has_title(&self) -> bool {
+        self.s.title.is_some()
+    }
+
     /// Visits the visible rows that changed since the last `clear_damage`,
     /// with the `Tables` that resolve their cells. Scrollback rows may be
     /// shorter than `cols` (they are trimmed): the rest is implicitly empty.
