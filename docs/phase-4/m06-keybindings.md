@@ -1,6 +1,6 @@
 # Phase 4, milestone 6 — Configurable keybindings
 
-[Phase 4](README.md) · Proposed
+[Phase 4](README.md) · In review (the checks by hand are pending)
 
 ## Goal
 
@@ -63,4 +63,50 @@ happens at load, never per frame.
 
 ## Results
 
-_Pending._
+2026-12-16: debug and release builds of this milestone's branch, Intel
+UHD (low-power adapter), Windows 11 build 26300, pwsh 7.6.11, inbox
+ConPTY.
+
+| Done when | Result |
+|---|---|
+| The keymap tests pass: parsing, an override, an unbind, labels read back | **Pass**: `cargo test -p brizna-app keymap` (12 tests in `keymap.rs`, and the palette's) and `brizna-config`'s `keys`: every action name and named key, `f1` … `f24`, malformed chords; an override, an unbind and an action with two chords; unknown names skipped with the rest kept; `labels_round_trip` on the defaults and on a user table using every kind of key; digits by physical key, letters by logical key; `DEFAULT_TOML`'s commented `[keys]`, uncommented, builds the default keymap |
+| A rebind, an unbind and a hot reload work by hand | _Pending_ (the owner, before the merge) |
+| The palette shows the effective keys | **Pass**: `palette::build` takes the labels from the `Keymap`; the `palette` screenshot sample is unchanged; a reload with a new `[keys]` redraws an open palette |
+| The keymap of a user table < 4 KiB, built at load, never per frame | **Pass**: `keymap::tests::small`: the defaults, and a user table binding every action twice, stay under 4096 B of heap; `Keymap::new` runs at load and on a reload whose `[keys]` changed; a key press scans the `Vec` and allocates nothing |
+
+`mem-bench` idle: **9.6 MB** private, first frame 129–133 ms (the first
+run after the build, 2 s, waited on a cold pwsh: *shell spawned* 1993 ms);
+`--scenario search`: the palette +0.00 MB open, every row within budget.
+`cargo clippy --workspace --all-targets --all-features -- -D warnings`
+clean.
+
+### What changed in the design
+
+- **The config reads, the app resolves.** `brizna-config` keeps `[keys]`
+  as written (`Keys(Vec<KeyBinding>)`: chord, action, line), because the
+  chords need winit's keys and the actions are the app's. `toml` sorts a
+  table's keys, so the entries are read with `Spanned` keys and sorted
+  back into file order; the span gives the line of each message. A value
+  that is not a string is a config error like any other (the previous
+  config stays); an unknown name is the app's message and is skipped.
+- **Labels.** The user's entries go first, in file order, then the
+  defaults they left; an action's label is its first chord. So
+  `"ctrl+t" = "new_tab"` shows Ctrl+T in the palette while Ctrl+Shift+T
+  still works. Modifiers read Ctrl, Alt, Shift in that order.
+- **`plus` and `minus` ignore Shift** (`ctrl+shift+plus` is `ctrl+plus`):
+  some layouts need Shift to type `+`, others do not; the numpad's match
+  too. `control` is accepted for `ctrl`.
+- **Copy and paste.** Both are now matched with the other actions,
+  before the search bar and the editor, and go where the old keys went:
+  the search bar (its query's selection, else the grid's; a paste is one
+  line), the grid's selection (the newer one: a key in the editor clears
+  it), the editor's selection, the editor or the shell for a paste. With
+  nothing to copy, a copy chord without Shift is not taken and goes on,
+  so Ctrl+C is ^C (in the editor it drops the line first, as before);
+  one with Shift does nothing, as Ctrl+Shift+C did. Unbinding Ctrl+V
+  sends ^V to the shell everywhere, the editor included. The palette's
+  and the rename field's Ctrl+C / Ctrl+V stay fixed, like the editor
+  keys.
+- **The palette** closes on any chord of `palette`, and lists *Copy
+  selection* and *Paste*. Its text reserve allows 24 bytes of keys per
+  row (`Ctrl+Alt+Shift+Backspace`, the longest label; a test checks).
