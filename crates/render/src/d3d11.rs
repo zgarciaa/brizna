@@ -2,8 +2,10 @@
 //!
 //! `D3D11Gpu` holds what every window shares: the device, the pipeline,
 //! the font sets (one per scale in use), the R8 atlas that every set's
-//! glyphs and procedural sprites come from (it grows on demand) and one
-//! dynamic instance buffer. `D3D11Surface` is one window's
+//! glyphs and procedural sprites come from (it grows on demand), the RGBA
+//! atlas of the color glyphs (created at the first one, dropped when no
+//! window is visible) and one dynamic instance buffer. `D3D11Surface` is
+//! one window's
 //! flip-model swapchain (2 buffers, vsync).
 //!
 //! A frame is one list of 36-byte instances, in order: the scene's `under`
@@ -15,9 +17,9 @@
 
 use crate::atlas::{self, Alloc, GlyphCache, GlyphEntry};
 use crate::scene::{Prim, Rect, Scene};
-use crate::sprite;
 use crate::text::{self, Acquired, CellMetrics, FontId, Text, UiMetrics};
 use crate::{AtlasBytes, CursorShape, Frame, GpuPreference, Presented, RenderError, Renderer, Result, cell_flags};
+use crate::{emoji, sprite};
 use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0,
@@ -43,6 +45,9 @@ const KIND_ROUNDED: u32 = 3;
 /// opposite corners inset by half width + 1 px: diagonal 0 runs from the
 /// top-left to the bottom-right, 1 from the bottom-left to the top-right.
 const KIND_SEGMENT: u32 = 4;
+/// A color glyph from the RGBA atlas: its own colors, with the alpha of
+/// `color` (the cell's opacity), never tinted.
+const KIND_COLOR: u32 = 5;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -125,6 +130,10 @@ pub struct D3D11Gpu {
     inst_cap: usize,
     atlas_tex: ID3D11Texture2D,
     atlas_srv: ID3D11ShaderResourceView,
+    /// The RGBA atlas, while `cache.rgba_size()` is `Some`.
+    color_tex: Option<(ID3D11Texture2D, ID3D11ShaderResourceView)>,
+    /// `font.color_emoji`.
+    color_emoji: bool,
     cache: GlyphCache,
     text: Text,
     /// Scratch mask for `sprite::draw` (one cell, reused).
@@ -161,13 +170,14 @@ fn pick_adapter(pref: GpuPreference) -> Option<IDXGIAdapter> {
     }
 }
 
-fn create_atlas(device: &ID3D11Device, size: u32) -> Result<(ID3D11Texture2D, ID3D11ShaderResourceView)> {
+/// An atlas texture, `size`×`size`: R8 masks, or with `color` RGBA.
+fn create_atlas(device: &ID3D11Device, size: u32, color: bool) -> Result<(ID3D11Texture2D, ID3D11ShaderResourceView)> {
     let desc = D3D11_TEXTURE2D_DESC {
         Width: size,
         Height: size,
         MipLevels: 1,
         ArraySize: 1,
-        Format: DXGI_FORMAT_R8_UNORM,
+        Format: if color { DXGI_FORMAT_R8G8B8A8_UNORM } else { DXGI_FORMAT_R8_UNORM },
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Usage: D3D11_USAGE_DEFAULT,
         BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
@@ -315,7 +325,7 @@ impl D3D11Gpu {
             device.CreateRasterizerState(&raster_desc, Some(&mut raster))?;
 
             let cache = GlyphCache::new();
-            let (atlas_tex, atlas_srv) = create_atlas(&device, cache.size())?;
+            let (atlas_tex, atlas_srv) = create_atlas(&device, cache.size(), false)?;
 
             Ok(Self {
                 device,
@@ -331,6 +341,8 @@ impl D3D11Gpu {
                 inst_cap: 0,
                 atlas_tex,
                 atlas_srv,
+                color_tex: None,
+                color_emoji: true,
                 cache,
                 text: Text::new(),
                 sprite_buf: Vec::new(),
@@ -400,19 +412,23 @@ impl D3D11Gpu {
         // Size and placement: `left` to the right of the pen, `top` above
         // the baseline.
         let placed = if font == text::SPRITE {
-            sprite::draw(ch, &m, &mut self.sprite_buf).map(|s| (s.w, s.h, 0, m.baseline as i32 - s.y as i32))
+            sprite::draw(ch, &m, &mut self.sprite_buf).map(|s| (s.w, s.h, 0, m.baseline as i32 - s.y as i32, false))
         } else {
-            self.text.rasterize(set, font, c, span).map(|r| (r.w, r.h, r.left, r.top))
+            self.text.rasterize(set, font, c, span).map(|r| (r.w, r.h, r.left, r.top, r.color))
         };
-        let Some((w, h, left, top)) = placed.filter(|&(w, h, ..)| w > 0 && h > 0) else {
+        let Some((w, h, left, top, color)) = placed.filter(|&(w, h, ..)| w > 0 && h > 0) else {
             let empty = GlyphEntry::default();
             self.cache.insert(ch, font, si, empty);
             return Ok(empty);
         };
+        if color && self.color_tex.is_none() {
+            self.color_tex = Some(create_atlas(&self.device, atlas::RGBA_INITIAL_SIZE, true)?);
+            self.cache.open_rgba();
+        }
         let (x, y) = loop {
-            match self.cache.allocate(w, h) {
+            match self.cache.allocate(w, h, color) {
                 Alloc::At(x, y) => break (x, y),
-                Alloc::Grow(n) => self.grow_atlas(n)?,
+                Alloc::Grow(n) => self.grow_atlas(n, color)?,
                 Alloc::Full => {
                     self.cache.clear();
                     return Err(Build::AtlasReset);
@@ -421,25 +437,46 @@ impl D3D11Gpu {
         };
         // `grow_atlas` touches neither mask.
         let data = if font == text::SPRITE { &self.sprite_buf[..] } else { self.text.mask() };
+        let tex = match &self.color_tex {
+            Some((tex, _)) if color => tex,
+            _ => &self.atlas_tex,
+        };
+        let pitch = if color { 4 * w } else { w };
         let dst =
             D3D11_BOX { left: x as u32, top: y as u32, front: 0, right: x as u32 + w, bottom: y as u32 + h, back: 1 };
         unsafe {
-            self.ctx.UpdateSubresource(&self.atlas_tex, 0, Some(&dst), data.as_ptr().cast(), w, 0);
+            self.ctx.UpdateSubresource(tex, 0, Some(&dst), data.as_ptr().cast(), pitch, 0);
         }
-        let e = GlyphEntry { x, y, w: w as u16, h: h as u16, left: left as i16, top: top as i16 };
+        let e = GlyphEntry { x, y, w: w as u16, h: h as u16, left: left as i16, top: top as i16, color };
         self.cache.insert(ch, font, si, e);
         Ok(e)
     }
 
-    fn grow_atlas(&mut self, new_size: u32) -> Result<()> {
-        let (tex, srv) = create_atlas(&self.device, new_size)?;
-        unsafe {
-            self.ctx.CopySubresourceRegion(&tex, 0, 0, 0, 0, &self.atlas_tex, 0, None);
-        }
-        self.atlas_tex = tex;
-        self.atlas_srv = srv;
-        self.cache.grow(new_size);
+    /// Replaces an atlas texture (the RGBA one with `color`) with one of
+    /// `new_size` holding what it held.
+    fn grow_atlas(&mut self, new_size: u32, color: bool) -> Result<()> {
+        let (tex, srv) = create_atlas(&self.device, new_size, color)?;
+        let old = match &mut self.color_tex {
+            Some(c) if color => c,
+            _ => {
+                unsafe { self.ctx.CopySubresourceRegion(&tex, 0, 0, 0, 0, &self.atlas_tex, 0, None) };
+                self.atlas_tex = tex;
+                self.atlas_srv = srv;
+                self.cache.grow(new_size, false);
+                return Ok(());
+            }
+        };
+        unsafe { self.ctx.CopySubresourceRegion(&tex, 0, 0, 0, 0, &old.0, 0, None) };
+        *old = (tex, srv);
+        self.cache.grow(new_size, true);
         Ok(())
+    }
+
+    /// Closes the RGBA atlas: its texture and every color glyph go.
+    fn drop_color_atlas(&mut self) {
+        if self.color_tex.take().is_some() {
+            self.cache.drop_color();
+        }
     }
 
     /// Closes the range that started where the last one ended.
@@ -497,12 +534,14 @@ impl D3D11Gpu {
                     let s = scene.text_of(range);
                     let max_cols = (max_width / um.advance as f32).floor().max(0.0) as usize;
                     let (n, ellipsis) = text::fit(s, max_cols);
-                    let font = if bold { text::UI_BOLD } else { text::UI_REGULAR };
+                    let text_font = if bold { text::UI_BOLD } else { text::UI_REGULAR };
                     let (x, baseline) = (x.round(), y.round() + um.baseline as f32);
                     let chars = s.chars().filter(|c| !c.is_control()).take(n).chain(ellipsis.then_some(text::ELLIPSIS));
                     let mut col = 0;
                     for c in chars {
                         let span = text::cols(c) as u32;
+                        let emoji = self.color_emoji && emoji::wants_color(c as u32, 0);
+                        let font = if emoji { text::UI_EMOJI } else { text_font };
                         let g = self.glyph(c as u32, font, scene.font, span)?;
                         let pen = x + (col * um.advance) as f32;
                         col += span;
@@ -512,7 +551,7 @@ impl D3D11Gpu {
                                 size: [g.w as f32, g.h as f32],
                                 uv: [g.x as f32, g.y as f32],
                                 color,
-                                kind: KIND_GLYPH,
+                                kind: if g.color { KIND_COLOR } else { KIND_GLYPH },
                                 ..Default::default()
                             });
                         }
@@ -593,8 +632,10 @@ impl D3D11Gpu {
                 let fg = if under_cursor { block.unwrap().text_color } else { cell.fg };
                 if cell.ch != 0 {
                     let is_sprite = sprite::covers(cell.ch);
+                    let is_emoji = !is_sprite && self.color_emoji && emoji::wants_color(cell.ch, cell.flags);
                     let font = match (cell.flags & cell_flags::BOLD != 0, cell.flags & cell_flags::ITALIC != 0) {
                         _ if is_sprite => text::SPRITE,
+                        _ if is_emoji => text::EMOJI,
                         (false, false) => text::REGULAR,
                         (true, false) => text::BOLD,
                         (false, true) => text::ITALIC,
@@ -607,7 +648,11 @@ impl D3D11Gpu {
                             size: [g.w as f32, g.h as f32],
                             uv: [g.x as f32, g.y as f32],
                             color: fg,
-                            kind: if is_sprite { KIND_SPRITE } else { KIND_GLYPH },
+                            kind: match () {
+                                _ if g.color => KIND_COLOR,
+                                _ if is_sprite => KIND_SPRITE,
+                                _ => KIND_GLYPH,
+                            },
                             ..Default::default()
                         });
                     }
@@ -766,7 +811,8 @@ impl D3D11Gpu {
             ctx.VSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
             ctx.PSSetShader(&self.ps, None);
             ctx.PSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
-            ctx.PSSetShaderResources(0, Some(&[Some(self.atlas_srv.clone())]));
+            let color_srv = self.color_tex.as_ref().map(|(_, srv)| srv.clone());
+            ctx.PSSetShaderResources(0, Some(&[Some(self.atlas_srv.clone()), color_srv]));
             ctx.RSSetState(&self.raster);
             ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
                 TopLeftX: 0.0,
@@ -805,6 +851,9 @@ impl Renderer for D3D11Gpu {
     fn release_font(&mut self, id: FontId) {
         if self.text.release(id) {
             self.cache.remove_set(id.index());
+            // A scale change: the color glyphs at the old size are dead
+            // space, and the live sets draw theirs again on demand.
+            self.drop_color_atlas();
         }
     }
 
@@ -812,6 +861,13 @@ impl Renderer for D3D11Gpu {
         if self.text.set_fallback(families) {
             // Glyphs another family drew must be looked up again.
             self.cache.clear();
+        }
+    }
+
+    fn set_color_emoji(&mut self, on: bool) {
+        self.color_emoji = on;
+        if !on {
+            self.drop_color_atlas();
         }
     }
 
@@ -893,10 +949,12 @@ impl Renderer for D3D11Gpu {
         self.inst_cap = 0;
         self.instances = Vec::new();
         self.ranges = Vec::new();
+        // No window shows the color glyphs: the RGBA atlas goes whole.
+        self.drop_color_atlas();
         unsafe {
             self.ctx.ClearState();
             if self.cache.size() > atlas::INITIAL_SIZE {
-                match create_atlas(&self.device, atlas::INITIAL_SIZE) {
+                match create_atlas(&self.device, atlas::INITIAL_SIZE, false) {
                     Ok((tex, srv)) => {
                         self.atlas_tex = tex;
                         self.atlas_srv = srv;
@@ -918,7 +976,8 @@ impl Renderer for D3D11Gpu {
 
     fn atlas_bytes(&self) -> AtlasBytes {
         let side = self.cache.size() as usize;
-        AtlasBytes { r8: side * side, rgba: 0 }
+        let rgba = self.cache.rgba_size().map_or(0, |s| s as usize * s as usize * 4);
+        AtlasBytes { r8: side * side, rgba }
     }
 }
 
@@ -1376,6 +1435,107 @@ mod tests {
         assert!(gpu.cache.get('あ' as u32, text::REGULAR, 0).is_none());
         let redrawn = draw(&mut gpu, &scene, std::iter::once(&frame));
         assert!(first.0 == redrawn.0, "redrawn with the new list");
+    }
+
+    /// Pixels of `img` in columns `xs` whose channels differ: ink that is
+    /// not the gray of a white mask on black.
+    fn hued(img: &Image, xs: std::ops::Range<u32>) -> usize {
+        xs.flat_map(|x| (0..H).map(move |y| (x, y)))
+            .filter(|&(x, y)| {
+                let [r, g, b, _] = img.at(x, y).to_le_bytes();
+                r.abs_diff(g) > 40 || g.abs_diff(b) > 40
+            })
+            .count()
+    }
+
+    #[test]
+    fn emoji_are_drawn_in_color_from_their_own_atlas() {
+        let mut gpu = warp();
+        let m = gpu.cell_metrics(FontId::default());
+        let scene = Scene { clear: BLACK, ..Default::default() };
+        let cell =
+            |ch: char, flags: u16| FrameCell { ch: ch as u32, fg: WHITE, bg: BLACK, flags, ..Default::default() };
+        // ASCII only: no color atlas.
+        let mut frame = pane(Rect::new(0.0, 0.0, W as f32, H as f32), 6, 2, BLACK, BLACK);
+        frame.cells[0] = cell('A', 0);
+        draw(&mut gpu, &scene, std::iter::once(&frame));
+        assert_eq!(gpu.atlas_bytes().rgba, 0, "a color atlas at idle");
+        // Row 0: 😀 (wide), ❤ as text, ❤ with U+FE0F. Row 1: 😀 with
+        // U+FE0E (text), bold 🚀 selected (another background, dim).
+        frame.cells[0] = cell('😀', cell_flags::WIDE);
+        frame.cells[1] = FrameCell { flags: cell_flags::SPACER, ..cell(' ', 0) };
+        frame.cells[2] = cell('\u{2764}', 0);
+        frame.cells[3] = cell('\u{2764}', cell_flags::EMOJI_VS);
+        frame.cells[6] = cell('😀', cell_flags::WIDE | cell_flags::TEXT_VS);
+        frame.cells[7] = FrameCell { flags: cell_flags::SPACER, ..cell(' ', 0) };
+        let img = draw(&mut gpu, &scene, std::iter::once(&frame));
+        let cw = m.width;
+        assert!(hued(&img, 0..2 * cw) > 10, "😀 is not in color");
+        assert_eq!(hued(&img, 2 * cw..3 * cw), 0, "❤ without U+FE0F is not a mask");
+        assert!(hued(&img, 3 * cw..4 * cw) > 3, "❤ with U+FE0F is not in color");
+        let row1 = |x: u32, y: u32| img.at(x, m.height + y);
+        let text_emoji = (0..2 * cw).flat_map(|x| (0..m.height).map(move |y| (x, y))).filter(|&(x, y)| {
+            let [r, g, b, _] = row1(x, y).to_le_bytes();
+            r > 128 && (r.abs_diff(g) > 40 || g.abs_diff(b) > 40)
+        });
+        assert_eq!(text_emoji.count(), 0, "😀 with U+FE0E is not a mask");
+        assert_eq!(gpu.atlas_bytes().rgba, (atlas::RGBA_INITIAL_SIZE * atlas::RGBA_INITIAL_SIZE * 4) as usize);
+        let e = gpu.cache.get('😀' as u32, text::EMOJI, 0).expect("😀 cached as a color glyph");
+        assert!(e.color && e.w > 0);
+        // A color glyph keeps its colors whatever the foreground: drawn in
+        // red, the frame is the same.
+        let mut red = pane(Rect::new(0.0, 0.0, W as f32, H as f32), 6, 2, BLACK, BLACK);
+        red.cells[..2].copy_from_slice(&frame.cells[..2]);
+        red.cells[0].fg = RED;
+        let white = {
+            let mut f = pane(Rect::new(0.0, 0.0, W as f32, H as f32), 6, 2, BLACK, BLACK);
+            f.cells[..2].copy_from_slice(&frame.cells[..2]);
+            draw(&mut gpu, &scene, std::iter::once(&f))
+        };
+        assert!(draw(&mut gpu, &scene, std::iter::once(&red)).0 == white.0, "the emoji was tinted");
+        // Dim (the cell's opacity) fades it.
+        red.cells[0].fg = rgba(255, 0, 0, 0x99);
+        let dim = draw(&mut gpu, &scene, std::iter::once(&red));
+        let sum = |img: &Image| {
+            (0..2 * cw).flat_map(|x| (0..H).map(move |y| (x, y))).map(|(x, y)| img.red(x, y) as u32).sum::<u32>()
+        };
+        assert!(sum(&dim) < sum(&white) * 3 / 4, "dim did not fade the emoji");
+        // Every window minimized: the color atlas goes, the next emoji
+        // brings it back.
+        gpu.trim();
+        assert_eq!(gpu.atlas_bytes().rgba, 0);
+        assert!(gpu.cache.get('😀' as u32, text::EMOJI, 0).is_none());
+        let again = draw(&mut gpu, &scene, std::iter::once(&frame));
+        assert!(again.0 == img.0, "redrawn after the trim");
+        assert!(gpu.atlas_bytes().rgba > 0);
+        // Turned off: drawn as masks, no atlas.
+        gpu.set_color_emoji(false);
+        assert_eq!(gpu.atlas_bytes().rgba, 0);
+        let mono = draw(&mut gpu, &scene, std::iter::once(&frame));
+        assert_eq!(hued(&mono, 0..W), 0, "color with color_emoji off");
+        assert!(ink_cols(&mono).len() as u32 > cw, "the emoji are not drawn as masks");
+        assert_eq!(gpu.atlas_bytes().rgba, 0);
+        gpu.set_color_emoji(true);
+        assert!(draw(&mut gpu, &scene, std::iter::once(&frame)).0 == img.0);
+    }
+
+    #[test]
+    fn a_new_scale_drops_the_color_atlas() {
+        let mut gpu = warp();
+        let big = gpu.font(34.0, 1.2, 26.0).unwrap();
+        let mut frame = pane(Rect::new(0.0, 0.0, W as f32, H as f32), 4, 1, BLACK, BLACK);
+        frame.cells[0] = FrameCell { ch: '🚀' as u32, fg: WHITE, flags: cell_flags::WIDE, ..Default::default() };
+        frame.cells[1].flags = cell_flags::SPACER;
+        draw(&mut gpu, &Scene { clear: BLACK, font: big, ..Default::default() }, std::iter::once(&frame));
+        let small = draw(&mut gpu, &Scene { clear: BLACK, ..Default::default() }, std::iter::once(&frame));
+        assert!(gpu.atlas_bytes().rgba > 0);
+        // The big set goes (its window moved to another monitor): so does
+        // the color atlas; the small set's emoji come back on demand.
+        gpu.release_font(big);
+        assert_eq!(gpu.atlas_bytes().rgba, 0);
+        assert!(gpu.cache.get('🚀' as u32, text::EMOJI, 0).is_none());
+        let again = draw(&mut gpu, &Scene { clear: BLACK, ..Default::default() }, std::iter::once(&frame));
+        assert!(again.0 == small.0);
     }
 
     #[test]

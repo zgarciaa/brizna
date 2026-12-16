@@ -87,6 +87,8 @@ struct DWrite {
     /// Segoe UI Symbol, which draws what the system fallback gives to the
     /// emoji font (`EMOJI_FILE`).
     symbol: Option<IDWriteFontFamily>,
+    /// Segoe UI Emoji, asked first for a char in emoji presentation.
+    emoji: Option<IDWriteFontFamily>,
     locale: [u16; LOCALE_LEN],
 }
 
@@ -95,8 +97,16 @@ struct DWrite {
 /// are made to be drawn in layers of color, and as one mask an asterisk
 /// becomes a filled box with the asterisk cut out. Segoe UI Symbol draws
 /// the same chars as plain monochrome symbols, which is what a mask needs.
+/// A char in emoji presentation (`COLOR`) keeps Segoe UI Emoji: it is
+/// drawn in color.
 const EMOJI_FILE: &str = "seguiemj.ttf";
 const SYMBOL_FAMILY: &str = "Segoe UI Symbol";
+const EMOJI_FAMILY: &str = "Segoe UI Emoji";
+
+/// Style bit of a lookup for a char in emoji presentation, drawn in color:
+/// Segoe UI Emoji first, then the configured families and the system
+/// fallback, never swapped for Segoe UI Symbol.
+pub const COLOR: u8 = 4;
 
 impl DWrite {
     fn new(names: &[String]) -> windows::core::Result<Self> {
@@ -106,18 +116,17 @@ impl DWrite {
             let mut collection: Option<IDWriteFontCollection> = None;
             factory.GetSystemFontCollection(&mut collection, false)?;
             let mut families = Vec::new();
-            let mut symbol = None;
+            let (mut symbol, mut emoji) = (None, None);
             if let Some(collection) = collection {
-                let (mut index, mut exists) = (0, Default::default());
-                if collection.FindFamilyName(&HSTRING::from(SYMBOL_FAMILY), &mut index, &mut exists).is_ok()
-                    && exists.as_bool()
-                {
-                    symbol = collection.GetFontFamily(index).ok();
-                }
-                for name in names {
+                let find = |name: &str| {
                     let (mut index, mut exists) = (0, Default::default());
-                    let found = collection.FindFamilyName(&HSTRING::from(name.as_str()), &mut index, &mut exists);
-                    match found.ok().filter(|()| exists.as_bool()).and_then(|()| collection.GetFontFamily(index).ok()) {
+                    let found = collection.FindFamilyName(&HSTRING::from(name), &mut index, &mut exists);
+                    found.ok().filter(|()| exists.as_bool()).and_then(|()| collection.GetFontFamily(index).ok())
+                };
+                symbol = find(SYMBOL_FAMILY);
+                emoji = find(EMOJI_FAMILY);
+                for name in names {
+                    match find(name) {
                         Some(f) => families.push(f),
                         None => eprintln!("font: fallback family {name:?} is not installed"),
                     }
@@ -127,7 +136,7 @@ impl DWrite {
             if GetUserDefaultLocaleName(&mut locale) == 0 {
                 locale[..5].copy_from_slice(&[b'e' as u16, b'n' as u16, b'-' as u16, b'U' as u16, b'S' as u16]);
             }
-            Ok(Self { fallback, families, symbol, locale })
+            Ok(Self { fallback, families, symbol, emoji, locale })
         }
     }
 }
@@ -236,7 +245,7 @@ pub struct Fallback {
     failed: bool,
     faces: Vec<Face>,
     /// `(char, style)` → the face that draws it, `None` for nobody. Style
-    /// is bit 0 bold, bit 1 italic.
+    /// is bit 0 bold, bit 1 italic, bit 2 `COLOR`.
     chars: HashMap<(u32, u8), Option<FaceId>>,
     tick: u64,
     /// Lookups that reached DirectWrite.
@@ -280,13 +289,15 @@ impl Fallback {
 
     /// The face that draws `ch` in `style` (bit 0 bold, bit 1 italic): the
     /// first configured family with the char at that weight and style,
-    /// else the system fallback's choice.
+    /// else the system fallback's choice. With `COLOR` in `style`, Segoe
+    /// UI Emoji comes first.
     pub fn face_for(&mut self, ch: char, style: u8) -> Option<FaceId> {
-        let key = (ch as u32, style & 3);
+        let style = style & (3 | COLOR);
+        let key = (ch as u32, style);
         if let Some(&answer) = self.chars.get(&key) {
             return answer;
         }
-        let answer = self.lookup(ch, style & 3);
+        let answer = self.lookup(ch, style);
         self.chars.insert(key, answer);
         answer
     }
@@ -309,10 +320,13 @@ impl Fallback {
         let dw = self.dw.as_ref()?;
         self.lookups += 1;
         let (weight, slant) = weight_style(style);
+        let color = style & COLOR != 0;
         let has = |f: &IDWriteFont| unsafe { f.HasCharacter(ch as u32) }.is_ok_and(|b| b.as_bool());
         let configured = dw
-            .families
+            .emoji
             .iter()
+            .filter(|_| color)
+            .chain(&dw.families)
             .filter_map(|fam| unsafe { fam.GetFirstMatchingFont(weight, DWRITE_FONT_STRETCH_NORMAL, slant) }.ok())
             .find(has);
         let font = configured.or_else(|| {
@@ -341,6 +355,7 @@ impl Fallback {
         let (mut path, mut index) = font_file(&font)?;
         let emoji = path.file_name().is_some_and(|n| n.eq_ignore_ascii_case(EMOJI_FILE));
         if emoji
+            && !color
             && let Some(sym) = dw.symbol.as_ref()
             && let Some(f) =
                 unsafe { sym.GetFirstMatchingFont(weight, DWRITE_FONT_STRETCH_NORMAL, slant) }.ok().filter(has)
@@ -481,6 +496,25 @@ mod tests {
             let name = path.file_name().unwrap().to_string_lossy().to_ascii_lowercase();
             assert_ne!(name, EMOJI_FILE, "{ch:?} drawn by {}", path.display());
         }
+    }
+
+    #[test]
+    fn emoji_presentation_is_drawn_by_segoe_ui_emoji() {
+        // A configured family is asked after Segoe UI Emoji: Segoe UI
+        // Symbol has ❤ too, as a monochrome symbol.
+        let mut fb = Fallback::new(&[SYMBOL_FAMILY.into()]);
+        let file = |fb: &Fallback, id: FaceId| {
+            fb.faces[id as usize].path.file_name().unwrap().to_string_lossy().to_ascii_lowercase()
+        };
+        for ch in ['\u{2764}', '\u{26a0}', '😀', '🚀'] {
+            let id = fb.face_for(ch, COLOR).unwrap_or_else(|| panic!("no font has {ch:?}"));
+            assert_eq!(file(&fb, id), EMOJI_FILE, "{ch:?}");
+            // Bold asks the same family.
+            assert_eq!(fb.face_for(ch, COLOR | 1), Some(id));
+        }
+        // The text form is another question, with another answer.
+        let text = fb.face_for('\u{2764}', 0).unwrap();
+        assert_ne!(file(&fb, text), EMOJI_FILE);
     }
 
     #[test]
