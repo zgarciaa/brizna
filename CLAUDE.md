@@ -30,7 +30,7 @@ milestones it cites, not the whole phase.
 | Path | Package | Purpose |
 |---|---|---|
 | `crates/app` | `brizna-app` (bin `brizna`) | event loop, windows, input → PTY, wiring, manifest, shell integration injection (`shell.rs`), input editor (`editor.rs`, `dock.rs`), command history (`history.rs`), inline suggestions (`suggest.rs`) and syntax highlighting (`highlight.rs`) in the editor, block cards and prompt jumps (`blocks.rs`), scrollback search bar (`search.rs`), command palette (`palette.rs`), links under the pointer (`links.rs`) |
-| `crates/pty` | `brizna-pty` | ConPTY spawn/read/write/resize/exit notification |
+| `crates/pty` | `brizna-pty` | ConPTY spawn/read/write/resize/exit notification, the inbox ConPTY or Windows Terminal's `conpty.dll` + `OpenConsole.exe` beside the exe |
 | `crates/term` | `brizna-term` | `Cell` (u64), `StyleTable`, grid, scrollback, VT (`vte::Perform`), OSC 133 `BlockList`, cwd, the view's row table: bottom anchor and block padding (`term/view.rs`), scrollback search (`search.rs`, `term/search.rs`), OSC 8 links (`link.rs`) and plain URLs (`url.rs`, `term/links.rs`) |
 | `crates/render` | `brizna-render` | `Renderer` trait, D3D11 backend (shared `Gpu`, per-window `Surface`, font sets per scale), `Scene`, glyph atlas, HLSL (`fxc` in `build.rs`) |
 | `crates/theme` | `brizna-theme` | color tokens, dark and light themes, 256-color palette |
@@ -64,7 +64,8 @@ cargo xtask mem-bench --scenario history      # 10k history entries: load time a
 cargo xtask mem-bench --scenario throughput   # 100 MiB flood: MB/s, longest frame, pings answered within a frame, memory after clear
 cargo xtask mem-bench --scenario latency      # key-to-present at a pwsh prompt: the editor (budgeted) and the shell's echo (needs pwsh 7)
 cargo xtask mem-bench --scenario emoji        # 200 lines of emoji: memory over idle, glyph atlases at idle / drawn / minimized
-cargo xtask mem-bench --conpty inbox|bundled  # any scenario; bundled is skipped until Phase 4's milestone 5
+cargo xtask mem-bench --conpty inbox|bundled  # any scenario (default inbox); bundled fetches the ConPTY first, fails unless OpenConsole hosts the shell
+cargo xtask fetch-conpty        # Windows Terminal's ConPTY, pinned and hashed, next to target\<profile>\brizna.exe
 cargo fmt --all                 # rustfmt.toml: max_width 120 (CI checks it)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo deny check                # licenses, bans (no async runtime), advisories
@@ -80,7 +81,8 @@ cargo xtask screenshot --sample blocks [--padding 0]   # block cards: success, f
 cargo xtask screenshot --sample search   # the search bar and its matches (colored, wide, across a wrap)
 cargo xtask screenshot --sample palette  # the command palette filtered by "pane"
 cargo xtask screenshot --sample links    # a hovered OSC 8 link over two rows, plain URLs
-cargo test -p brizna-app -- --ignored live_   # shell integration + editor bytes on real pwsh, PowerShell 5.1, WSL bash and zsh (vim, htop), oh-my-posh ≥ 14
+cargo test -p brizna-app -- --ignored live_   # shell integration + editor bytes on real pwsh, PowerShell 5.1, WSL bash and zsh (vim, htop), oh-my-posh ≥ 14; BRIZNA_LIVE_CONPTY=bundled for the bundled ConPTY
+cargo test -p brizna-pty -- --ignored live_ --nocapture   # after fetch-conpty: the bundled ConPTY's host, and what each ConPTY does to SGR 58, OSC 8, OSC 133/7, kitty, DECCOLM
 cargo xtask screenshot --sample glyphs --fallback "<Nerd Font family>"   # the fallback block with an installed Nerd Font
 cargo xtask chrome-check        # title bar: hit tests, hover, buttons, maximize (moves the mouse)
 cargo xtask window-check        # the window checklist on a second window (moves the mouse)

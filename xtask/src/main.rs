@@ -237,7 +237,8 @@ tasks:
       emoji: 200 lines of emoji (< 2 MB over idle), no color atlas at idle
       or minimized.
       --conpty: the ConPTY the scenario's shell runs in (default inbox);
-      bundled is skipped until Windows Terminal's ConPTY lands.
+      bundled runs fetch-conpty first and fails a scenario whose shell is
+      not hosted by OpenConsole.exe.
       Ops a later milestone answers are reported as skipped.
   fetch-conpty
       Fetch Windows Terminal's ConPTY (conpty.dll, OpenConsole.exe) from
@@ -302,6 +303,34 @@ enum Scenario {
 enum Conpty {
     Inbox,
     Bundled,
+}
+
+impl Conpty {
+    /// Its `[shell] conpty` value.
+    fn key(self) -> &'static str {
+        match self {
+            Conpty::Inbox => "inbox",
+            Conpty::Bundled => "bundled",
+        }
+    }
+
+    /// The console host it starts as brizna's child.
+    fn host(self) -> &'static str {
+        match self {
+            Conpty::Inbox => "conhost.exe",
+            Conpty::Bundled => "OpenConsole.exe",
+        }
+    }
+}
+
+/// This run's `--conpty`, written into every scenario's config.
+static CONPTY: std::sync::OnceLock<Conpty> = std::sync::OnceLock::new();
+/// Set when a scenario's shell ran in another console host than
+/// `--conpty`'s: the run fails.
+static WRONG_HOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn conpty() -> Conpty {
+    CONPTY.get().copied().unwrap_or(Conpty::Inbox)
 }
 
 struct Opts {
@@ -506,7 +535,18 @@ fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
 }
 
+/// The brizna.exe to measure (built first unless `--no-build`), with the
+/// bundled ConPTY's files beside it for `--conpty bundled`.
 fn terminal_exe(o: &Opts) -> Result<PathBuf, String> {
+    let exe = build_exe(o)?;
+    if o.conpty == Conpty::Bundled {
+        let dir = exe.parent().ok_or("the exe has no folder")?.to_path_buf();
+        conpty::fetch(&workspace_root(), &[dir])?;
+    }
+    Ok(exe)
+}
+
+fn build_exe(o: &Opts) -> Result<PathBuf, String> {
     if let Some(p) = &o.exe {
         return Ok(p.clone());
     }
@@ -642,12 +682,25 @@ fn print_mem(label: &str, m: Mem, suffix: &str) {
     );
 }
 
+/// Also checks that the console host is `--conpty`'s.
 fn print_children(kids: &[(String, Mem)]) {
     for (n, m) in kids {
         print_mem(n, *m, "   (child)");
     }
     let total: usize = kids.iter().map(|(_, m)| m.private).sum();
     println!("  children total private: {:.1} MB", mb(total));
+    let want = conpty().host();
+    let hosts: Vec<&str> = kids
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .filter(|n| n.eq_ignore_ascii_case("conhost.exe") || n.eq_ignore_ascii_case("OpenConsole.exe"))
+        .collect();
+    if !hosts.is_empty() && hosts.iter().all(|h| h.eq_ignore_ascii_case(want)) {
+        println!("  conpty: {} ({want})", conpty().key());
+    } else {
+        println!("  conpty: FAIL, asked for {} ({want}), console hosts {hosts:?}", conpty().key());
+        WRONG_HOST.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 fn print_first_frame(ms: Option<u64>) {
@@ -671,9 +724,23 @@ fn exe_name(exe: &Path) -> String {
     exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
+/// Idle runs on the defaults, the window's size too, in its own `APPDATA`
+/// with only `--conpty`'s `[shell] conpty` in the config (not the user's
+/// `APPDATA`, whose `window.toml` moves with every resize and whose
+/// `auto` would take the bundled ConPTY beside the release build).
+fn idle_config() -> Result<PathBuf, String> {
+    let dir = workspace_root().join("target").join("mem-bench").join("idle");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("brizna")).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let config = format!("[shell]\nconpty = '{}'\n", conpty().key());
+    std::fs::write(dir.join("brizna").join("config.toml"), config).map_err(|e| format!("write config: {e}"))?;
+    Ok(dir)
+}
+
 fn bench_idle(o: &Opts) -> Result<bool, String> {
     let exe = terminal_exe(o)?;
-    let mut t = Launched::spawn(&exe, &[])?;
+    let dir = idle_config()?;
+    let mut t = Launched::spawn(&exe, &[("APPDATA", &dir)])?;
     let first_frame = t.first_frame_ms()?;
     std::thread::sleep(Duration::from_secs(o.settle));
     let mem = sample(t.pid);
@@ -715,17 +782,22 @@ fn parse_stats(s: &str) -> TermStats {
 }
 
 /// Creates an empty `target\mem-bench\<name>` and writes `config` there as
-/// brizna's config, its window 1400×800. Returns the directory to use as
+/// brizna's config, its window 1400×800 and its `[shell] conpty` the
+/// run's `--conpty` (never `auto`: the release build has the bundled
+/// ConPTY's files beside it once fetched). Returns the directory to use as
 /// `APPDATA`.
-///
-/// The ConPTY is left to the build: until milestone 5 adds `[shell]
-/// conpty` (whose default will be `auto`), the key would make the config
-/// invalid, and inbox is the only one there is. Milestone 5 writes
-/// `conpty = "inbox"` here for `--conpty inbox`.
 fn bench_config(name: &str, config: &str) -> Result<PathBuf, String> {
     let dir = workspace_root().join("target").join("mem-bench").join(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("brizna")).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let key = format!("conpty = '{}'\n", conpty().key());
+    let config = match config.find("[shell]\n") {
+        Some(i) => {
+            let at = i + "[shell]\n".len();
+            format!("{}{key}{}", &config[..at], &config[at..])
+        }
+        None => format!("{config}\n[shell]\n{key}"),
+    };
     let config = format!("[window]\nwidth = 1400\nheight = 800\n\n{config}");
     std::fs::write(dir.join("brizna").join("config.toml"), config).map_err(|e| format!("write config: {e}"))?;
     Ok(dir)
@@ -2685,24 +2757,24 @@ fn emit_corpus(args: &[String]) -> Result<(), String> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
-        Some("mem-bench") => parse(&args[1..]).and_then(|o| match o.scenario {
-            _ if o.conpty == Conpty::Bundled => {
-                println!("mem-bench --conpty bundled: skipped (no bundled ConPTY before Phase 4, milestone 5)");
-                Ok(true)
-            }
-            Scenario::Idle => bench_idle(&o),
-            Scenario::Scrollback => bench_scrollback(&o),
-            Scenario::Tabs => bench_tabs(&o),
-            Scenario::Minimized => bench_minimized(&o),
-            Scenario::Windows => bench_windows(&o),
-            Scenario::Fallback => bench_fallback(&o),
-            Scenario::Blocks => bench_blocks(&o),
-            Scenario::Search => bench_search(&o),
-            Scenario::Links => bench_links(&o),
-            Scenario::History => bench_history(&o),
-            Scenario::Throughput => bench_throughput(&o),
-            Scenario::Latency => bench_latency(&o),
-            Scenario::Emoji => bench_emoji(&o),
+        Some("mem-bench") => parse(&args[1..]).and_then(|o| {
+            let _ = CONPTY.set(o.conpty);
+            let ok = match o.scenario {
+                Scenario::Idle => bench_idle(&o),
+                Scenario::Scrollback => bench_scrollback(&o),
+                Scenario::Tabs => bench_tabs(&o),
+                Scenario::Minimized => bench_minimized(&o),
+                Scenario::Windows => bench_windows(&o),
+                Scenario::Fallback => bench_fallback(&o),
+                Scenario::Blocks => bench_blocks(&o),
+                Scenario::Search => bench_search(&o),
+                Scenario::Links => bench_links(&o),
+                Scenario::History => bench_history(&o),
+                Scenario::Throughput => bench_throughput(&o),
+                Scenario::Latency => bench_latency(&o),
+                Scenario::Emoji => bench_emoji(&o),
+            }?;
+            Ok(ok && !WRONG_HOST.load(std::sync::atomic::Ordering::Relaxed))
         }),
         Some("emit-corpus") => emit_corpus(&args[1..]).map(|()| true),
         Some("bench-shell") => bench_shell(&args[1..]).map(|()| true),
