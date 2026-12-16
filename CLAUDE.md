@@ -32,7 +32,7 @@ milestones it cites, not the whole phase.
 | `crates/app` | `brizna-app` (bin `brizna`) | event loop, windows, input → PTY, wiring, manifest, shell integration injection (`shell.rs`), input editor (`editor.rs`, `dock.rs`), command history (`history.rs`), inline suggestions (`suggest.rs`) and syntax highlighting (`highlight.rs`) in the editor, block cards and prompt jumps (`blocks.rs`), scrollback search bar (`search.rs`), command palette (`palette.rs`), links under the pointer (`links.rs`) |
 | `crates/pty` | `brizna-pty` | ConPTY spawn/read/write/resize/exit notification, the inbox ConPTY or Windows Terminal's `conpty.dll` + `OpenConsole.exe` beside the exe |
 | `crates/term` | `brizna-term` | `Cell` (u64), `StyleTable`, grid, scrollback, VT (`vte::Perform`), OSC 133 `BlockList`, cwd, the view's row table: bottom anchor and block padding (`term/view.rs`), scrollback search (`search.rs`, `term/search.rs`), OSC 8 links (`link.rs`) and plain URLs (`url.rs`, `term/links.rs`) |
-| `crates/render` | `brizna-render` | `Renderer` trait, D3D11 backend (shared `Gpu`, per-window `Surface`, font sets per scale), `Scene`, glyph atlas, HLSL (`fxc` in `build.rs`) |
+| `crates/render` | `brizna-render` | `Renderer` trait, D3D11 backend (shared `Gpu`, per-window `Surface`, font sets per scale), `Scene`, glyph atlases (R8 masks, RGBA color emoji, `emoji.rs`), HLSL (`fxc` in `build.rs`) |
 | `crates/theme` | `brizna-theme` | color tokens, dark and light themes, 256-color palette |
 | `crates/config` | `brizna-config` | TOML config at `%APPDATA%\brizna\config.toml` |
 | `crates/trace` | `brizna-trace` | Tracy macros (`span!`, `frame_mark!`, `plot!`), nothing without the `profile` feature; the only crate that names `tracy-client` |
@@ -81,6 +81,7 @@ cargo xtask screenshot --sample blocks [--padding 0]   # block cards: success, f
 cargo xtask screenshot --sample search   # the search bar and its matches (colored, wide, across a wrap)
 cargo xtask screenshot --sample palette  # the command palette filtered by "pane"
 cargo xtask screenshot --sample links    # a hovered OSC 8 link over two rows, plain URLs
+cargo xtask screenshot --sample emoji    # color emoji: default, U+FE0F / U+FE0E, styles, a search match, a selection, a tab title
 cargo test -p brizna-app -- --ignored live_   # shell integration + editor bytes on real pwsh, PowerShell 5.1, WSL bash and zsh (vim, htop), oh-my-posh ≥ 14; BRIZNA_LIVE_CONPTY=bundled for the bundled ConPTY
 cargo test -p brizna-pty -- --ignored live_ --nocapture   # after fetch-conpty: the bundled ConPTY's host, and what each ConPTY does to SGR 58, OSC 8, OSC 133/7, kitty, DECCOLM
 cargo xtask screenshot --sample glyphs --fallback "<Nerd Font family>"   # the fallback block with an installed Nerd Font
