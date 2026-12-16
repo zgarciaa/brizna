@@ -5,7 +5,8 @@
 //! autowrap and wide characters, cursor movement, erasing, line/char
 //! insertion and deletion, scroll regions, alternate screen, full SGR
 //! (16/256/truecolor, underline styles), DSR/DA, tab stops, the DEC special
-//! graphics charset, the window title via OSC 0/2, command blocks via
+//! graphics and British charsets in G0–G3 with SI/SO, the window title via
+//! OSC 0/2, command blocks via
 //! OSC 133 (`prompts.rs`, `blocks.rs`), the working directory via OSC 7
 //! and OSC 9;9 (`cwd.rs`) and grapheme clusters
 //! (zero-width codepoints join the previous cell, see `grapheme.rs`).
@@ -105,11 +106,39 @@ impl Default for Modes {
     }
 }
 
+/// A 94-char set designated into G0–G3.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Charset {
     #[default]
     Ascii,
     DecSpecial,
+    /// UK: `#` is `£`.
+    British,
+}
+
+impl Charset {
+    /// The set an `ESC ( F` (or `)`, `*`, `+`) final byte names; `None`
+    /// for one brizna does not have (taken as a no-op, as xterm does). The
+    /// DEC alternate ROM sets are ASCII (`1`) and DEC graphics (`2`), as in
+    /// xterm.
+    fn of(byte: u8) -> Option<Charset> {
+        match byte {
+            b'B' | b'1' => Some(Charset::Ascii),
+            b'0' | b'2' => Some(Charset::DecSpecial),
+            b'A' => Some(Charset::British),
+            _ => None,
+        }
+    }
+}
+
+/// The G0–G3 designations and which of G0 or G1 is shifted into GL (SI and
+/// SO; the VT220 locking and single shifts into G2/G3 are not supported).
+/// Saved and restored with the cursor (DECSC/DECRC), as in xterm.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Charsets {
+    g: [Charset; 4],
+    /// 0 (SI) or 1 (SO).
+    gl: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -125,7 +154,7 @@ struct SavedCursor {
     cursor: Cursor,
     style: Style,
     origin: bool,
-    charset: Charset,
+    charsets: Charsets,
 }
 
 pub struct Term {
@@ -207,7 +236,7 @@ struct State {
     tabs: Vec<bool>,
     modes: Modes,
     cursor_style: CursorStyle,
-    charset: Charset,
+    charsets: Charsets,
     last_char: Option<char>,
     title: Option<String>,
     responses: Vec<u8>,
@@ -272,7 +301,7 @@ impl Term {
                 modes: Modes::default(),
                 kitty: [KittyFlags::default(); 2],
                 cursor_style: CursorStyle::Default,
-                charset: Charset::Ascii,
+                charsets: Charsets::default(),
                 last_char: None,
                 title: None,
                 responses: Vec::new(),
@@ -918,7 +947,7 @@ impl State {
             cursor: self.cursor,
             style: self.style,
             origin: self.modes.origin,
-            charset: self.charset,
+            charsets: self.charsets,
         });
     }
 
@@ -927,13 +956,13 @@ impl State {
             cursor: Cursor::default(),
             style: Style::default(),
             origin: false,
-            charset: Charset::Ascii,
+            charsets: Charsets::default(),
         });
         self.cursor = sc.cursor;
         self.cursor.row = self.cursor.row.min(self.lines - 1);
         self.cursor.col = self.cursor.col.min(self.cols - 1);
         self.modes.origin = sc.origin;
-        self.charset = sc.charset;
+        self.charsets = sc.charsets;
         self.set_style(sc.style);
     }
 
@@ -992,7 +1021,7 @@ impl State {
         self.modes = Modes::default();
         self.kitty = [KittyFlags::default(); 2];
         self.cursor_style = CursorStyle::Default;
-        self.charset = Charset::Ascii;
+        self.charsets = Charsets::default();
         self.display_offset = 0;
         self.full_damage = true;
     }
@@ -1216,7 +1245,12 @@ fn dec_special(c: char) -> char {
 
 impl Perform for State {
     fn print(&mut self, c: char) {
-        let c = if self.charset == Charset::DecSpecial { dec_special(c) } else { c };
+        let c = match self.charsets.g[self.charsets.gl] {
+            Charset::Ascii => c,
+            Charset::DecSpecial => dec_special(c),
+            Charset::British if c == '#' => '£',
+            Charset::British => c,
+        };
         let Some(w) = c.width() else { return };
         if w == 0 {
             self.attach_zero_width(c);
@@ -1284,6 +1318,9 @@ impl Perform for State {
                 self.cursor.col = 0;
                 self.cursor.pending_wrap = false;
             }
+            // SO and SI: G1 or G0 into GL.
+            0x0e => self.charsets.gl = 1,
+            0x0f => self.charsets.gl = 0,
             _ => {}
         }
     }
@@ -1480,7 +1517,7 @@ impl Perform for State {
                 self.top = 0;
                 self.bottom = lines - 1;
                 self.set_style(Style::default());
-                self.charset = Charset::Ascii;
+                self.charsets = Charsets::default();
             }
             _ => {}
         }
@@ -1501,10 +1538,13 @@ impl Perform for State {
             }
             ([], b'M') => self.reverse_index(),
             ([], b'c') => self.reset(),
+            ([i @ (b'(' | b')' | b'*' | b'+')], f) => {
+                if let Some(set) = Charset::of(f) {
+                    self.charsets.g[(i - b'(') as usize] = set;
+                }
+            }
             ([], b'=') => self.modes.app_keypad = true,
             ([], b'>') => self.modes.app_keypad = false,
-            ([b'('], b'0') => self.charset = Charset::DecSpecial,
-            ([b'('], b'B') => self.charset = Charset::Ascii,
             ([b'#'], b'8') => {
                 // DECALN: fill the screen with 'E'.
                 self.top = 0;
@@ -1862,6 +1902,37 @@ mod tests {
         let mut t = Term::new(10, 1, 0);
         t.advance(b"\x1b(0lqk\x1b(Bq");
         assert_eq!(row_text(&t, 0), "┌─┐q");
+    }
+
+    #[test]
+    fn charsets_g1_and_shifts() {
+        // G1 as DEC graphics, used by SO, left by SI (vttest menu 3).
+        let mut t = Term::new(20, 1, 0);
+        t.advance(b"\x1b)0q\x0eq\x0fq");
+        assert_eq!(row_text(&t, 0), "q─q");
+        // British in G0: only `#` changes; the alternate ROM sets are
+        // ASCII (1) and DEC graphics (2), as in xterm.
+        let mut t = Term::new(20, 1, 0);
+        t.advance(b"\x1b(A#a\x1b(1#q\x1b(2q\x1b(B#");
+        assert_eq!(row_text(&t, 0), "£a#q─#");
+        // G2 and G3 can be designated but GL only shifts between G0 and G1.
+        let mut t = Term::new(20, 1, 0);
+        t.advance(b"\x1b*0\x1b+0q\x0eq");
+        assert_eq!(row_text(&t, 0), "qq");
+    }
+
+    #[test]
+    fn charsets_saved_with_the_cursor_and_reset() {
+        let mut t = Term::new(20, 1, 0);
+        // DECSC keeps the designations and the shift; DECRC brings them (and
+        // the cursor) back.
+        t.advance(b"\x1b)0\x0e\x1b7\x0f\x1b)Bq\x1b8\x1b[Cq");
+        assert_eq!(row_text(&t, 0), "q─");
+        // DECSTR and RIS go back to ASCII in G0 and G1, G0 shifted in.
+        t.advance(b"\x1b[!pq\x1b)0q");
+        assert_eq!(row_text(&t, 0), "q─qq");
+        t.advance(b"\x0e\x1bcq");
+        assert_eq!(row_text(&t, 0), "q");
     }
 
     #[test]
