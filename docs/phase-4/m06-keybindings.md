@@ -1,6 +1,6 @@
 # Phase 4, milestone 6 — Configurable keybindings
 
-[Phase 4](README.md) · In review (the checks by hand are pending)
+[Phase 4](README.md) · Done 2026-12-16
 
 ## Goal
 
@@ -70,7 +70,7 @@ ConPTY.
 | Done when | Result |
 |---|---|
 | The keymap tests pass: parsing, an override, an unbind, labels read back | **Pass**: `cargo test -p brizna-app keymap` (12 tests in `keymap.rs`, and the palette's) and `brizna-config`'s `keys`: every action name and named key, `f1` … `f24`, malformed chords; an override, an unbind and an action with two chords; unknown names skipped with the rest kept; `labels_round_trip` on the defaults and on a user table using every kind of key; digits by physical key, letters by logical key; `DEFAULT_TOML`'s commented `[keys]`, uncommented, builds the default keymap |
-| A rebind, an unbind and a hot reload work by hand | _Pending_ (the owner, before the merge) |
+| A rebind, an unbind and a hot reload work by hand | **Pass**: with `"ctrl+t" = "new_tab"`, `"ctrl+shift+w" = "none"` and `"alt+enter" = "split_right"` in `config.toml`, Ctrl+T opens a tab, Ctrl+Shift+W does nothing, Alt+Enter splits right; deleting the `none` line while brizna runs brings Ctrl+Shift+W back without a restart |
 | The palette shows the effective keys | **Pass**: `palette::build` takes the labels from the `Keymap`; the `palette` screenshot sample is unchanged; a reload with a new `[keys]` redraws an open palette |
 | The keymap of a user table < 4 KiB, built at load, never per frame | **Pass**: `keymap::tests::small`: the defaults, and a user table binding every action twice, stay under 4096 B of heap; `Keymap::new` runs at load and on a reload whose `[keys]` changed; a key press scans the `Vec` and allocates nothing |
 
