@@ -113,14 +113,20 @@ and each tab's shell are reported separately (every Windows terminal needs them)
 
 ## Performance
 
-- Startup to first frame **< 150 ms**; key-to-pixel latency **≤ 1 frame**;
-  ~0% CPU when idle, at a prompt with the input editor too.
+- Startup to first frame **< 150 ms**; key-to-pixel latency **≤ 1 frame**
+  (measured with the editor: p99 7.8 ms from the key to the present that
+  shows it, always the next one); ~0% CPU when idle, at a prompt with the
+  input editor too.
 - Scrollback search: every match of 100k lines in **< 250 ms** (measured
   69 ms), never more than one frame of UI work per tick.
 - Suggestion lookup over 10k history entries: **< 1 ms** per keystroke
   (measured ~200 µs), even with no match.
 - `vtebench` in the Alacritty/WezTerm range; `cat` of 100 MB without freezing
-  the UI.
+  the UI (measured: no frame over 1.2 ms, every ping answered within a
+  frame). With the inbox ConPTY a flood runs at ~5.5 MiB/s, conhost's
+  pace, and vtebench is slower than Windows Terminal's own OpenConsole;
+  brizna itself parses ~56 MiB/s into a full 100k-line scrollback and
+  ~91 MiB/s without one ([Phase 4, milestone 4](phase-4/m04-throughput-latency.md#results)).
 
 ## Verification
 

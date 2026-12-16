@@ -50,6 +50,7 @@ cargo build                     # debug build of the app (default member)
 cargo run                       # launch brizna (debug, has a console for logs)
 cargo build --release           # LTO fat, panic=abort, target-cpu=native
 cargo test --workspace          # unit tests (term, pty, theme, config, ...)
+cargo test --release -p brizna-term --test parse_speed -- --ignored --nocapture   # Term::advance MiB/s on the corpus, no PTY
 cargo xtask mem-bench           # release build + RAM measurement vs budget
 cargo xtask mem-bench --scenario scrollback   # 100k-line scrollback budget
 cargo xtask mem-bench --scenario tabs         # per-tab / per-pane cost, returned on close

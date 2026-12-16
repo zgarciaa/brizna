@@ -37,9 +37,9 @@ once done, its results.
 | # | Milestone | Status |
 |---|---|---|
 | 1 | Phase 4 design (these documents) | Proposed 2026-12-05 |
-| 2 | [Measurement first](m02-measurement.md) | Proposed |
+| 2 | [Measurement first](m02-measurement.md) | Done 2026-12-15 |
 | 3 | [Profiling build](m03-profiling.md) | Done 2026-12-15 |
-| 4 | [Throughput and latency](m04-throughput-latency.md) | Proposed |
+| 4 | [Throughput and latency](m04-throughput-latency.md) | Done 2026-12-15 (vtebench against Windows Terminal after 5) |
 | 5 | [Windows Terminal's ConPTY](m05-openconsole.md) | Proposed |
 | 6 | [Configurable keybindings](m06-keybindings.md) | Proposed |
 | 7 | [Color emoji](m07-color-emoji.md) | Proposed |
