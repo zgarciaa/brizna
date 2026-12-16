@@ -4,9 +4,9 @@
 //! Covers what pwsh/PSReadLine, ConPTY and common TUIs use: text with
 //! autowrap and wide characters, cursor movement, erasing, line/char
 //! insertion and deletion, scroll regions, alternate screen, full SGR
-//! (16/256/truecolor, underline styles), DSR/DA, tab stops, the DEC special
-//! graphics and British charsets in G0–G3 with SI/SO, the window title via
-//! OSC 0/2, command blocks via
+//! (16/256/truecolor, underline styles), DSR/DA1–3, DECREQTPARM, tab stops,
+//! the DEC special graphics and British charsets in G0–G3 with SI/SO, the
+//! window title via OSC 0/2, command blocks via
 //! OSC 133 (`prompts.rs`, `blocks.rs`), the working directory via OSC 7
 //! and OSC 9;9 (`cwd.rs`) and grapheme clusters
 //! (zero-width codepoints join the previous cell, see `grapheme.rs`).
@@ -1449,6 +1449,17 @@ impl Perform for State {
                 self.responses.extend_from_slice(b"\x1b[?62;22;52c");
             }
             'c' if intermediates == b">" => self.responses.extend_from_slice(b"\x1b[>0;10;1c"),
+            // DA3: the unit ID as DECRPTUI, 0 as xterm reports by default.
+            'c' if intermediates == b"=" && arg(0, 0) == 0 => {
+                self.responses.extend_from_slice(b"\x1bP!|00000000\x1b\\")
+            }
+            // DECREQTPARM, xterm's answer: no parity, 8 bits, 38400 baud
+            // both ways (128), clock multiplier 1, no flags; unsolicited
+            // (2) for a request of 0, solicited (3) for 1.
+            'x' if plain && arg(0, 0) <= 1 => {
+                let reply: &[u8] = if arg(0, 0) == 0 { b"\x1b[2;1;1;128;128;1;0x" } else { b"\x1b[3;1;1;128;128;1;0x" };
+                self.responses.extend_from_slice(reply);
+            }
             'd' => {
                 let row = arg(0, 1) - 1;
                 let col = self.cursor.col;
@@ -1933,6 +1944,22 @@ mod tests {
         assert_eq!(row_text(&t, 0), "q─qq");
         t.advance(b"\x0e\x1bcq");
         assert_eq!(row_text(&t, 0), "q");
+    }
+
+    #[test]
+    fn decreqtparm_and_da3() {
+        let mut t = Term::new(10, 2, 0);
+        // DECREQTPARM: requests 0 and 1 get reports 2 and 3, xterm's values;
+        // anything else is ignored.
+        t.advance(b"\x1b[x\x1b[1x\x1b[2x");
+        let mut out = Vec::new();
+        t.take_responses(&mut out);
+        assert_eq!(out, b"\x1b[2;1;1;128;128;1;0x\x1b[3;1;1;128;128;1;0x");
+        // DA3: unit ID 0 as a DECRPTUI string.
+        t.advance(b"\x1b[=c\x1b[=0c\x1b[=1c");
+        out.clear();
+        t.take_responses(&mut out);
+        assert_eq!(out, b"\x1bP!|00000000\x1b\\\x1bP!|00000000\x1b\\");
     }
 
     #[test]
