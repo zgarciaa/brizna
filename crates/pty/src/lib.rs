@@ -4,14 +4,21 @@
 //! the read/write ends as blocking `File`s (meant for one reader and one
 //! writer thread per tab). Child-exit notification uses the system thread
 //! pool (`RegisterWaitForSingleObject`), so it costs no dedicated thread.
+//!
+//! Two ConPTYs behind one table of function pointers: the one inbox in
+//! Windows (`CreatePseudoConsole` and its family, with conhost), and
+//! Windows Terminal's (`conpty.dll` with `OpenConsole.exe`), used when both
+//! files sit next to the exe ([`Conpty`]).
 
 use std::ffi::c_void;
 use std::fs::File;
 use std::io;
 use std::os::windows::io::FromRawHandle;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
 use windows::Win32::System::Console::{COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LoadLibraryExW};
 use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
@@ -20,7 +27,7 @@ use windows::Win32::System::Threading::{
     STARTUPINFOEXW, TerminateProcess, UnregisterWaitEx, UpdateProcThreadAttribute, WT_EXECUTEONLYONCE,
     WaitForSingleObject,
 };
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{HRESULT, PCWSTR, PWSTR, s, w};
 
 #[derive(Clone, Debug)]
 pub struct PtyConfig {
@@ -32,6 +39,138 @@ pub struct PtyConfig {
     pub env: Vec<(String, String)>,
     pub cols: u16,
     pub rows: u16,
+    /// The ConPTY the child runs in.
+    pub conpty: Conpty,
+}
+
+/// Which ConPTY to run a child in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Conpty {
+    /// The bundled one when [`BUNDLED_FILES`] all sit next to the exe,
+    /// else the inbox one.
+    #[default]
+    Auto,
+    /// The one in Windows, whose host is the system's conhost.
+    Inbox,
+    /// Windows Terminal's `conpty.dll`, which starts the `OpenConsole.exe`
+    /// beside it. Without the files, or when the DLL fails to load or to
+    /// create a pseudo console, the inbox one is used instead (logged once):
+    /// a terminal that cannot start a shell is worse than an old console
+    /// host.
+    Bundled,
+}
+
+/// The files of Windows Terminal's ConPTY, taken only from the exe's folder.
+pub const BUNDLED_FILES: [&str; 2] = ["conpty.dll", "OpenConsole.exe"];
+
+/// `PSEUDOCONSOLE_GLYPH_WIDTH_WCSWIDTH` (Windows Terminal's `conpty.h`):
+/// OpenConsole lays text out one codepoint at a time with wcswidth's
+/// widths, as `brizna-term` does, so the cursor does not drift from where
+/// the shell put it. The inbox ConPTY lays text out that way already and
+/// takes no such flag.
+const GLYPH_WIDTH_WCSWIDTH: u32 = 0x10;
+
+type CreateFn = unsafe extern "system" fn(COORD, HANDLE, HANDLE, u32, *mut HPCON) -> HRESULT;
+type ResizeFn = unsafe extern "system" fn(HPCON, COORD) -> HRESULT;
+type CloseFn = unsafe extern "system" fn(HPCON);
+
+/// One ConPTY's entry points.
+struct Api {
+    create: CreateFn,
+    resize: ResizeFn,
+    close: CloseFn,
+    /// Flags for `create`.
+    flags: u32,
+    kind: Conpty,
+}
+
+unsafe extern "system" fn inbox_create(
+    size: COORD,
+    input: HANDLE,
+    output: HANDLE,
+    flags: u32,
+    hpc: *mut HPCON,
+) -> HRESULT {
+    match unsafe { CreatePseudoConsole(size, input, output, flags) } {
+        Ok(h) => {
+            unsafe { *hpc = h };
+            HRESULT(0)
+        }
+        Err(e) => e.code(),
+    }
+}
+
+unsafe extern "system" fn inbox_resize(hpc: HPCON, size: COORD) -> HRESULT {
+    match unsafe { ResizePseudoConsole(hpc, size) } {
+        Ok(()) => HRESULT(0),
+        Err(e) => e.code(),
+    }
+}
+
+unsafe extern "system" fn inbox_close(hpc: HPCON) {
+    unsafe { ClosePseudoConsole(hpc) }
+}
+
+static INBOX: Api =
+    Api { create: inbox_create, resize: inbox_resize, close: inbox_close, flags: 0, kind: Conpty::Inbox };
+
+/// The exe's folder, where the bundled ConPTY's files must be.
+fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe().ok()?.parent().map(Path::to_path_buf)
+}
+
+/// Whether every one of [`BUNDLED_FILES`] sits next to the exe.
+pub fn bundled_present() -> bool {
+    exe_dir().is_some_and(|d| BUNDLED_FILES.iter().all(|f| d.join(f).is_file()))
+}
+
+/// Loads `conpty.dll` from the exe's folder (never the current directory
+/// or the PATH) and resolves its exports. The module stays loaded for the
+/// rest of the process.
+fn load_bundled() -> Result<Api, String> {
+    if !bundled_present() {
+        return Err(format!("{} not both next to the exe", BUNDLED_FILES.join(" and ")));
+    }
+    unsafe {
+        let module = LoadLibraryExW(w!("conpty.dll"), None, LOAD_LIBRARY_SEARCH_APPLICATION_DIR)
+            .map_err(|e| format!("conpty.dll: {}", e.message()))?;
+        let missing = |name: &str| format!("conpty.dll has no {name}");
+        let create =
+            GetProcAddress(module, s!("ConptyCreatePseudoConsole")).ok_or(missing("ConptyCreatePseudoConsole"))?;
+        let resize =
+            GetProcAddress(module, s!("ConptyResizePseudoConsole")).ok_or(missing("ConptyResizePseudoConsole"))?;
+        let close =
+            GetProcAddress(module, s!("ConptyClosePseudoConsole")).ok_or(missing("ConptyClosePseudoConsole"))?;
+        // The signatures of Windows Terminal's `conpty.h`.
+        Ok(Api {
+            create: std::mem::transmute::<unsafe extern "system" fn() -> isize, CreateFn>(create),
+            resize: std::mem::transmute::<unsafe extern "system" fn() -> isize, ResizeFn>(resize),
+            close: std::mem::transmute::<unsafe extern "system" fn() -> isize, CloseFn>(close),
+            flags: GLYPH_WIDTH_WCSWIDTH,
+            kind: Conpty::Bundled,
+        })
+    }
+}
+
+/// The bundled ConPTY, loaded on first use. When it cannot be used it
+/// says why, once.
+fn bundled() -> Option<&'static Api> {
+    static BUNDLED: OnceLock<Option<Api>> = OnceLock::new();
+    BUNDLED
+        .get_or_init(|| {
+            load_bundled().map_err(|e| eprintln!("conpty: bundled ConPTY not used, {e}; using the inbox one")).ok()
+        })
+        .as_ref()
+}
+
+fn api(choice: Conpty) -> &'static Api {
+    let bundled = match choice {
+        Conpty::Inbox => None,
+        // Files there but unusable are worth a line, no files are not.
+        Conpty::Auto => bundled_present().then(bundled).flatten(),
+        Conpty::Bundled => bundled(),
+    };
+    bundled.unwrap_or(&INBOX)
 }
 
 type ExitCallback = Box<dyn FnOnce(u32) + Send + 'static>;
@@ -48,6 +187,7 @@ struct ExitCtx {
 
 pub struct Pty {
     hpc: HPCON,
+    api: &'static Api,
     process: HANDLE,
     pid: u32,
     watch: Option<ExitWatch>,
@@ -141,25 +281,29 @@ impl Pty {
                 return Err(win_err(e));
             }
             let size = COORD { X: cfg.cols.max(1) as i16, Y: cfg.rows.max(1) as i16 };
-            let hpc = CreatePseudoConsole(size, in_r, out_w, 0);
+            let mut api = api(cfg.conpty);
+            let mut hpc = HPCON::default();
+            let mut hr = (api.create)(size, in_r, out_w, api.flags, &mut hpc);
+            if hr.is_err() && api.kind == Conpty::Bundled {
+                eprintln!("conpty: the bundled ConPTY failed ({}), using the inbox one", hr.message());
+                api = &INBOX;
+                hr = (api.create)(size, in_r, out_w, api.flags, &mut hpc);
+            }
             // ConPTY duplicates the ends it needs.
             let _ = CloseHandle(in_r);
             let _ = CloseHandle(out_w);
-            let hpc = match hpc {
-                Ok(h) => h,
-                Err(e) => {
-                    let _ = CloseHandle(in_w);
-                    let _ = CloseHandle(out_r);
-                    return Err(win_err(e));
-                }
-            };
+            if let Err(e) = hr.ok() {
+                let _ = CloseHandle(in_w);
+                let _ = CloseHandle(out_r);
+                return Err(win_err(e));
+            }
             let reader = File::from_raw_handle(out_r.0);
             let writer = File::from_raw_handle(in_w.0);
 
             match Self::create_process(hpc, cfg) {
-                Ok((process, pid)) => Ok((Pty { hpc, process, pid, watch: None }, reader, writer)),
+                Ok((process, pid)) => Ok((Pty { hpc, api, process, pid, watch: None }, reader, writer)),
                 Err(e) => {
-                    ClosePseudoConsole(hpc);
+                    (api.close)(hpc);
                     Err(e)
                 }
             }
@@ -224,9 +368,14 @@ impl Pty {
         self.pid
     }
 
+    /// The ConPTY the child runs in: `Inbox` or `Bundled`, never `Auto`.
+    pub fn conpty(&self) -> Conpty {
+        self.api.kind
+    }
+
     pub fn resize(&self, cols: u16, rows: u16) -> io::Result<()> {
         let size = COORD { X: cols.max(1) as i16, Y: rows.max(1) as i16 };
-        unsafe { ResizePseudoConsole(self.hpc, size).map_err(win_err) }
+        unsafe { (self.api.resize)(self.hpc, size).ok().map_err(win_err) }
     }
 
     /// Calls `callback(exit_code)` (from a system thread-pool thread) when
@@ -291,7 +440,7 @@ impl Drop for Pty {
             }
             // Closes conhost/OpenConsole; the child gets CTRL_CLOSE_EVENT and
             // the reader sees EOF.
-            ClosePseudoConsole(self.hpc);
+            (self.api.close)(self.hpc);
             let _ = CloseHandle(self.process);
         }
     }
@@ -301,6 +450,7 @@ impl Drop for Pty {
 mod tests {
     use super::*;
     use std::io::Read;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn quoting() {
@@ -327,19 +477,22 @@ mod tests {
         assert_eq!(names, sorted);
     }
 
-    #[test]
-    fn spawn_cmd_echo() {
+    /// Runs `program args` in `conpty` until it exits and its output holds
+    /// `until`; returns the pty and the output.
+    fn run(conpty: Conpty, program: &str, args: &[&str], env: &[(&str, &str)], until: &str) -> (Pty, String) {
         let cfg = PtyConfig {
-            program: "cmd.exe".into(),
-            args: vec!["/c".into(), "echo hello-pty %BRIZNA_PTY_TEST%".into()],
+            program: program.into(),
+            args: args.iter().map(|a| a.to_string()).collect(),
             cwd: None,
-            env: vec![("BRIZNA_PTY_TEST".into(), "hello-env".into())],
+            env: env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             cols: 80,
             rows: 24,
+            conpty,
         };
         let (mut pty, mut reader, _writer) = Pty::spawn(&cfg).expect("spawn");
         let (tx, rx) = std::sync::mpsc::channel();
         pty.on_exit(move |code| tx.send(code).unwrap()).unwrap();
+        let want = until.to_string();
         let reader_thread = std::thread::spawn(move || {
             let mut out = Vec::new();
             let mut buf = [0u8; 4096];
@@ -348,16 +501,213 @@ mod tests {
                     break;
                 }
                 out.extend_from_slice(&buf[..n]);
-                if String::from_utf8_lossy(&out).contains("hello-env") {
+                if String::from_utf8_lossy(&out).contains(&want) {
                     break;
                 }
             }
             out
         });
-        let code = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("exit");
+        let code = rx.recv_timeout(Duration::from_secs(20)).expect("exit");
         assert_eq!(code, 0);
-        drop(pty);
+        // The reader stops at `until`; the pty stays open until dropped.
+        let end = Instant::now() + Duration::from_secs(5);
+        while !reader_thread.is_finished() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(reader_thread.is_finished(), "no {until:?} from {program}");
         let out = reader_thread.join().unwrap();
-        assert!(String::from_utf8_lossy(&out).contains("hello-pty hello-env"));
+        (pty, String::from_utf8_lossy(&out).into_owned())
+    }
+
+    fn echo(conpty: Conpty) -> (Pty, String) {
+        let args = ["/c", "echo hello-pty %BRIZNA_PTY_TEST%"];
+        run(conpty, "cmd.exe", &args, &[("BRIZNA_PTY_TEST", "hello-env")], "hello-env")
+    }
+
+    #[test]
+    fn spawn_cmd_echo() {
+        let (pty, out) = echo(Conpty::Inbox);
+        assert_eq!(pty.conpty(), Conpty::Inbox);
+        assert!(out.contains("hello-pty hello-env"));
+    }
+
+    /// Copies the bundled ConPTY's files next to this test binary (under
+    /// `target\<profile>\`) from the nearest folder above it that has them:
+    /// `target\<profile>`, where `cargo xtask fetch-conpty` puts them. False
+    /// when there is none.
+    fn stage_bundled() -> bool {
+        let here = exe_dir().unwrap();
+        let has = |d: &Path| BUNDLED_FILES.iter().all(|f| d.join(f).is_file());
+        if has(&here) {
+            return true;
+        }
+        let Some(from) = here.ancestors().skip(1).find(|d| has(d)) else { return false };
+        BUNDLED_FILES.iter().all(|f| std::fs::copy(from.join(f), here.join(f)).is_ok())
+    }
+
+    /// The names of this process's child processes.
+    fn children() -> Vec<String> {
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+        };
+        let me = std::process::id();
+        let mut names = Vec::new();
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).unwrap();
+            let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let mut ok = Process32FirstW(snap, &mut e).is_ok();
+            while ok {
+                if e.th32ParentProcessID == me {
+                    let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+                    names.push(String::from_utf16_lossy(&e.szExeFile[..len]));
+                }
+                ok = Process32NextW(snap, &mut e).is_ok();
+            }
+            let _ = CloseHandle(snap);
+        }
+        names
+    }
+
+    /// Needs `cargo xtask fetch-conpty` first. The echo through Windows
+    /// Terminal's ConPTY, whose host is the OpenConsole beside the DLL (the
+    /// DLL would fall back to conhost without it).
+    #[test]
+    #[ignore]
+    fn live_bundled_echo() {
+        assert!(stage_bundled(), "run `cargo xtask fetch-conpty` first");
+        let (pty, out) = echo(Conpty::Bundled);
+        assert_eq!(pty.conpty(), Conpty::Bundled);
+        assert!(out.contains("hello-pty hello-env"), "{out:?}");
+        drop(pty);
+        // The host while a shell runs: `Auto` takes the bundled one too,
+        // `Inbox` does not.
+        for (choice, host) in
+            [(Conpty::Bundled, "OpenConsole.exe"), (Conpty::Auto, "OpenConsole.exe"), (Conpty::Inbox, "conhost.exe")]
+        {
+            let cfg = PtyConfig {
+                program: "cmd.exe".into(),
+                args: vec!["/k".into()],
+                cwd: None,
+                env: Vec::new(),
+                cols: 80,
+                rows: 24,
+                conpty: choice,
+            };
+            let (pty, _reader, _writer) = Pty::spawn(&cfg).expect("spawn");
+            std::thread::sleep(Duration::from_millis(500));
+            let kids = children();
+            let hosts: Vec<_> = kids
+                .iter()
+                .filter(|k| k.eq_ignore_ascii_case("OpenConsole.exe") || k.eq_ignore_ascii_case("conhost.exe"))
+                .collect();
+            assert!(hosts.len() == 1 && hosts[0].eq_ignore_ascii_case(host), "{choice:?}: {kids:?}");
+            drop(pty);
+        }
+    }
+
+    /// What `probe_child` writes, one line each: a label and the sequence.
+    const PROBES: &[(&str, &str)] = &[
+        ("sgr58-colon-rgb", "\x1b[4;58:2:255:0:0mA\x1b[0m"),
+        ("sgr58-colon-rgb-cs", "\x1b[4;58:2::255:0:0mB\x1b[0m"),
+        ("sgr58-colon-idx", "\x1b[4;58:5:1mC\x1b[0m"),
+        ("sgr58-semi-idx", "\x1b[4;58;5;1mD\x1b[0m"),
+        ("sgr58-semi-rgb", "\x1b[4;58;2;255;0;0mE\x1b[0m"),
+        ("osc8-id", "\x1b]8;id=probe7;https://example.com/\x1b\\F\x1b]8;;\x1b\\"),
+        ("osc133", "\x1b]133;A\x07G\x1b]133;D;0\x07"),
+        ("osc7", "\x1b]7;file://host/C:/probe\x07H"),
+        ("kitty-push", "\x1b[>1uI\x1b[<u"),
+        ("deccolm", "\x1b[?40h\x1b[?3hJ\x1b[?3l"),
+    ];
+
+    /// The child of `live_probe`: with `BRIZNA_PROBE` set, writes every
+    /// probe to its console with VT processing on, between `<label>{` and
+    /// `}`, then `PROBE-END`. Without it, does nothing.
+    #[test]
+    fn probe_child() {
+        use std::io::Write;
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::System::Console::{
+            CONSOLE_MODE, DISABLE_NEWLINE_AUTO_RETURN, ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+            GetConsoleMode, SetConsoleMode,
+        };
+        if std::env::var_os("BRIZNA_PROBE").is_none() {
+            return;
+        }
+        let mut out = std::fs::OpenOptions::new().read(true).write(true).open("CONOUT$").unwrap();
+        unsafe {
+            let h = HANDLE(out.as_raw_handle());
+            let mut mode = CONSOLE_MODE::default();
+            GetConsoleMode(h, &mut mode).unwrap();
+            let vt = ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN;
+            SetConsoleMode(h, mode | vt).unwrap();
+        }
+        for (label, seq) in PROBES {
+            write!(out, "{label}{{{seq}}}\r\n").unwrap();
+            out.flush().unwrap();
+            // Each in its own frame: conhost paints at most 60 times a second.
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        write!(out, "PROBE-END\r\n").unwrap();
+        out.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+    }
+
+    /// `s` with escapes and controls visible.
+    fn visible(s: &str) -> String {
+        s.chars()
+            .map(|c| match c {
+                '\x1b' => "␛".to_string(),
+                '\x07' => "␇".to_string(),
+                c if c.is_control() => format!("\\x{:02x}", c as u32),
+                c => c.to_string(),
+            })
+            .collect()
+    }
+
+    /// Where label `label`'s line starts in `out`: the label, then `{` or,
+    /// when conhost moved a sequence ahead of the text, an escape.
+    fn label_at(out: &str, label: &str) -> Option<usize> {
+        out.match_indices(label).map(|(i, _)| i).find(|&i| out[i + label.len()..].starts_with(['{', '\x1b']))
+    }
+
+    /// The whole output of the probes through `conpty`, and each probe's
+    /// line in it, without its label.
+    fn probe(conpty: Conpty) -> (String, Vec<String>) {
+        let me = std::env::current_exe().unwrap();
+        let args = ["--exact", "tests::probe_child", "--test-threads=1", "--quiet"];
+        let (pty, out) = run(conpty, &me.to_string_lossy(), &args, &[("BRIZNA_PROBE", "1")], "PROBE-END");
+        assert_eq!(pty.conpty(), conpty);
+        let lines = PROBES
+            .iter()
+            .enumerate()
+            .map(|(n, (label, _))| {
+                let Some(start) = label_at(&out, label) else { return "(not found)".to_string() };
+                let next = PROBES.get(n + 1).and_then(|(l, _)| label_at(&out, l)).or_else(|| out.find("PROBE-END"));
+                let end = next.filter(|&e| e > start).unwrap_or(out.len());
+                out[start + label.len()..end].trim_end_matches("\r\n").to_string()
+            })
+            .collect();
+        (out, lines)
+    }
+
+    /// Needs `cargo xtask fetch-conpty` first; run with `--nocapture`.
+    /// Prints what each ConPTY makes of the probes, and checks that both
+    /// pass the shell integration's OSC 133 and OSC 7 through untouched.
+    /// The inbox one paints a frame at a time and may move a sequence it
+    /// passes through ahead of the text written before it.
+    #[test]
+    #[ignore]
+    fn live_probe() {
+        assert!(stage_bundled(), "run `cargo xtask fetch-conpty` first");
+        let (inbox_out, inbox) = probe(Conpty::Inbox);
+        let (bundled_out, bundled) = probe(Conpty::Bundled);
+        for ((label, seq), (a, b)) in PROBES.iter().zip(inbox.iter().zip(&bundled)) {
+            println!("{label}\n  sent     {}\n  inbox    {}\n  bundled  {}", visible(seq), visible(a), visible(b));
+        }
+        for out in [&inbox_out, &bundled_out] {
+            for seq in ["\x1b]133;A\x07", "\x1b]133;D;0\x07", "\x1b]7;file://host/C:/probe\x07"] {
+                assert!(out.contains(seq), "no {} in {}", visible(seq), visible(out));
+            }
+        }
     }
 }
