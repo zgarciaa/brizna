@@ -22,6 +22,48 @@ pub struct Config {
     pub editor: EditorConfig,
     pub blocks: BlocksConfig,
     pub gpu: GpuPreference,
+    pub keys: Keys,
+}
+
+/// The `[keys]` table: chords to actions, as written. The app resolves
+/// them over its default keymap (`crates/app/src/keymap.rs`), logging and
+/// skipping the entries it cannot use; here they are only read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Keys(pub Vec<KeyBinding>);
+
+/// One `"chord" = "action"` entry of `[keys]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyBinding {
+    /// As written, e.g. `ctrl+shift+t`.
+    pub chord: String,
+    /// As written, e.g. `new_tab` or `none`.
+    pub action: String,
+    /// The entry's line in the file (1-based), for the app's messages.
+    /// Holds the key's byte offset until `parse` converts it.
+    pub line: usize,
+}
+
+impl<'de> Deserialize<'de> for Keys {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = Keys;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a table of \"chord\" = \"action\" strings")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Keys, A::Error> {
+                let mut out = Vec::new();
+                while let Some((chord, action)) = map.next_entry::<toml::Spanned<String>, String>()? {
+                    let line = chord.span().start;
+                    out.push(KeyBinding { chord: chord.into_inner(), action, line });
+                }
+                // The parser's table is sorted by key: back to file order.
+                out.sort_by_key(|b| b.line);
+                Ok(Keys(out))
+            }
+        }
+        d.deserialize_map(Visit)
+    }
 }
 
 /// Command block cards (with the shell integration's marks).
@@ -246,6 +288,45 @@ anchor = "bottom"
 [blocks]
 # Blank rows above and below every command's card: 0 or 1.
 padding = 1
+
+[keys]
+# "chord" = "action". A chord is ctrl, shift and alt in any order, then a
+# letter, a digit or a key (tab, enter, esc, space, backspace, up, down,
+# left, right, home, end, pageup, pagedown, insert, delete, f1 to f24,
+# plus, minus), joined by "+". An entry replaces the default of its chord;
+# "none" removes it. An action can have several chords. Ctrl+Alt+letter
+# is AltGr on many layouts: binding one loses the character it types.
+# The defaults:
+# "ctrl+shift+t" = "new_tab"
+# "ctrl+shift+w" = "close_pane"
+# "ctrl+tab" = "next_tab"
+# "ctrl+shift+tab" = "prev_tab"
+# "ctrl+1" = "go_to_tab_1"
+# "ctrl+2" = "go_to_tab_2"
+# "ctrl+3" = "go_to_tab_3"
+# "ctrl+4" = "go_to_tab_4"
+# "ctrl+5" = "go_to_tab_5"
+# "ctrl+6" = "go_to_tab_6"
+# "ctrl+7" = "go_to_tab_7"
+# "ctrl+8" = "go_to_tab_8"
+# "ctrl+9" = "last_tab"
+# "ctrl+shift+d" = "split_right"
+# "ctrl+shift+e" = "split_down"
+# "ctrl+alt+left" = "focus_pane_left"
+# "ctrl+alt+right" = "focus_pane_right"
+# "ctrl+alt+up" = "focus_pane_up"
+# "ctrl+alt+down" = "focus_pane_down"
+# "ctrl+shift+n" = "new_window"
+# "ctrl+shift+up" = "prev_prompt"
+# "ctrl+shift+down" = "next_prompt"
+# "ctrl+shift+f" = "search"
+# "ctrl+shift+p" = "palette"
+# "ctrl+shift+c" = "copy"
+# "ctrl+c" = "copy"
+# "ctrl+v" = "paste"
+# "ctrl+shift+v" = "paste"
+# Copy with nothing selected leaves a chord without shift to the shell
+# (ctrl+c is ^C then).
 "#;
 
 pub fn config_path() -> Option<PathBuf> {
@@ -344,6 +425,9 @@ pub fn save_window_state(s: WindowState) -> Result<(), String> {
 
 pub fn parse(text: &str) -> Result<Config, String> {
     let mut cfg: Config = toml::from_str(text).map_err(|e| e.to_string())?;
+    for b in &mut cfg.keys.0 {
+        b.line = text.get(..b.line).map_or(0, |t| t.matches('\n').count() + 1);
+    }
     cfg.font.size = cfg.font.size.clamp(6.0, 72.0);
     cfg.font.line_height = cfg.font.line_height.clamp(1.0, 2.5);
     cfg.window.padding = cfg.window.padding.clamp(0.0, 64.0);
@@ -447,6 +531,26 @@ mod tests {
         let c = parse(&open).unwrap();
         assert_eq!(c.shell.program.as_deref(), Some("pwsh.exe"));
         assert!(c.shell.cwd.is_some());
+    }
+
+    #[test]
+    fn keys() {
+        assert!(parse("").unwrap().keys.0.is_empty());
+        assert!(parse("[keys]\n").unwrap().keys.0.is_empty());
+        // File order and lines, whatever the keys sort to.
+        let text = "theme = \"dark\"\n\n[keys]\n\"ctrl+t\" = \"new_tab\"\n# c\n\"alt+enter\" = \"split_right\"\n\
+                    \"Ctrl+Shift+W\" = \"none\"\n";
+        let k = parse(text).unwrap().keys.0;
+        let got: Vec<_> = k.iter().map(|b| (b.chord.as_str(), b.action.as_str(), b.line)).collect();
+        assert_eq!(got, [("ctrl+t", "new_tab", 4), ("alt+enter", "split_right", 6), ("Ctrl+Shift+W", "none", 7)]);
+        // Names are the app's to check; only the shape is the config's.
+        assert_eq!(parse("[keys]\n\"nope\" = \"nothing\"\n").unwrap().keys.0.len(), 1);
+        assert!(parse("[keys]\n\"ctrl+t\" = 1\n").is_err());
+        assert!(parse("[keys]\n\"ctrl+t\" = [\"new_tab\"]\n").is_err());
+        assert!(parse("keys = \"ctrl+t\"\n").is_err());
+        // An inline table reads the same.
+        let k = parse("keys = { \"ctrl+t\" = \"new_tab\" }\n").unwrap().keys.0;
+        assert_eq!((k[0].chord.as_str(), k[0].line), ("ctrl+t", 1));
     }
 
     #[test]
