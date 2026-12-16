@@ -63,7 +63,15 @@ impl Session {
             let stem = Path::new(&program).file_stem().map_or_else(|| program.clone(), |s| s.to_string_lossy().into());
             let kind = ShellKind::of(&stem);
             let l = shell::launch(kind, &args, cfg.shell.integration, start, cwd.clone());
-            let pc = PtyConfig { program, args: l.args, cwd: l.cwd, env: l.env, cols: cols as u16, rows: rows as u16 };
+            let pc = PtyConfig {
+                program,
+                args: l.args,
+                cwd: l.cwd,
+                env: l.env,
+                cols: cols as u16,
+                rows: rows as u16,
+                conpty: brizna_pty::Conpty::Auto,
+            };
             match Pty::spawn(&pc) {
                 Ok(s) => {
                     spawned = Some((s, stem, kind));

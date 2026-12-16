@@ -414,6 +414,7 @@ mod tests {
                 env: l.env,
                 cols: 100,
                 rows: 30,
+                conpty: brizna_pty::Conpty::Inbox,
             };
             let (pty, mut reader, writer) = brizna_pty::Pty::spawn(&cfg).expect("spawn");
             let (tx, rx) = std::sync::mpsc::channel();
