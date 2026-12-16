@@ -13,7 +13,7 @@
 //! keystroke reuses the match list, reserved for the whole table.
 
 use crate::editor::Editor;
-use crate::keymap::{self, Action};
+use crate::keymap::{Action, Keymap};
 use crate::panes::Toward;
 use crate::search::{self, Field};
 use brizna_config::ThemeChoice;
@@ -66,6 +66,8 @@ pub const ITEMS: &[Item] = &[
     key("Search the scrollback", Action::Search),
     cmd("Copy last command", PaletteAction::CopyLastCommand),
     cmd("Copy last output", PaletteAction::CopyLastOutput),
+    key("Copy selection", Action::Copy),
+    key("Paste", Action::Paste),
     key("Previous prompt", Action::PrevPrompt),
     key("Next prompt", Action::NextPrompt),
     key("Next tab", Action::NextTab),
@@ -92,10 +94,10 @@ pub const ITEMS: &[Item] = &[
     cmd("Open the config folder", PaletteAction::OpenConfigFolder),
 ];
 
-/// The keys an item shows at its right.
-pub fn keys(a: PaletteAction) -> Option<&'static str> {
+/// The keys an item shows at its right, from the effective keymap.
+pub fn keys(a: PaletteAction, keymap: &Keymap) -> Option<&str> {
     match a {
-        PaletteAction::Key(a) => keymap::keys(a),
+        PaletteAction::Key(a) => keymap.keys(a),
         _ => None,
     }
 }
@@ -370,12 +372,26 @@ const RESERVED_RUNS: usize = 8;
 pub fn reserve(scene: &mut Scene) {
     scene.over.reserve(8 + MAX_ROWS * (3 + RESERVED_RUNS) + 2);
     let longest = ITEMS.iter().map(|i| i.label.len()).max().unwrap_or(0);
-    scene.text.reserve(MAX_CHARS * 4 + MAX_ROWS * (longest + 16));
+    scene.text.reserve(MAX_CHARS * 4 + MAX_ROWS * (longest + KEYS_LEN));
 }
+
+/// The longest keys a row shows: `Ctrl+Alt+Shift+Backspace`.
+const KEYS_LEN: usize = 24;
 
 /// Draws the palette near the top of the window's client area `win`
 /// (physical px) and remembers where it and its rows are, for clicks.
-pub fn build(scene: &mut Scene, p: &mut Palette, win: Rect, theme: &Theme, um: UiMetrics, scale: f64, focused: bool) {
+/// Each action shows its keys from `keymap`.
+#[allow(clippy::too_many_arguments)]
+pub fn build(
+    scene: &mut Scene,
+    p: &mut Palette,
+    win: Rect,
+    theme: &Theme,
+    um: UiMetrics,
+    scale: f64,
+    focused: bool,
+    keymap: &Keymap,
+) {
     let s = |v: f32| (v * scale as f32).round();
     let line = (scale as f32).round().max(1.0);
     let adv = um.advance.max(1) as f32;
@@ -464,7 +480,7 @@ pub fn build(scene: &mut Scene, p: &mut Palette, win: Rect, theme: &Theme, um: U
         }
         // The keys at the right, the label up to them.
         let mut limit = x + w - inset;
-        if let Some(k) = keys(item.action) {
+        if let Some(k) = keys(item.action, keymap) {
             let kw = search::width(k) as f32 * adv;
             let kx = (x + w - inset - kw).max(qx);
             let t = scene.text(k, kx, ty, kw, theme.tab_text_inactive.0, false);
@@ -623,13 +639,13 @@ mod tests {
 
     #[test]
     fn every_keymap_action_is_in_the_table() {
-        for a in keymap::ALL {
+        for a in crate::keymap::ALL {
             if matches!(a, Action::CancelDrag | Action::Palette) {
                 continue;
             }
             let found = ITEMS.iter().filter(|i| i.action == PaletteAction::Key(a)).count();
             assert_eq!(found, 1, "{a:?}");
-            assert!(keymap::keys(a).is_some());
+            assert!(Keymap::default().keys(a).is_some());
         }
         for item in ITEMS {
             assert!(item.label.chars().count() < MAX_CHARS, "{}", item.label);
@@ -678,6 +694,7 @@ mod tests {
         let win = Rect::new(0.0, 0.0, 1400.0, 800.0);
         let mut scene = Scene::default();
         let mut p = Palette::new();
+        let km = Keymap::default();
         let caps = p.matches.capacity();
         reserve(&mut scene);
         let before = (scene.over.capacity(), scene.text.capacity());
@@ -690,7 +707,7 @@ mod tests {
             for _ in 0..3 {
                 p.move_by(1, false);
                 scene.reset(0, 0.0, Default::default());
-                build(&mut scene, &mut p, win, &brizna_theme::DARK, um, 1.0, true);
+                build(&mut scene, &mut p, win, &brizna_theme::DARK, um, 1.0, true, &km);
                 assert_eq!((scene.over.capacity(), scene.text.capacity()), before, "{query:?}");
             }
         }
@@ -705,10 +722,11 @@ mod tests {
         let win = Rect::new(0.0, 0.0, 1400.0, 800.0);
         let mut scene = Scene::default();
         let mut p = Palette::new();
-        build(&mut scene, &mut p, win, &brizna_theme::DARK, um, 1.0, true);
+        let km = Keymap::default();
+        build(&mut scene, &mut p, win, &brizna_theme::DARK, um, 1.0, true, &km);
         assert_eq!(p.shown, MAX_ROWS);
         p.move_by(-1, false);
-        build(&mut scene, &mut p, win, &brizna_theme::DARK, um, 1.0, true);
+        build(&mut scene, &mut p, win, &brizna_theme::DARK, um, 1.0, true, &km);
         assert_eq!(p.top, p.len() - MAX_ROWS);
         // The last row shown is the selected one.
         let y = p.list.y + p.list.h - 1.0;
@@ -721,7 +739,7 @@ mod tests {
         assert!(p.selected < MAX_ROWS);
         // A short window shows fewer rows.
         let short = Rect::new(0.0, 0.0, 400.0, 300.0);
-        build(&mut scene, &mut p, short, &brizna_theme::DARK, um, 1.0, true);
+        build(&mut scene, &mut p, short, &brizna_theme::DARK, um, 1.0, true, &km);
         assert!(p.shown < MAX_ROWS && p.shown >= 1);
         assert_eq!(p.rect.w, 400.0 - 2.0 * SIDE);
     }

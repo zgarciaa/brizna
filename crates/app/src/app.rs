@@ -19,7 +19,7 @@ use crate::history::{self, History};
 use crate::input::{
     ALT_ENTER, ALT_V, Mods, Win32Key, encode_key, encode_paste, encode_win32, is_modifier, shift_enter_as_alt,
 };
-use crate::keymap::{self, Action as KeyAction};
+use crate::keymap::{Action as KeyAction, Keymap};
 use crate::kitty;
 use crate::links;
 use crate::mouse::{self, Action, Button};
@@ -909,6 +909,9 @@ const LINES_PER_NOTCH: f64 = 3.0;
 
 pub struct App {
     cfg: Config,
+    /// The app's keys: the defaults with the config's `[keys]` over them,
+    /// built when the config loads.
+    keymap: Keymap,
     /// The size new windows open with: the last closed window's, kept in
     /// `window.toml` (`None`: the config's, and always under `BRIZNA_BENCH`).
     window_state: Option<brizna_config::WindowState>,
@@ -967,12 +970,12 @@ pub struct App {
 /// multi-line buffer reaches its shell, the prompt it is at, and whether
 /// the grid has a selection. A free function so the caller can borrow the
 /// app's other fields (the history) at the same time.
-fn editor_target(windows: &mut [WindowState], enabled: bool, w: usize) -> Option<(&mut Pane, Multiline, u64, bool)> {
+fn editor_target(windows: &mut [WindowState], enabled: bool, w: usize) -> Option<(&mut Pane, Multiline, u64)> {
     let win = &mut windows[w];
     let t = win.active;
     let pane = win.tabs[t].focused_mut();
     let enabled = enabled != pane.editor_flip;
-    let (mode, prompt, grid_sel) = {
+    let (mode, prompt) = {
         let term = pane.session.term.lock();
         dock::active_prompt(&term, enabled, pane.dock.parked)?;
         let m = term.modes();
@@ -983,9 +986,9 @@ fn editor_target(windows: &mut [WindowState], enabled: bool, w: usize) -> Option
         } else {
             Multiline::Joined
         };
-        (mode, term.prompt_count(), term.has_selection())
+        (mode, term.prompt_count())
     };
-    Some((pane, mode, prompt, grid_sel))
+    Some((pane, mode, prompt))
 }
 
 /// View cell of `pane` under `pos`: the row may be outside the view
@@ -1655,7 +1658,7 @@ impl App {
         if let Some(p) = win.palette.as_deref_mut() {
             let size = win.window.inner_size();
             let area = Rect::new(0.0, 0.0, size.width as f32, size.height as f32);
-            palette::build(&mut win.scene, p, area, theme, win.ui, win.scale, win.focused);
+            palette::build(&mut win.scene, p, area, theme, win.ui, win.scale, win.focused, &self.keymap);
         }
         if win.ui_sample {
             let (m, um) = (win.cell, win.ui);
@@ -2035,6 +2038,18 @@ impl App {
         let padding = new.window.padding != old.window.padding;
         let scrollback = new.scrollback.lines != old.scrollback.lines;
         let theme = new.theme != old.theme;
+        if new.keys != old.keys {
+            let (keymap, errors) = Keymap::new(&new.keys.0);
+            for e in errors {
+                eprintln!("{e}");
+            }
+            self.keymap = keymap;
+            for win in &self.windows {
+                if win.palette.is_some() {
+                    win.window.request_redraw();
+                }
+            }
+        }
         self.cfg = new;
         if theme {
             // A theme saved in the config wins over the palette's.
@@ -2430,7 +2445,63 @@ impl App {
                     self.open_palette(w);
                 }
             }
+            KeyAction::Copy => {
+                self.copy_key(w, true);
+            }
+            KeyAction::Paste => self.paste_key(w),
         }
+    }
+
+    /// The copy action in window `w`: the search bar's query selection
+    /// while the bar is open (else the grid's, never ^C), the grid's
+    /// selection, else the editor's. With nothing to copy it is taken only
+    /// with `shift`, so Ctrl+C goes on to the shell as ^C.
+    fn copy_key(&mut self, w: usize, shift: bool) -> bool {
+        let hwnd = self.windows[w].hwnd;
+        let win = &mut self.windows[w];
+        let pane = win.tabs[win.active].focused_mut();
+        if let Some(bar) = pane.search.as_deref() {
+            match bar.editor.selected_text() {
+                Some(text) => {
+                    if let Err(err) = clipboard::set_text(hwnd, text) {
+                        eprintln!("copy: {err}");
+                    }
+                }
+                None => self.copy_selection(w),
+            }
+            return true;
+        }
+        // The grid's selection is the newer one: a key in the editor
+        // clears it.
+        if pane.session.term.lock().has_selection() {
+            self.copy_selection(w);
+            return true;
+        }
+        if let Some((pane, ..)) = self.editor_target(w)
+            && let Some(text) = pane.editor.selected_text()
+        {
+            if let Err(err) = clipboard::set_text(hwnd, text) {
+                eprintln!("copy: {err}");
+            }
+            return true;
+        }
+        shift
+    }
+
+    /// The paste action in window `w`: into the search bar (one line)
+    /// while it is open, else into the editor or to the shell (`paste`).
+    fn paste_key(&mut self, w: usize) {
+        let hwnd = self.windows[w].hwnd;
+        let win = &mut self.windows[w];
+        let pane = win.tabs[win.active].focused_mut();
+        if let Some(bar) = pane.search.as_deref_mut() {
+            if let Some(text) = clipboard::get_text(hwnd) {
+                bar.editor.insert(&search::one_line(&text));
+            }
+            self.refresh_search(w);
+            return;
+        }
+        self.paste(w);
     }
 
     /// The theme the app shows: the palette's for this run, else the
@@ -2499,9 +2570,11 @@ impl App {
     /// releases too, so nothing reaches the shell under it.
     fn palette_key(&mut self, w: usize, event: &KeyEvent, mods: Mods) -> bool {
         let hwnd = self.windows[w].hwnd;
+        let key = &event.logical_key;
+        // The palette's own keys close it.
+        let toggle = self.keymap.action(key, event.physical_key, mods, false) == Some(KeyAction::Palette);
         let win = &mut self.windows[w];
         let Some(p) = win.palette.as_deref_mut() else { return false };
-        let key = &event.logical_key;
         if event.state != ElementState::Pressed || is_modifier(key) {
             return true;
         }
@@ -2513,7 +2586,7 @@ impl App {
                 self.swallow = Some(event.physical_key);
                 return true;
             }
-            _ if ctrl && shift && !alt && ch("p") => {
+            _ if toggle => {
                 self.close_palette(w);
                 self.swallow = Some(event.physical_key);
                 return true;
@@ -2667,7 +2740,6 @@ impl App {
     /// every key that is not the app's own (typing never reaches the
     /// shell) except Shift+PageUp / PageDown (`false`).
     fn search_key(&mut self, w: usize, event: &KeyEvent, mods: Mods) -> bool {
-        let hwnd = self.windows[w].hwnd;
         let win = &mut self.windows[w];
         let pane = win.tabs[win.active].focused_mut();
         let Some(bar) = pane.search.as_deref_mut() else { return false };
@@ -2677,7 +2749,6 @@ impl App {
         }
         let (shift, ctrl, alt) = (mods.shift, mods.ctrl, mods.alt);
         let ch = |c: &str| matches!(key, Key::Character(s) if s.eq_ignore_ascii_case(c));
-        let mut copy_grid = false;
         let e = &mut bar.editor;
         match key {
             Key::Named(NamedKey::Escape) if !ctrl && !alt => {
@@ -2707,20 +2778,7 @@ impl App {
             _ if ctrl && !alt && ch("y") => {
                 e.redo();
             }
-            _ if ctrl && !alt && ch("v") => {
-                if let Some(text) = clipboard::get_text(hwnd) {
-                    e.insert(&search::one_line(&text));
-                }
-            }
-            // The query's selection, else the grid's; never ^C.
-            _ if ctrl && !alt && ch("c") => match e.selected_text() {
-                Some(text) => {
-                    if let Err(err) = clipboard::set_text(hwnd, text) {
-                        eprintln!("copy: {err}");
-                    }
-                }
-                None => copy_grid = true,
-            },
+            // Copy and paste are the keymap's (`copy_key`, `paste_key`).
             // Other Ctrl and Alt keys do nothing here (AltGr types).
             Key::Named(_) | Key::Character(_) if (ctrl || alt) && !(ctrl && alt) => {}
             _ => {
@@ -2728,9 +2786,6 @@ impl App {
                     e.type_text(t);
                 }
             }
-        }
-        if copy_grid {
-            self.copy_selection(w);
         }
         self.refresh_search(w);
         true
@@ -3205,7 +3260,7 @@ impl App {
     }
 
     /// `editor_target` on this app's windows.
-    fn editor_target(&mut self, w: usize) -> Option<(&mut Pane, Multiline, u64, bool)> {
+    fn editor_target(&mut self, w: usize) -> Option<(&mut Pane, Multiline, u64)> {
         editor_target(&mut self.windows, self.cfg.editor.enabled, w)
     }
 
@@ -3214,7 +3269,7 @@ impl App {
     /// aside until the next prompt (the shell echoes the command into the
     /// grid). Returns the bytes written, `None` if the editor is not active.
     fn editor_submit(&mut self, w: usize) -> Option<usize> {
-        let (pane, mode, prompt, _) = editor_target(&mut self.windows, self.cfg.editor.enabled, w)?;
+        let (pane, mode, prompt) = editor_target(&mut self.windows, self.cfg.editor.enabled, w)?;
         let mut buf = Vec::with_capacity(pane.editor.text().len() + 2);
         editor::submit_bytes(pane.editor.text(), mode, &mut buf);
         self.history.record(pane.editor.text());
@@ -3235,10 +3290,9 @@ impl App {
     /// go on to the shell as usual, after whatever the editor wrote (a
     /// handover's buffer, Ctrl+C's emptied line).
     fn editor_key(&mut self, w: usize, event: &KeyEvent, mods: Mods) -> bool {
-        let hwnd = self.windows[w].hwnd;
         let suggestions = self.cfg.editor.suggestions;
         // The free function, so the history can be borrowed alongside.
-        let Some((pane, mode, prompt, grid_sel)) = editor_target(&mut self.windows, self.cfg.editor.enabled, w) else {
+        let Some((pane, mode, prompt)) = editor_target(&mut self.windows, self.cfg.editor.enabled, w) else {
             return false;
         };
         // The release of a key the editor took (or of one pressed before
@@ -3323,26 +3377,13 @@ impl App {
             _ if ctrl && !alt && !shift && ch("y") => {
                 e.redo();
             }
-            _ if ctrl && !alt && ch("v") => {
-                if let Some(text) = clipboard::get_text(hwnd) {
-                    e.insert(&text);
-                }
-            }
-            // Ctrl+C copies the editor's selection; a grid selection is the
-            // usual copy; else the line is dropped and ^C goes to the shell,
-            // which draws a new prompt. Ctrl+Shift+C copies either.
-            _ if ctrl && !alt && ch("c") => {
-                if let Some(text) = e.selected_text().filter(|_| !grid_sel || shift) {
-                    if let Err(err) = clipboard::set_text(hwnd, text) {
-                        eprintln!("copy: {err}");
-                    }
-                } else if grid_sel || shift {
-                    return false;
-                } else {
-                    e.reset();
-                    pane.dock.preedit.clear();
-                    return false;
-                }
+            // Copy and paste are the keymap's (`copy_key`, `paste_key`). A
+            // Ctrl+C they leave (nothing selected) drops the line and goes
+            // to the shell as ^C, which draws a new prompt.
+            _ if ctrl && !alt && !shift && ch("c") => {
+                e.reset();
+                pane.dock.preedit.clear();
+                return false;
             }
             // Ctrl+L clears the screen; other Ctrl and Alt combinations and
             // keys the editor has no use for reach the shell while the line
@@ -3683,13 +3724,14 @@ impl App {
             return;
         }
         let dragging = self.windows[w].mouse.tab_drag.is_some_and(|d| d.active);
-        if pressed && let Some(a) = keymap::action(key, event.physical_key, mods, dragging) {
+        if pressed && let Some(a) = self.keymap.action(key, event.physical_key, mods, dragging) {
             // The prompt jumps leave the alternate screen's keys to the app.
             let taken = match a {
                 KeyAction::PrevPrompt | KeyAction::NextPrompt => {
                     self.prompt_jump(w, a == KeyAction::PrevPrompt).is_some()
                 }
                 KeyAction::Search => self.open_search(w),
+                KeyAction::Copy => self.copy_key(w, mods.shift),
                 _ => {
                     self.key_action(w, a);
                     true
@@ -3707,23 +3749,6 @@ impl App {
         // brizna's line editor, while the shell is at its prompt.
         if self.editor_key(w, event, mods) {
             return;
-        }
-        // Clipboard keys (Windows Terminal style): Ctrl+Shift+C/V always,
-        // Ctrl+V, and Ctrl+C while something is selected (else it is ^C).
-        if pressed
-            && mods.ctrl
-            && !mods.alt
-            && let Key::Character(s) = key
-        {
-            if s.eq_ignore_ascii_case("v") {
-                self.paste(w);
-                return;
-            }
-            if s.eq_ignore_ascii_case("c") && (mods.shift || self.windows[w].pane().session.term.lock().has_selection())
-            {
-                self.copy_selection(w);
-                return;
-            }
         }
         let win = &self.windows[w];
         let session = &win.pane().session;
@@ -4708,6 +4733,10 @@ pub fn run(start: Instant) -> Result<(), String> {
     if let Some(e) = cfg_err {
         eprintln!("config error (using defaults): {e}");
     }
+    let (keymap, key_errors) = Keymap::new(&cfg.keys.0);
+    for e in key_errors {
+        eprintln!("{e}");
+    }
     let gpu_init = GpuInit::spawn(gpu_pref(cfg.gpu));
     let last_key = LastKeyMsg::default();
     let event_loop = EventLoop::<UserEvent>::with_user_event()
@@ -4723,6 +4752,7 @@ pub fn run(start: Instant) -> Result<(), String> {
             brizna_config::load_window_state()
         },
         cfg,
+        keymap,
         proxy: event_loop.create_proxy(),
         gpu: None,
         gpu_init,
