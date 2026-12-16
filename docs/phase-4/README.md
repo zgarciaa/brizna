@@ -41,7 +41,7 @@ once done, its results.
 | 3 | [Profiling build](m03-profiling.md) | Done 2026-12-15 |
 | 4 | [Throughput and latency](m04-throughput-latency.md) | Done 2026-12-15 (vtebench against Windows Terminal after 5) |
 | 5 | [Windows Terminal's ConPTY](m05-openconsole.md) | Done 2026-12-15 |
-| 6 | [Configurable keybindings](m06-keybindings.md) | Proposed |
+| 6 | [Configurable keybindings](m06-keybindings.md) | In review 2026-12-16 |
 | 7 | [Color emoji](m07-color-emoji.md) | Proposed |
 | 8 | [Portable build](m08-portable.md) | Proposed |
 | 9 | [Docs and release workflow](m09-release.md) | Proposed |
