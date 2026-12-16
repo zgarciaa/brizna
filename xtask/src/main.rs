@@ -177,6 +177,9 @@ const ONE_FRAME_US: u64 = 17_000;
 /// The throughput scenario's flood, and its pings.
 const FLOOD_MB: usize = 100;
 const PING_EVERY: Duration = Duration::from_millis(250);
+/// The flood's last bytes carry no ping: several frames' worth even at
+/// conhost's pace.
+const PING_TAIL: usize = 256 * 1024;
 /// The latency scenario: chars typed (each followed by a Backspace), and
 /// the pause after each key.
 const KEYS: usize = 200;
@@ -1063,8 +1066,9 @@ fn emit_chunked(
 /// `flood <mb>` (command `cmd`): `mb` MiB of corpus text (`LINES_SEED`,
 /// with its SGR runs) as fast as the pipe takes it, in writes of about
 /// 64 KiB. Starts with the title `bench:flood-start#<cmd>`, puts a
-/// `bench:ping#<cmd>.<k>` title in the stream every `PING_EVERY`, and ends
-/// with `bench:flood-done#<cmd> bytes=<b> ms=<wall time> pings=<k>`.
+/// `bench:ping#<cmd>.<k>` title in the stream every `PING_EVERY` (none in
+/// the last `PING_TAIL` bytes), and ends with
+/// `bench:flood-done#<cmd> bytes=<b> ms=<wall time> pings=<k>`.
 fn flood(out: &mut std::fs::File, buf: &mut String, mb: usize, cmd: usize) -> std::io::Result<()> {
     use std::fmt::Write as _;
     let mut corpus = Corpus::new(LINES_SEED);
@@ -1080,7 +1084,9 @@ fn flood(out: &mut std::fs::File, buf: &mut String, mb: usize, cmd: usize) -> st
             corpus.line(buf);
         }
         sent += buf.len();
-        if Instant::now() >= next_ping {
+        // A ping right before the done title could share a frame with it,
+        // which would take the terminal's one title slot first.
+        if sent + PING_TAIL < total && Instant::now() >= next_ping {
             pings += 1;
             let _ = write!(buf, "\x1b]0;bench:ping#{cmd}.{pings}\x07");
             next_ping += PING_EVERY;
