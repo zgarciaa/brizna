@@ -8,8 +8,8 @@
 use crate::app::UserEvent;
 use crate::shell::{self, ShellKind, StartDir};
 use crate::tabs::PaneId;
-use brizna_config::Config;
-use brizna_pty::{Pty, PtyConfig};
+use brizna_config::{Config, ConptyChoice};
+use brizna_pty::{Conpty, Pty, PtyConfig};
 use brizna_term::Term;
 use parking_lot::{FairMutex, Mutex};
 use std::io::{self, Read, Write};
@@ -43,6 +43,14 @@ fn shell_candidates(cfg: &Config) -> Vec<(String, Vec<String>)> {
     }
 }
 
+fn conpty(choice: ConptyChoice) -> Conpty {
+    match choice {
+        ConptyChoice::Auto => Conpty::Auto,
+        ConptyChoice::Inbox => Conpty::Inbox,
+        ConptyChoice::Bundled => Conpty::Bundled,
+    }
+}
+
 impl Session {
     /// Starts the configured shell (or the first default one that starts)
     /// for pane `id`, in `start` if given (the focused pane's cwd), with the
@@ -70,7 +78,7 @@ impl Session {
                 env: l.env,
                 cols: cols as u16,
                 rows: rows as u16,
-                conpty: brizna_pty::Conpty::Auto,
+                conpty: conpty(cfg.shell.conpty),
             };
             match Pty::spawn(&pc) {
                 Ok(s) => {

@@ -1995,7 +1995,8 @@ impl App {
     }
 
     /// Applies a reloaded config to every window. Font, padding, cursor
-    /// shape and scrollback size change live; the GPU, the shell and the
+    /// shape and scrollback size change live; the shell integration and the
+    /// ConPTY apply to new panes; the GPU, the rest of the shell and the
     /// window size only apply on the next start, so they keep their running
     /// values (new windows and tabs take those too).
     fn apply_config(&mut self, mut new: Config) {
@@ -2005,9 +2006,13 @@ impl App {
         if new.gpu != old.gpu {
             restart.push("gpu");
         }
-        // `integration` applies to the panes opened from now on.
-        let shell_differs =
-            brizna_config::ShellConfig { integration: old.shell.integration, ..new.shell.clone() } != old.shell;
+        // `integration` and `conpty` apply to the panes opened from now on.
+        let live = |s: &brizna_config::ShellConfig, from: &brizna_config::ShellConfig| brizna_config::ShellConfig {
+            integration: from.integration,
+            conpty: from.conpty,
+            ..s.clone()
+        };
+        let shell_differs = live(&new.shell, &old.shell) != old.shell;
         if shell_differs {
             restart.push("shell");
         }
@@ -2021,7 +2026,7 @@ impl App {
         });
         let old = &self.cfg;
         new.gpu = old.gpu;
-        new.shell = brizna_config::ShellConfig { integration: new.shell.integration, ..old.shell.clone() };
+        new.shell = live(&old.shell, &new.shell);
         (new.window.width, new.window.height) = (old.window.width, old.window.height);
         if new == *old {
             return;
