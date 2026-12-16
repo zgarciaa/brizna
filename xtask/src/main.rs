@@ -57,6 +57,7 @@
 //! is reported as skipped, not as a failure.
 
 mod chrome;
+mod conpty;
 mod icon;
 mod profile;
 mod screenshot;
@@ -238,6 +239,11 @@ tasks:
       --conpty: the ConPTY the scenario's shell runs in (default inbox);
       bundled is skipped until Windows Terminal's ConPTY lands.
       Ops a later milestone answers are reported as skipped.
+  fetch-conpty
+      Fetch Windows Terminal's ConPTY (conpty.dll, OpenConsole.exe) from
+      its pinned NuGet package into target\\conpty\\<version>, check its
+      SHA-256, and copy both next to every target\\<profile>\\brizna.exe.
+      With the files there and hashed it changes nothing.
   profile [--check] [--no-build]
       Build the Tracy build (profile `profiling`, feature `profile`) and run
       it; connect the Tracy profiler to it. --check: fail if the release
@@ -2702,6 +2708,7 @@ fn main() -> ExitCode {
         Some("bench-shell") => bench_shell(&args[1..]).map(|()| true),
         Some("bench-attach") => bench_attach(&args[1..]).map(|()| true),
         Some("icon") => icon::icon().map(|()| true),
+        Some("fetch-conpty") => conpty::fetch_conpty(&args[1..], &workspace_root()),
         Some("profile") => profile::profile(&args[1..]),
         Some("screenshot") => screenshot::screenshot(&args[1..]),
         Some("chrome-check") => chrome::chrome_check(&args[1..]),
