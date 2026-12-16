@@ -8,6 +8,7 @@
 
 mod atlas;
 pub mod d3d11;
+pub mod emoji;
 mod fallback;
 mod scene;
 mod sprite;
@@ -31,6 +32,10 @@ pub mod cell_flags {
     pub const CURLY: u16 = 1 << 7;
     pub const DOTTED: u16 = 1 << 8;
     pub const DASHED: u16 = 1 << 9;
+    /// The char is followed by U+FE0F in its cluster: emoji presentation.
+    pub const EMOJI_VS: u16 = 1 << 10;
+    /// The char is followed by U+FE0E in its cluster: text presentation.
+    pub const TEXT_VS: u16 = 1 << 11;
 }
 
 /// A cell with fully resolved colors (packed RGBA, see `brizna_theme::Rgba`).
@@ -144,7 +149,7 @@ pub enum Presented {
 pub struct AtlasBytes {
     /// The coverage masks, one byte per texel.
     pub r8: usize,
-    /// Color glyphs (none yet: Phase 4, milestone 7).
+    /// Color glyphs (emoji), four bytes per texel; 0 until the first one.
     pub rgba: usize,
 }
 
@@ -161,13 +166,18 @@ pub trait Renderer {
     fn font(&mut self, px: f32, line_height: f32, ui_px: f32) -> Result<FontId>;
     /// Gives back a reference to set `id`; the last one removes the set and
     /// its cached glyphs (their atlas space comes back at the next atlas
-    /// reset or `trim`).
+    /// reset or `trim`) and the color atlas, whose glyphs every live set
+    /// draws again on demand.
     fn release_font(&mut self, id: FontId);
     /// The font families asked, in order, for a char Hack lacks before the
     /// system fallback (`font.fallback`). A change drops every cached
     /// glyph; the same list is a no-op. Nothing is loaded until a char
     /// needs it.
     fn set_fallback(&mut self, families: &[String]);
+    /// Whether emoji are drawn in color (`font.color_emoji`, on by
+    /// default). Off, they are drawn as monochrome masks and the color
+    /// atlas is never created; turning it off drops the atlas.
+    fn set_color_emoji(&mut self, on: bool);
     fn cell_metrics(&self, id: FontId) -> CellMetrics;
     fn ui_metrics(&self, id: FontId) -> UiMetrics;
     /// New backbuffer size in physical px. Zero sizes are ignored.
@@ -190,8 +200,8 @@ pub trait Renderer {
     /// (the swapchain shrinks to 1×1 until the next `resize`).
     fn trim_surface(&mut self, surface: &mut Self::Surface);
     /// Releases what no window needs while none is visible: the instance
-    /// buffer, an atlas grown past its initial size (or holding a removed
-    /// set's glyphs) and the driver's transient memory.
+    /// buffer, the color atlas, an R8 atlas grown past its initial size (or
+    /// holding a removed set's glyphs) and the driver's transient memory.
     fn trim(&mut self);
     /// The size of every glyph atlas texture.
     fn atlas_bytes(&self) -> AtlasBytes;

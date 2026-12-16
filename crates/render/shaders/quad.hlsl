@@ -8,6 +8,8 @@
 //            are the quad's opposite corners inset by half width + 1 px:
 //            diagonal 0 = top-left to bottom-right, 1 = bottom-left to
 //            top-right
+//   kind 5 = color glyph (premultiplied RGBA from the color atlas), its own
+//            colors with the alpha of color (the cell's opacity)
 // Compiled with fxc in build.rs (4_0 profiles -> runs on feature level 10_0+).
 
 cbuffer Globals : register(b0) {
@@ -18,6 +20,7 @@ cbuffer Globals : register(b0) {
 };
 
 Texture2D<float> atlas : register(t0);
+Texture2D<float4> color_atlas : register(t1);
 
 struct VSIn {
     float2 pos    : POS;    // top-left corner (px)
@@ -84,6 +87,9 @@ float4 ps_main(VSOut i) : SV_Target {
         float t = saturate(dot(pa, ba) / max(dot(ba, ba), 1e-6));
         float dist = length(pa - ba * t);
         return premul(i.color, saturate(0.5 - (dist - hw)));
+    }
+    if (i.kind == 5) {
+        return color_atlas.Load(int3(floor(i.uv), 0)) * i.color.a;
     }
     float a = i.color.a;
     if (i.kind != 0) {

@@ -9,11 +9,16 @@
 //! share a set.
 //!
 //! A char Hack lacks goes to the fallback faces (`fallback.rs`), and is
-//! fitted into its one or two cells (`fit_scale`, `place`).
+//! fitted into its one or two cells (`fit_scale`, `place`). A char in emoji
+//! presentation (`EMOJI`, `UI_EMOJI`) is drawn in color from Segoe UI
+//! Emoji: premultiplied RGBA instead of a mask.
 
-use crate::fallback::Fallback;
+use crate::fallback::{self, Fallback};
 use swash::FontRef;
-use swash::scale::{Render, ScaleContext, Source, image::Image};
+use swash::scale::{
+    Render, ScaleContext, Source, StrikeWith,
+    image::{Content, Image},
+};
 use swash::zeno::Format;
 use unicode_width::UnicodeWidthChar;
 
@@ -28,12 +33,17 @@ pub const REGULAR: u8 = 0;
 pub const BOLD: u8 = 1;
 pub const ITALIC: u8 = 2;
 pub const BOLD_ITALIC: u8 = 3;
-/// UI text (tab titles): Hack at the UI size. Ids 6–7 are reserved.
+/// UI text (tab titles): Hack at the UI size. Id 7 is reserved.
 pub const UI_REGULAR: u8 = 4;
 pub const UI_BOLD: u8 = 5;
+/// An emoji in UI text, in color at the UI size.
+pub const UI_EMOJI: u8 = 6;
 /// Cache slot of the procedural glyphs (`sprite.rs`), drawn the same in
 /// every style.
 pub const SPRITE: u8 = 8;
+/// A char in emoji presentation in a cell, in color, the same in every
+/// style.
+pub const EMOJI: u8 = 9;
 
 /// The UI text's ellipsis (Hack has it).
 pub const ELLIPSIS: char = '\u{2026}';
@@ -114,13 +124,15 @@ pub fn place(w: u32, h: u32, top: i32, slot: Slot) -> (i32, i32) {
 }
 
 /// A rasterized glyph: `w`×`h` px, `left` px right of the pen and `top` px
-/// above the baseline. Its mask is `Text::mask`.
+/// above the baseline. Its pixels are `Text::mask`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Raster {
     pub w: u32,
     pub h: u32,
     pub left: i32,
     pub top: i32,
+    /// Premultiplied RGBA, 4 bytes a pixel; else an 8-bit mask.
+    pub color: bool,
 }
 
 /// Cell geometry in physical px (all relative to the cell's top-left).
@@ -282,9 +294,12 @@ impl Text {
     /// (`mask`), at the UI size for the `UI_*` ids. The first face with the
     /// char draws it: the styled Hack face, Hack Regular, then the fallback
     /// faces, whose glyph is fitted into `span` cells (UI advances); none
-    /// draws Hack's `.notdef`.
+    /// draws Hack's `.notdef`. For `EMOJI` and `UI_EMOJI`, Segoe UI Emoji
+    /// (`fallback::COLOR`) draws it in color, fitted the same way; a char
+    /// no fallback face has is drawn as a mask from Hack.
     pub fn rasterize(&mut self, id: FontId, font: u8, ch: char, span: u32) -> Option<Raster> {
-        let style = font & 3;
+        let color = font == EMOJI || font == UI_EMOJI;
+        let style = if color { REGULAR } else { font & 3 };
         let ui = (UI_REGULAR..SPRITE).contains(&font);
         let set = *self.set(id);
         let px = if ui { set.ui_px } else { set.px };
@@ -294,7 +309,7 @@ impl Text {
             face = self.fonts[0];
             gid = face.charmap().map(ch);
         }
-        if gid == 0 {
+        if gid == 0 || color {
             let span = span.clamp(1, 2);
             let slot = if ui {
                 let m = set.ui_metrics;
@@ -303,15 +318,17 @@ impl Text {
                 let m = set.metrics;
                 Slot { width: m.width * span, height: m.height, baseline: m.baseline }
             };
+            let style = if color { style | fallback::COLOR } else { style };
             let Self { fallback, ctx, image, .. } = self;
             if let Some(r) = rasterize_fallback(fallback, ctx, image, ch, style, px, slot) {
                 return Some(r);
             }
         }
-        render(&mut self.ctx, &mut self.image, face, gid, px)
+        render(&mut self.ctx, &mut self.image, face, gid, px, false)
     }
 
-    /// The mask of the last `rasterize`: `w * h` bytes, row-major.
+    /// The pixels of the last `rasterize`, row-major: `w * h` bytes of
+    /// mask, or `w * h * 4` of premultiplied RGBA for a color glyph.
     pub fn mask(&self) -> &[u8] {
         &self.image.data
     }
@@ -322,16 +339,43 @@ impl Text {
     }
 }
 
-fn render(ctx: &mut ScaleContext, image: &mut Image, face: FontRef<'_>, gid: u16, px: f32) -> Option<Raster> {
-    let mut scaler = ctx.builder(face).size(px).hint(true).build();
+/// What a color glyph is drawn from, in order: the COLR layers with the
+/// font's first palette, an embedded color bitmap, else a plain mask.
+const COLOR_SOURCES: [Source; 3] = [Source::ColorOutline(0), Source::ColorBitmap(StrikeWith::BestFit), Source::Outline];
+
+/// Renders glyph `gid` of `face` at `px` into `image`: a mask, or with
+/// `color` premultiplied RGBA when the face has a color form of it.
+fn render(
+    ctx: &mut ScaleContext,
+    image: &mut Image,
+    face: FontRef<'_>,
+    gid: u16,
+    px: f32,
+    color: bool,
+) -> Option<Raster> {
+    // Hinting moves each COLR layer on its own: the layers would drift
+    // apart by a pixel.
+    let mut scaler = ctx.builder(face).size(px).hint(!color).build();
     image.clear();
-    let ok = Render::new(&[Source::Outline]).format(Format::Alpha).render_into(&mut scaler, gid, image);
+    let sources: &[Source] = if color { &COLOR_SOURCES } else { &COLOR_SOURCES[2..] };
+    let ok = Render::new(sources).format(Format::Alpha).render_into(&mut scaler, gid, image);
+    let is_color = image.content == Content::Color;
+    // The layers are composited premultiplied; a bitmap comes straight.
+    if is_color && matches!(image.source, Source::ColorBitmap(_)) {
+        for px in image.data.as_chunks_mut::<4>().0 {
+            let a = px[3] as u32;
+            for c in &mut px[..3] {
+                *c = ((*c as u32 * a + 127) / 255) as u8;
+            }
+        }
+    }
     let p = image.placement;
-    ok.then_some(Raster { w: p.width, h: p.height, left: p.left, top: p.top })
+    ok.then_some(Raster { w: p.width, h: p.height, left: p.left, top: p.top, color: is_color })
 }
 
 /// Rasterizes `ch` with the fallback face that has it, at `px` or smaller
-/// so that it fits `slot`, placed in it. `None` if no face has it.
+/// so that it fits `slot`, placed in it, in color with `fallback::COLOR`
+/// in `style`. `None` if no face has it.
 fn rasterize_fallback(
     fallback: &mut Fallback,
     ctx: &mut ScaleContext,
@@ -349,7 +393,8 @@ fn rasterize_fallback(
         return None;
     }
     let mut size = px;
-    let mut r = render(ctx, image, face, gid, size)?;
+    let color = style & fallback::COLOR != 0;
+    let mut r = render(ctx, image, face, gid, size, color)?;
     // The ink's middle at full size, in px above the baseline (doubled).
     let middle2 = 2 * r.top - r.h as i32;
     // Hinting can round the smaller glyph up by a pixel: try again.
@@ -359,7 +404,7 @@ fn rasterize_fallback(
             break;
         }
         size *= s * 0.98;
-        r = render(ctx, image, face, gid, size)?;
+        r = render(ctx, image, face, gid, size, color)?;
     }
     // A glyph scaled down keeps its middle where it was, instead of
     // shrinking toward the baseline (an arrow or a triangle would sit low
@@ -536,6 +581,47 @@ mod tests {
         let um = t.ui_metrics(f);
         let s = Slot { width: um.advance * 2, height: um.height, baseline: um.baseline };
         assert_inside(p.w, p.h, (p.left, p.top), s);
+    }
+
+    /// Whether a premultiplied RGBA image has a pixel whose channels differ
+    /// (a mask tinted by one color would not).
+    fn has_hue(rgba: &[u8]) -> bool {
+        rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 128 && (p[0].abs_diff(p[1]) > 40 || p[1].abs_diff(p[2]) > 40))
+    }
+
+    #[test]
+    fn emoji_are_drawn_in_color_in_their_cells() {
+        let mut t = Text::new();
+        for px in [13.0, 17.0, 21.25, 25.5, 34.0] {
+            let (id, _) = t.acquire(px, 1.2, 13.0);
+            // Default emoji in their two cells, a text symbol asked in
+            // color (U+FE0F) in its one.
+            for (ch, span) in [('😀', 2), ('🚀', 2), ('✅', 2), ('\u{2764}', 1), ('\u{26a0}', 1)] {
+                let r = t.rasterize(id, EMOJI, ch, span).unwrap_or_else(|| panic!("{ch:?} not rasterized"));
+                assert!(r.color, "{px} px: {ch:?} is a mask");
+                assert_eq!(t.mask().len(), (r.w * r.h * 4) as usize);
+                assert!(has_hue(t.mask()), "{px} px: {ch:?} has no color");
+                // Premultiplied: no channel above the alpha.
+                assert!(t.mask().as_chunks::<4>().0.iter().all(|p| p[..3].iter().all(|&c| c <= p[3])));
+                let m = t.metrics(id);
+                let s = Slot { width: m.width * span, height: m.height, baseline: m.baseline };
+                assert_inside(r.w, r.h, (r.left, r.top), s);
+                // Not shrunk to nothing: at least half the cells' height.
+                assert!(r.h * 2 >= m.height.min(m.width * span), "{px} px: {ch:?} {r:?} in {s:?}");
+            }
+            t.release(id);
+        }
+        // The text form of the same char is still a mask.
+        let (f, _) = t.acquire(17.0, 1.2, 13.0);
+        let r = t.rasterize(f, REGULAR, '\u{2764}', 1).unwrap();
+        assert!(!r.color);
+        assert_eq!(t.mask().len(), (r.w * r.h) as usize);
+        // UI text: in color at the UI size, inside its advances.
+        let r = t.rasterize(f, UI_EMOJI, '🚀', 2).unwrap();
+        assert!(r.color);
+        let um = t.ui_metrics(f);
+        let s = Slot { width: um.advance * 2, height: um.height, baseline: um.baseline };
+        assert_inside(r.w, r.h, (r.left, r.top), s);
     }
 
     #[test]
