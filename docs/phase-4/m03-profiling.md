@@ -57,8 +57,8 @@ Release and `profiling` builds, Intel UHD (low-power adapter), 1400×800
 logical window. `tracy-client` 0.19.1 with `tracy-client-sys` 0.31.0,
 which bundles the **Tracy 0.15.0** client; the profiler tools are Tracy
 0.15.0's Windows release (SHA-256 checked against the release's digest).
-Commits `199a360`, `5dcbfe2`, `a7bd7fa`, `b30e022`, `83e4e5d`, `a65286a`,
-`863672b`, `534de18`.
+Commits `ce111ff`, `8ecad63`, `ed54f63`, `12a5a23`, `4152e1b`, `729c325`,
+`bd0cb4d`, `aa1da35`.
 
 | Done when | Result |
 |---|---|
@@ -86,7 +86,7 @@ from one present to the next.
 
 The design changed in four places:
 
-- `Renderer::render` became `draw` and `present` (`5dcbfe2`), so the
+- `Renderer::render` became `draw` and `present` (`8ecad63`), so the
   `frame` span can end before the present and the present is a span of its
   own beside it, not inside it.
 - More spans than listed: `term lock wait` on both sides of the `Term`
@@ -115,7 +115,7 @@ it.
 into the flood, all of it in `draw`: three glyph misses of 24.0, 22.5 and
 44.5 ms. In the same run `bench:stats` reported 2 ms, because
 `frame_max_us` stopped before the renderer and so never counted the draw.
-`534de18` moves it after the draw. Release runs with the fix gave a
+`aa1da35` moves it after the draw. Release runs with the fix gave a
 longest frame of 1.1 ms (`throughput`, 1781 frames) and 0.6–0.7 ms
 (`search`, three runs), nowhere near 91 ms. Why one glyph can take 44 ms
 to rasterize is left to [milestone 4](m04-throughput-latency.md), which
