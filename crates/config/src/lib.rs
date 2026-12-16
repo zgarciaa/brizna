@@ -102,6 +102,9 @@ pub struct FontConfig {
     /// Font families asked, in order, for a char Hack lacks, before the
     /// system fallback (e.g. a Nerd Font for its Private Use Area icons).
     pub fallback: Vec<String>,
+    /// Emoji in color (Segoe UI Emoji); `false` draws them as monochrome
+    /// masks like any other char.
+    pub color_emoji: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -207,7 +210,7 @@ pub enum GpuPreference {
 
 impl Default for FontConfig {
     fn default() -> Self {
-        Self { size: 17.0, line_height: 1.2, fallback: Vec::new() }
+        Self { size: 17.0, line_height: 1.2, fallback: Vec::new(), color_emoji: true }
     }
 }
 
@@ -251,6 +254,8 @@ size = 17.0
 line_height = 1.2
 # Families asked, in order, for a char Hack lacks (e.g. a Nerd Font).
 fallback = []
+# Emoji in color; false draws them in the text color.
+color_emoji = true
 
 [window]
 padding = 12.0
@@ -488,6 +493,13 @@ mod tests {
         assert!(parse("[font]\nfallback = []\n").unwrap().font.fallback.is_empty());
         assert!(parse("[font]\nfallback = \"Symbols Nerd Font Mono\"\n").is_err());
         assert!(parse("[font]\nfallback = [1, 2]\n").is_err());
+    }
+
+    #[test]
+    fn font_color_emoji() {
+        assert!(parse("").unwrap().font.color_emoji);
+        assert!(!parse("[font]\ncolor_emoji = false\n").unwrap().font.color_emoji);
+        assert!(parse("[font]\ncolor_emoji = \"no\"\n").is_err());
     }
 
     #[test]
