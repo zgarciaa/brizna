@@ -71,7 +71,7 @@ the cursor moved by the echo). Passes with p99 shown by the next present
 within 17 ms; the second launch, editor off, is unbudgeted. `emoji` warms
 up with ASCII, prints 200 lines of emoji and reads `bench:atlas` (bytes of
 the R8 and RGBA atlases) at idle, drawn and minimized: < 2 MB over idle,
-no RGBA atlas at idle or minimized.
+an RGBA atlas once they are drawn and none at idle or minimized.
 
 The `tabs`, `minimized` and `windows` scenarios use `xtask bench-shell` as the shell
 (config under `target\mem-bench\<scenario>`) and drive it through command
