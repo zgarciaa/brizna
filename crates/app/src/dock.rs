@@ -19,7 +19,7 @@ use crate::editor::{Editor, cluster_width};
 use crate::highlight::{Dialect, Kind, Lexer};
 use crate::snapshot;
 use brizna_config::CursorShape as CfgCursor;
-use brizna_render::{CursorShape, Frame, FrameCell, FrameCursor, cell_flags};
+use brizna_render::{CursorShape, Frame, FrameCell, FrameCursor, cell_flags, emoji};
 use brizna_term::cell::trimmed_len;
 use brizna_term::grapheme::next_cluster;
 use brizna_term::{MouseMode, PromptInfo, SearchHit, Term, ViewLayout};
@@ -253,7 +253,7 @@ fn lay_out(
             };
             let cell_bg =
                 if sel.as_ref().is_some_and(|r| r.contains(&i)) { theme.selection.over(Rgba(bg)).0 } else { bg };
-            let flags = if w == 2 { cell_flags::WIDE } else { 0 };
+            let flags = emoji::vs_flags(cluster) | if w == 2 { cell_flags::WIDE } else { 0 };
             pen.cell(FrameCell { ch: ch as u32, fg, bg: cell_bg, ul: fg, flags }, w);
         }
         i = j;
@@ -290,7 +290,7 @@ fn suggestion<F: FnMut(usize, usize, FrameCell)>(pen: &mut Pen<F>, ghost: &str, 
             Some('\t') | None => ' ',
             Some(c) => c,
         };
-        let flags = cell_flags::ITALIC | if w == 2 { cell_flags::WIDE } else { 0 };
+        let flags = cell_flags::ITALIC | emoji::vs_flags(cluster) | if w == 2 { cell_flags::WIDE } else { 0 };
         pen.cell(FrameCell { ch: ch as u32, fg, bg, ul: fg, flags }, w);
         i = j;
     }

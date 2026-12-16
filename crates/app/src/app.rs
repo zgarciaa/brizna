@@ -129,6 +129,7 @@ enum BenchOp {
     Ping,
     Key,
     Atlas,
+    Select,
 }
 
 impl BenchOp {
@@ -171,6 +172,7 @@ impl BenchOp {
             "ping" => Self::Ping,
             "key" => Self::Key,
             "atlas" => Self::Atlas,
+            "select" => Self::Select,
             _ => return None,
         })
     }
@@ -209,6 +211,7 @@ impl BenchOp {
             Self::Ping => "ping",
             Self::Key => "key",
             Self::Atlas => "atlas",
+            Self::Select => "select",
         }
     }
 }
@@ -1226,6 +1229,7 @@ impl App {
             match renderer {
                 Ok((mut gpu, surface)) => {
                     gpu.set_fallback(&cfg.font.fallback);
+                    gpu.set_color_emoji(cfg.font.color_emoji);
                     self.gpu = Some(gpu);
                     (Ok(surface), session)
                 }
@@ -1729,6 +1733,7 @@ impl App {
     fn recover_device(&mut self) {
         let recreated = D3D11Gpu::new(gpu_pref(self.cfg.gpu)).and_then(|mut gpu| {
             gpu.set_fallback(&self.cfg.font.fallback);
+            gpu.set_color_emoji(self.cfg.font.color_emoji);
             for win in &mut self.windows {
                 gpu.recreate_surface(&mut win.surface)?;
                 win.take_font(&mut gpu, &self.cfg)?;
@@ -2065,6 +2070,7 @@ impl App {
             // A new fallback list drops every cached glyph (the same list
             // is a no-op).
             gpu.set_fallback(&self.cfg.font.fallback);
+            gpu.set_color_emoji(self.cfg.font.color_emoji);
             // Every set is replaced: all are given back before any new one
             // is taken, so the sets in use never pass the limit.
             for win in &self.windows {
@@ -2940,6 +2946,27 @@ impl App {
             BenchOp::Atlas => {
                 let a = self.gpu.as_ref().map(Renderer::atlas_bytes).unwrap_or_default();
                 eprintln!("bench op=atlas r8={} rgba={}", a.r8, a.rgba);
+                return;
+            }
+            // `select <row> <first col> <last col>`: selects those cells of
+            // the focused pane's view as a drag would; acked with the text.
+            BenchOp::Select => {
+                let mut n = args.split_whitespace().map(|a| a.parse::<usize>().ok());
+                let (Some(row), Some(c0), Some(c1)) = (n.next().flatten(), n.next().flatten(), n.next().flatten())
+                else {
+                    eprintln!("bench op=select chars=0");
+                    return;
+                };
+                let win = &mut self.windows[w];
+                let pane = win.pane();
+                let mut term = pane.session.term.lock();
+                term.start_selection(row, c0, Side::Left, SelectionKind::Simple);
+                term.extend_selection(row, c1, Side::Right);
+                let chars = term.selection_text().map_or(0, |t| t.chars().count());
+                drop(term);
+                eprintln!("bench op=select chars={chars}");
+                win.mark_drawn_dirty();
+                win.redraw();
                 return;
             }
             BenchOp::TabNew => {

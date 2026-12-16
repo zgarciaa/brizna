@@ -3,7 +3,7 @@
 //! cheap and allocation-free.
 
 use brizna_config::CursorShape as CfgCursor;
-use brizna_render::{CursorShape, Frame, FrameCell, FrameCursor, cell_flags};
+use brizna_render::{CursorShape, Frame, FrameCell, FrameCursor, cell_flags, emoji};
 use brizna_term::{Attrs, Cell, Color, CursorStyle, SearchHit, Tables, Term};
 use brizna_theme::{MIN_CONTRAST, Rgba, Theme, readable};
 use std::cell::Cell as StdCell;
@@ -102,7 +102,10 @@ pub(crate) fn frame_cell(cell: Cell, tables: Tables<'_>, theme: &Theme, reverse_
         flags |= cell_flags::SPACER;
     }
     // Grapheme clusters draw their base char until complex shaping lands
-    // (`ch` above).
+    // (`ch` above), in the presentation a variation selector asks for.
+    if cell.is_grapheme() {
+        flags |= emoji::vs_flags(tables.cluster(cell));
+    }
     FrameCell { ch, fg: fg.0, bg: bg.0, ul: ul.0, flags }
 }
 
@@ -252,5 +255,18 @@ mod tests {
         // Dim lowers the underline's alpha like the text's.
         assert_eq!(r[6].ul, DARK.indexed(3).with_alpha(0x99).0);
         assert_eq!(r[6].fg, DARK.foreground.with_alpha(0x99).0);
+    }
+
+    #[test]
+    fn variation_selectors_set_the_presentation() {
+        // ❤ alone, ❤ U+FE0F, 😀 U+FE0E (wide: cells 2–3), é: a base char
+        // and its flags.
+        let r = row("\u{2764}\u{2764}\u{fe0f}😀\u{fe0e}e\u{301}".as_bytes());
+        let vs = |c: &FrameCell| c.flags & (cell_flags::EMOJI_VS | cell_flags::TEXT_VS);
+        assert_eq!((r[0].ch, vs(&r[0])), (0x2764, 0));
+        assert_eq!((r[1].ch, vs(&r[1])), (0x2764, cell_flags::EMOJI_VS));
+        assert_eq!((r[2].ch, vs(&r[2])), ('😀' as u32, cell_flags::TEXT_VS));
+        assert!(r[2].flags & cell_flags::WIDE != 0 && r[3].flags & cell_flags::SPACER != 0);
+        assert_eq!((r[4].ch, vs(&r[4])), ('e' as u32, 0));
     }
 }
