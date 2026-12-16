@@ -61,9 +61,26 @@ jobs:
         run: cargo test --workspace --locked
 
   deny:
+    # cargo-deny's own release binary, pinned by version and SHA-256, run
+    # with the runner's cargo. Not cargo-deny-action: it builds a Docker
+    # image from Docker Hub on every run, and Docker Hub rate-limits the
+    # anonymous pulls of the runners' shared IPs (429).
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DENY_VERSION: "0.22.2"
+      DENY_SHA256: "9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf"
     steps:
       - uses: actions/checkout@v7
-      - uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          command: check
+
+      - name: install cargo-deny
+        run: |
+          name="cargo-deny-${DENY_VERSION}-x86_64-unknown-linux-musl"
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/deny.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${DENY_VERSION}/${name}.tar.gz"
+          echo "${DENY_SHA256}  $RUNNER_TEMP/deny.tar.gz" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/deny.tar.gz" -C "$RUNNER_TEMP"
+          install -m 755 "$RUNNER_TEMP/${name}/cargo-deny" "$HOME/.cargo/bin/cargo-deny"
+
+      - name: cargo deny check
+        run: cargo deny --locked check
