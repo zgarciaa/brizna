@@ -42,6 +42,7 @@ line_height = 1.2
 program = "wsl.exe"
 args = ["-d", "Ubuntu", "--cd", "~"]
 integration = true  # inject OSC 133 / cwd marks into pwsh, PowerShell, WSL bash/zsh
+conpty = "auto"     # Windows Terminal's conpty.dll + OpenConsole.exe when next to brizna.exe; "inbox", "bundled"
 
 [editor]
 enabled = true      # brizna's line editor, docked at the bottom at a prompt

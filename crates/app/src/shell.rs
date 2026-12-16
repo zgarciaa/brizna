@@ -379,6 +379,30 @@ mod tests {
         assert_eq!((l.args.len(), l.cwd), (0, Some(PathBuf::from("C:\\"))));
     }
 
+    /// The ConPTY of the live tests: the inbox one, or with
+    /// `BRIZNA_LIVE_CONPTY=bundled` Windows Terminal's, whose files are
+    /// first copied next to the test binary from the nearest folder above it
+    /// that has them (`target\<profile>`, where `cargo xtask fetch-conpty`
+    /// puts them).
+    fn live_conpty() -> brizna_pty::Conpty {
+        if std::env::var("BRIZNA_LIVE_CONPTY").as_deref() != Ok("bundled") {
+            return brizna_pty::Conpty::Inbox;
+        }
+        // Once for all the tests running in parallel.
+        static STAGED: std::sync::Once = std::sync::Once::new();
+        STAGED.call_once(|| {
+            let here = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+            let has = |d: &Path| brizna_pty::BUNDLED_FILES.iter().all(|f| d.join(f).is_file());
+            if !has(&here) {
+                let from = here.ancestors().find(|d| has(d)).expect("run `cargo xtask fetch-conpty` first");
+                for f in brizna_pty::BUNDLED_FILES {
+                    std::fs::copy(from.join(f), here.join(f)).unwrap();
+                }
+            }
+        });
+        brizna_pty::Conpty::Bundled
+    }
+
     /// A real shell through ConPTY, its output parsed by a `Term`.
     struct Live {
         term: brizna_term::Term,
@@ -407,6 +431,7 @@ mod tests {
             );
             assert!(l.injected);
             edit(&mut l.args);
+            let conpty = live_conpty();
             let cfg = brizna_pty::PtyConfig {
                 program: program.into(),
                 args: l.args,
@@ -414,9 +439,10 @@ mod tests {
                 env: l.env,
                 cols: 100,
                 rows: 30,
-                conpty: brizna_pty::Conpty::Inbox,
+                conpty,
             };
             let (pty, mut reader, writer) = brizna_pty::Pty::spawn(&cfg).expect("spawn");
+            assert_eq!(pty.conpty(), conpty, "the bundled ConPTY did not start");
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 let mut buf = vec![0; 65536];
