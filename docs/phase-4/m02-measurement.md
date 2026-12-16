@@ -88,7 +88,7 @@ ConPTY not there yet are skipped and reported as such), the baseline is in
 
 ## Results
 
-2026-12-15: release build of `65fcbe8` (`main` at `ee937fa` plus
+2026-12-15: release build of `46e518d` (`main` at `ee937fa` plus
 [milestone 3](m03-profiling.md), whose release binary is the same),
 Intel UHD (low-power adapter), Windows 11 build 26300, pwsh 7.6.11, the
 benches' window 1400×800 logical, the inbox ConPTY. The machine was quiet

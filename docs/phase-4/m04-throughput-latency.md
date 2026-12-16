@@ -45,8 +45,8 @@ every fix has its before/after numbers in *Results*; the roadmap's
 
 2026-12-15, on the machine and build of [milestone 2](m02-measurement.md#results)
 (its baseline is the *before* of every number here), release builds, the
-inbox ConPTY. Commits `afb32be`, `dcae652`, `1e16046`, `5926cf5`,
-`d8da63d`.
+inbox ConPTY. Commits `8477fbf`, `f8e6f60`, `3d37bcc`, `0a02e2c`,
+`814429b`.
 
 | Done when | Result |
 |---|---|
@@ -86,9 +86,9 @@ in and remapping their styles.
 | Commit | Change | `parse_speed` no scrollback | full 100k scrollback |
 |---|---|---|---|
 | — | before (three runs) | 85.6 MiB/s | 43.4 MiB/s |
-| `dcae652` | a fast hasher (`hash.rs`, FxHash-like, no new dependency) and a `Hash` for `Style` that packs it into two words, for the `StyleTable` and the scrollback's dedup maps, in place of SipHash a field at a time | 91.5 | 45.6 |
-| `1e16046` | evicting a one-row segment from a cold page moves the page's `first` past it, without decoding the page (a cold page remembers its `first` at compression); a row of a longer line still thaws it | 91.5 | 52.7 |
-| `5926cf5` | compressing a page takes runs of plain cells sharing a style and a link in one pass; the encoding is the same byte for byte | 91 | **56.5** (median of six) |
+| `f8e6f60` | a fast hasher (`hash.rs`, FxHash-like, no new dependency) and a `Hash` for `Style` that packs it into two words, for the `StyleTable` and the scrollback's dedup maps, in place of SipHash a field at a time | 91.5 | 45.6 |
+| `3d37bcc` | evicting a one-row segment from a cold page moves the page's `first` past it, without decoding the page (a cold page remembers its `first` at compression); a row of a longer line still thaws it | 91.5 | 52.7 |
+| `0a02e2c` | compressing a page takes runs of plain cells sharing a style and a link in one pass; the encoding is the same byte for byte | 91 | **56.5** (median of six) |
 
 +30 % into a full scrollback, +6 % without one. Two more were tried and
 dropped: caching the whole attribute word in the copy into the page
@@ -111,7 +111,7 @@ this time); `links` +10.6 MB. Idle 9.3 MB, first frames 97–114 ms.
 **A bench fix.** One run of the new build lost a ping (56 of 57): the
 last ping went out in the flood's last chunk, right before the
 `flood-done` title, and both were parsed before the next frame, so the
-done title took the terminal's one title slot first. `d8da63d` keeps
+done title took the terminal's one title slot first. `814429b` keeps
 pings out of the last 256 KiB; the six alternating runs after it
 answered every ping.
 
