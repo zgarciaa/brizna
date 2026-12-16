@@ -347,6 +347,66 @@ fn links(s: &mut String) {
     let _ = write!(s, "\x1b]0;bench:hover {} {}\x07", LINK_CELL.0, LINK_CELL.1);
 }
 
+/// The shell of `screenshot --sample emoji`: every kind of emoji line
+/// (`emoji`), then the title `bench:search 🦀` (a search match on emoji),
+/// `bench:select` over the selection row, and last a title with emoji
+/// (`bench:sample 🚀 ✅`) for the tab strip's UI text. Each title waits for
+/// the one before it: ConPTY forwards only the latest. After the captures
+/// a counter redraws a row every 100 ms (`alloc-count` checks the frames).
+pub fn emoji_sample() -> Result<(), String> {
+    let mut out = open_console().map_err(|e| format!("open CONOUT$: {e}"))?;
+    let mut s = String::with_capacity(4 * 1024);
+    emoji(&mut s);
+    let (row, first, last) = EMOJI_SELECTION;
+    let titles = [
+        "\x1b]0;bench:search \u{1f980}\x07".to_string(),
+        format!("\x1b]0;bench:select {row} {first} {last}\x07"),
+        "\x1b]0;bench:sample \u{1f680} \u{2705}\x07".to_string(),
+    ];
+    out.write_all(s.as_bytes()).and_then(|()| out.flush()).map_err(|e| format!("write: {e}"))?;
+    for t in titles {
+        std::thread::sleep(Duration::from_millis(700));
+        out.write_all(t.as_bytes()).and_then(|()| out.flush()).map_err(|e| format!("write: {e}"))?;
+    }
+    // After the captures, a counter redraws a row every 100 ms: frames with
+    // the emoji on screen keep coming (`alloc-count` checks them).
+    std::thread::sleep(Duration::from_secs(20));
+    for n in 1u64.. {
+        let tick = format!("\x1b[13;1Hframe {n} \u{1f980}");
+        out.write_all(tick.as_bytes()).and_then(|()| out.flush()).map_err(|e| format!("write: {e}"))?;
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
+/// The emoji sample's selection: row, first and last column (`🐍 selected
+/// 🐍`, 14 columns).
+const EMOJI_SELECTION: (usize, usize, usize) = (10, 0, 13);
+
+fn emoji(s: &mut String) {
+    s.push_str("\x1b[H\x1b[2J\x1b[1mbrizna emoji sample\x1b[0m: color emoji from Segoe UI Emoji\r\n\r\n");
+    // Default emoji presentation: wide and in color.
+    s.push_str("default  😀 🚀 ✅ 🎉 🔥 👍 🐍 🦀 📦 💡 ❌ ⭐ ⌚ 🇪 regional\r\n");
+    // Text by default: monochrome masks in the text color.
+    s.push_str("text     ❤ ⚠ ☀ ✔ ☎ ✂ ✈ ♻ ✳ © ™\r\n");
+    // The same with U+FE0F: in color, in their one cell.
+    s.push_str(
+        "U+FE0F   ❤\u{fe0f} ⚠\u{fe0f} ☀\u{fe0f} ✔\u{fe0f} ☎\u{fe0f} ✂\u{fe0f} ✈\u{fe0f} ♻\u{fe0f} ✳\u{fe0f}\r\n",
+    );
+    // Default emoji with U+FE0E: back to text.
+    s.push_str("U+FE0E   😀\u{fe0e} ⌚\u{fe0e} ✅\u{fe0e} ⭐\u{fe0e}\r\n");
+    // Needs shaping: drawn as their parts.
+    s.push_str("ZWJ      👩\u{200d}💻 ❤\u{fe0f}\u{200d}🔥 👍🏽 1\u{fe0f}\u{20e3} (parts until shaping)\r\n");
+    s.push_str(
+        "styles   \x1b[31mred 😀\x1b[0m \x1b[1;32mbold 🚀\x1b[0m \x1b[3mitalic 🎉\x1b[0m \x1b[2mdim ✅\x1b[0m \
+         \x1b[7minverse 🔥\x1b[0m \x1b[44m on blue 💡 \x1b[0m \x1b[4munderlined 📦\x1b[0m\r\n",
+    );
+    s.push_str("mixed    Hack ASCII 😀 日本語 🚀 한국어 ─┼─ ❤\u{fe0f} end\r\n");
+    s.push_str("search   rust 🦀 crab 🦀 matches (query 🦀)\r\n");
+    // Row `EMOJI_SELECTION.0`.
+    s.push_str("🐍 selected 🐍 in a selection\r\n");
+}
+
 fn print_sample(f: fn(&mut String)) -> Result<(), String> {
     let mut out = open_console().map_err(|e| format!("open CONOUT$: {e}"))?;
     let mut s = String::with_capacity(16 * 1024);
@@ -627,9 +687,13 @@ pub fn screenshot(args: &[String]) -> Result<bool, String> {
                     (shot.shell, shot.prefix, shot.ready) = ("palette-sample", "palette-", "bench op=palette ");
                 }
                 Some("links") => (shot.shell, shot.prefix, shot.ready) = ("links-sample", "links-", "bench op=hover "),
+                Some("emoji") => {
+                    (shot.shell, shot.prefix, shot.ready) = ("emoji-sample", "emoji-", "bench title=bench:sample ");
+                }
                 _ => {
                     return Err(
-                        "--sample needs themes, glyphs, ui, editor, dock, blocks, search, palette or links".into()
+                        "--sample needs themes, glyphs, ui, editor, dock, blocks, search, palette, links or emoji"
+                            .into(),
                     );
                 }
             },
