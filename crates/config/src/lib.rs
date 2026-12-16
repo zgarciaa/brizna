@@ -98,6 +98,23 @@ pub struct ShellConfig {
     /// pwsh, Windows PowerShell and the shells of WSL. Read at spawn: a
     /// change applies to new panes.
     pub integration: bool,
+    /// Which ConPTY the shell runs in. Read at spawn: a change applies to
+    /// new panes.
+    pub conpty: ConptyChoice,
+}
+
+/// Which ConPTY a shell runs in.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConptyChoice {
+    /// Windows Terminal's when its `conpty.dll` and `OpenConsole.exe` sit
+    /// next to the exe, else the inbox one.
+    #[default]
+    Auto,
+    /// The one in Windows (its conhost).
+    Inbox,
+    /// Windows Terminal's; without its files, the inbox one (logged).
+    Bundled,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -160,7 +177,7 @@ impl Default for WindowConfig {
 
 impl Default for ShellConfig {
     fn default() -> Self {
-        Self { program: None, args: Vec::new(), cwd: None, integration: true }
+        Self { program: None, args: Vec::new(), cwd: None, integration: true, conpty: ConptyChoice::Auto }
     }
 }
 
@@ -208,6 +225,9 @@ args = []
 # cwd = 'C:\Users\you'
 # OSC 133 marks and the cwd from pwsh, Windows PowerShell and WSL shells.
 integration = true
+# "auto" (Windows Terminal's conpty.dll and OpenConsole.exe when both sit
+# next to brizna.exe, else the one in Windows), "inbox" or "bundled".
+conpty = "auto"
 
 [scrollback]
 lines = 10000
@@ -408,6 +428,15 @@ mod tests {
         assert_eq!(parse("").unwrap().blocks.padding, 1);
         assert_eq!(parse("[blocks]\npadding = 0\n").unwrap().blocks.padding, 0);
         assert!(parse("[blocks]\npadding = -1\n").is_err());
+    }
+
+    #[test]
+    fn conpty() {
+        assert_eq!(parse("").unwrap().shell.conpty, ConptyChoice::Auto);
+        assert_eq!(parse("[shell]\nconpty = \"inbox\"\n").unwrap().shell.conpty, ConptyChoice::Inbox);
+        assert_eq!(parse("[shell]\nconpty = \"bundled\"\n").unwrap().shell.conpty, ConptyChoice::Bundled);
+        assert_eq!(parse("[shell]\nconpty = \"auto\"\n").unwrap().shell.conpty, ConptyChoice::Auto);
+        assert!(parse("[shell]\nconpty = \"openconsole\"\n").is_err());
     }
 
     #[test]
