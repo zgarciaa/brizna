@@ -125,6 +125,8 @@ and each tab's shell are reported separately (every Windows terminal needs them)
   the UI (measured: no frame over 1.2 ms, every ping answered within a
   frame). With the inbox ConPTY a flood runs at ~5.5 MiB/s, conhost's
   pace, and vtebench is slower than Windows Terminal's own OpenConsole;
+  with that OpenConsole bundled, 9–13 MiB/s
+  ([Phase 4, milestone 5](phase-4/m05-openconsole.md#results));
   brizna itself parses ~56 MiB/s into a full 100k-line scrollback and
   ~91 MiB/s without one ([Phase 4, milestone 4](phase-4/m04-throughput-latency.md#results)).
 

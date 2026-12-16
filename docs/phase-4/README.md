@@ -40,7 +40,7 @@ once done, its results.
 | 2 | [Measurement first](m02-measurement.md) | Done 2026-12-15 |
 | 3 | [Profiling build](m03-profiling.md) | Done 2026-12-15 |
 | 4 | [Throughput and latency](m04-throughput-latency.md) | Done 2026-12-15 (vtebench against Windows Terminal after 5) |
-| 5 | [Windows Terminal's ConPTY](m05-openconsole.md) | Proposed |
+| 5 | [Windows Terminal's ConPTY](m05-openconsole.md) | Done 2026-12-15 |
 | 6 | [Configurable keybindings](m06-keybindings.md) | Proposed |
 | 7 | [Color emoji](m07-color-emoji.md) | Proposed |
 | 8 | [Portable build](m08-portable.md) | Proposed |
