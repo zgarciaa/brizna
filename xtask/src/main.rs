@@ -234,8 +234,8 @@ tasks:
       latency: 200 keys and their Backspaces at a pwsh prompt (needs pwsh
       7): from the key to the present that shows it, p99 within a frame
       with the editor; the shell's own echo with it off, unbudgeted.
-      emoji: 200 lines of emoji (< 2 MB over idle), no color atlas at idle
-      or minimized.
+      emoji: 200 lines of emoji (< 2 MB over idle), a color atlas once they
+      are drawn and none at idle or minimized.
       --conpty: the ConPTY the scenario's shell runs in (default inbox);
       bundled runs fetch-conpty first and fails a scenario whose shell is
       not hosted by OpenConsole.exe.
@@ -249,12 +249,12 @@ tasks:
       Build the Tracy build (profile `profiling`, feature `profile`) and run
       it; connect the Tracy profiler to it. --check: fail if the release
       brizna.exe or its PDB holds any Tracy symbol or string.
-  screenshot [--theme dark|light] [--sample themes|glyphs|ui|editor|dock|blocks|search|palette|links]
+  screenshot [--theme dark|light] [--sample themes|glyphs|ui|editor|dock|blocks|search|palette|links|emoji]
              [--line-height <x>] [--fallback <family>] [--no-build]
              [--exe <path>]
       Capture a sample in each theme (default: both, switched live through
       config.toml, plus a switch while minimized) into
-      target\\screenshots\\[glyphs-|ui-|editor-|dock-|blocks-|search-|palette-|links-]<theme>[-lh<x>]-<scale>.bmp.
+      target\\screenshots\\[glyphs-|ui-|editor-|dock-|blocks-|search-|palette-|links-|emoji-]<theme>[-lh<x>]-<scale>.bmp.
   chrome-check [--theme dark|light] [--no-build] [--exe <path>] [--verbose]
       Drive the title bar with three tabs (hit tests, hover with the real
       cursor, the inactive state, clicks on tabs, the new-tab button, a ✕,
@@ -270,7 +270,7 @@ tasks:
       minimize, and Alt+F4, Ctrl+Shift+W and the close button closing only
       that window. Moves the mouse: leave the machine alone while it runs.
   theme-sample, glyph-sample, ui-sample, editor-sample, dock-sample, blocks-sample,
-  search-sample, palette-sample, links-sample
+  search-sample, palette-sample, links-sample, emoji-sample
       Internal: the shells used by screenshot.
   emit-corpus <dir> <lines>
       Internal: the shell used by the scrollback scenario.
@@ -2707,8 +2707,10 @@ fn bench_emoji(o: &Opts) -> Result<bool, String> {
         println!("  no color atlas at idle or minimized: {}", verdict(none));
         ok &= none;
     }
-    if atlas(&atlas_drawn).is_some_and(|(_, rgba)| rgba == 0) {
-        println!("  (no color atlas yet: the emoji are drawn as masks in the R8 atlas until Phase 4, milestone 7)");
+    if let Some((_, rgba)) = atlas(&atlas_drawn) {
+        let drawn = rgba > 0;
+        println!("  color atlas with the emoji drawn: {}", verdict(drawn));
+        ok &= drawn;
     }
     if minimized_ack.is_none() {
         println!("  minimized: not observed (no bench op=minimized line)");
@@ -2794,6 +2796,7 @@ fn main() -> ExitCode {
         Some("search-sample") => screenshot::search_sample().map(|()| true),
         Some("palette-sample") => screenshot::palette_sample().map(|()| true),
         Some("links-sample") => screenshot::links_sample().map(|()| true),
+        Some("emoji-sample") => screenshot::emoji_sample().map(|()| true),
         _ => {
             eprint!("{USAGE}");
             return ExitCode::from(2);
