@@ -1,13 +1,81 @@
-//! TOML configuration: `%APPDATA%\<APP_NAME>\config.toml`.
+//! TOML configuration: `%APPDATA%\<APP_NAME>\config.toml`, or
+//! `<exe dir>\data\config.toml` in portable mode (see `data_path`).
 //! A missing or invalid file falls back to the defaults (errors are reported
 //! to the caller; they never abort startup). The app watches the directory
 //! and calls `reload` when the file changes.
 
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Used for the config directory name.
 pub const APP_NAME: &str = "brizna";
+
+/// A file named so next to the exe (its content ignored) turns portable
+/// mode on: everything brizna writes goes to `PORTABLE_DATA` beside it.
+pub const PORTABLE_MARKER: &str = "portable";
+/// The folder beside the exe that holds brizna's files in portable mode.
+pub const PORTABLE_DATA: &str = "data";
+
+/// Something brizna writes to disk. `data_path` gives its place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataFile {
+    /// `config.toml`, written only when the user asks for it.
+    Config,
+    /// `window.toml`, the last closed window's size.
+    WindowState,
+    /// `history`, the commands submitted from the input editor.
+    History,
+    /// `shell\`, the shell integration scripts.
+    ShellScripts,
+}
+
+impl DataFile {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Config => "config.toml",
+            Self::WindowState => "window.toml",
+            Self::History => "history",
+            Self::ShellScripts => "shell",
+        }
+    }
+
+    /// The variable naming its usual folder: settings roam with the user
+    /// (`APPDATA`), the rest stays on the machine (`LOCALAPPDATA`).
+    fn base_var(self) -> &'static str {
+        match self {
+            Self::Config | Self::WindowState => "APPDATA",
+            Self::History | Self::ShellScripts => "LOCALAPPDATA",
+        }
+    }
+}
+
+/// `<exe dir>\data` when a `portable` file sits next to the exe, else
+/// `None`. Looked up once: the mode never changes while brizna runs.
+pub fn portable_dir() -> Option<&'static Path> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let exe = std::env::current_exe().ok()?;
+        let dir = exe.parent()?;
+        dir.join(PORTABLE_MARKER).is_file().then(|| dir.join(PORTABLE_DATA))
+    })
+    .as_deref()
+}
+
+/// Where `f` lives: in the portable data folder when there is one, else
+/// under `%APPDATA%\brizna` or `%LOCALAPPDATA%\brizna`. `None` when that
+/// variable is not set.
+pub fn data_path(f: DataFile) -> Option<PathBuf> {
+    resolve(f, portable_dir(), |v| std::env::var_os(v))
+}
+
+fn resolve(f: DataFile, portable: Option<&Path>, env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    match portable {
+        Some(dir) => Some(dir.join(f.name())),
+        None => env(f.base_var()).map(|d| PathBuf::from(d).join(APP_NAME).join(f.name())),
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -335,7 +403,7 @@ padding = 1
 "#;
 
 pub fn config_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join(APP_NAME).join("config.toml"))
+    data_path(DataFile::Config)
 }
 
 /// The config file's path, written with `DEFAULT_TOML` (and its folder
@@ -380,8 +448,9 @@ pub fn reload() -> Result<Config, String> {
 }
 
 /// The last closed window's size, kept between runs in
-/// `%APPDATA%\<APP_NAME>\window.toml` (written by brizna, not part of the
-/// config): new windows open with it instead of `[window]`'s size.
+/// `%APPDATA%\<APP_NAME>\window.toml` or the portable data folder (written
+/// by brizna, not part of the config): new windows open with it instead of
+/// `[window]`'s size.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct WindowState {
@@ -396,7 +465,7 @@ pub struct WindowState {
 const WINDOW_STATE_RANGE: std::ops::RangeInclusive<f32> = 100.0..=20000.0;
 
 pub fn window_state_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join(APP_NAME).join("window.toml"))
+    data_path(DataFile::WindowState)
 }
 
 /// The saved window state; `None` when there is none or it is invalid.
@@ -442,6 +511,39 @@ pub fn parse(text: &str) -> Result<Config, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_paths() {
+        let env = |v: &str| match v {
+            "APPDATA" => Some(OsString::from(r"C:\Users\u\AppData\Roaming")),
+            "LOCALAPPDATA" => Some(OsString::from(r"C:\Users\u\AppData\Local")),
+            _ => None,
+        };
+        let usual = |f| resolve(f, None, env).unwrap();
+        assert_eq!(usual(DataFile::Config), Path::new(r"C:\Users\u\AppData\Roaming\brizna\config.toml"));
+        assert_eq!(usual(DataFile::WindowState), Path::new(r"C:\Users\u\AppData\Roaming\brizna\window.toml"));
+        assert_eq!(usual(DataFile::History), Path::new(r"C:\Users\u\AppData\Local\brizna\history"));
+        assert_eq!(usual(DataFile::ShellScripts), Path::new(r"C:\Users\u\AppData\Local\brizna\shell"));
+        assert_eq!(resolve(DataFile::Config, None, |_| None), None);
+
+        // Portable: all four beside the exe, whatever the environment.
+        let data = Path::new(r"D:\tools\brizna\data");
+        for (f, name) in [
+            (DataFile::Config, "config.toml"),
+            (DataFile::WindowState, "window.toml"),
+            (DataFile::History, "history"),
+            (DataFile::ShellScripts, "shell"),
+        ] {
+            assert_eq!(resolve(f, Some(data), env), Some(data.join(name)));
+            assert_eq!(resolve(f, Some(data), |_| None), Some(data.join(name)));
+        }
+    }
+
+    #[test]
+    fn not_portable_without_the_marker() {
+        // The test binary has no `portable` file beside it.
+        assert_eq!(portable_dir(), None);
+    }
 
     #[test]
     fn window_state_round_trip() {
