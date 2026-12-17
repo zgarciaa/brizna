@@ -20,7 +20,7 @@
 //! `WSLENV` into wsl): brizna draws 24-bit color, and without it tools such
 //! as Claude Code fall back to the 256-color palette.
 
-use brizna_config::APP_NAME;
+use brizna_config::DataFile;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -80,9 +80,9 @@ pub struct Launch {
 /// What every shell gets in its environment: brizna draws 24-bit color.
 const COLORTERM: (&str, &str) = ("COLORTERM", "truecolor");
 
-/// `%LOCALAPPDATA%\brizna\shell`.
+/// `%LOCALAPPDATA%\brizna\shell`, or `shell` in the portable data folder.
 fn shell_dir() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join(APP_NAME).join("shell"))
+    brizna_config::data_path(DataFile::ShellScripts)
 }
 
 /// Writes the scripts under `dir` where they are missing or differ.

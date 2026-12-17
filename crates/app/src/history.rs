@@ -295,11 +295,11 @@ impl History {
     }
 
     /// `BRIZNA_HISTORY` if set (`xtask` points it into its own directory),
-    /// else `%LOCALAPPDATA%\brizna\history`.
+    /// else `%LOCALAPPDATA%\brizna\history` or the portable data folder's.
     pub fn default_path() -> Option<PathBuf> {
-        std::env::var_os("BRIZNA_HISTORY").map(PathBuf::from).or_else(|| {
-            std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join(brizna_config::APP_NAME).join("history"))
-        })
+        std::env::var_os("BRIZNA_HISTORY")
+            .map(PathBuf::from)
+            .or_else(|| brizna_config::data_path(brizna_config::DataFile::History))
     }
 
     pub fn generation(&self) -> u64 {
