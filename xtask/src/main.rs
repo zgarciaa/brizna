@@ -58,6 +58,7 @@
 
 mod chrome;
 mod conpty;
+mod dist;
 mod icon;
 mod profile;
 mod screenshot;
@@ -245,6 +246,15 @@ tasks:
       its pinned NuGet package into target\\conpty\\<version>, check its
       SHA-256, and copy both next to every target\\<profile>\\brizna.exe.
       With the files there and hashed it changes nothing.
+  dist [--no-build] [--check]
+      Build brizna.exe for x86-64-v2 into target\\dist\\build, stage it with
+      the bundled ConPTY, the licenses, THIRD-PARTY.md and README.txt in
+      target\\dist\\brizna-<version>, and zip that into
+      target\\dist\\brizna-<version>-x86_64-windows.zip with its .sha256.
+      --check: unpack the zip into target\\dist\\check, run it portable with
+      APPDATA and LOCALAPPDATA empty, type a command and close it; its
+      files must all be in data\\ beside the exe. Moves the mouse and types:
+      leave the machine alone while it runs.
   profile [--check] [--no-build]
       Build the Tracy build (profile `profiling`, feature `profile`) and run
       it; connect the Tracy profiler to it. --check: fail if the release
@@ -2783,6 +2793,7 @@ fn main() -> ExitCode {
         Some("bench-attach") => bench_attach(&args[1..]).map(|()| true),
         Some("icon") => icon::icon().map(|()| true),
         Some("fetch-conpty") => conpty::fetch_conpty(&args[1..], &workspace_root()),
+        Some("dist") => dist::dist(&args[1..]),
         Some("profile") => profile::profile(&args[1..]),
         Some("screenshot") => screenshot::screenshot(&args[1..]),
         Some("chrome-check") => chrome::chrome_check(&args[1..]),
