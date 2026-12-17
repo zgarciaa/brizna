@@ -28,7 +28,8 @@ cargo run --release
 cargo xtask mem-bench
 ```
 
-Config: `%APPDATA%\brizna\config.toml`, for example:
+Config: `%APPDATA%\brizna\config.toml` (in portable mode, with a file named
+`portable` beside `brizna.exe`: `data\config.toml` there), for example:
 
 ```toml
 theme = "dark"      # "dark" | "light" | "system" (follows Windows)

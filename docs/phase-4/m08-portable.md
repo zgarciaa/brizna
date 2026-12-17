@@ -1,6 +1,6 @@
 # Phase 4, milestone 8 — Portable build
 
-[Phase 4](README.md) · Proposed
+[Phase 4](README.md) · Done 2026-12-17 (second Windows user by hand)
 
 ## Goal
 
@@ -57,4 +57,69 @@ the `dist` binary are within budget and reported next to the local
 
 ## Results
 
-_Pending._
+2026-12-17: release builds of this milestone's branch, Intel UHD
+(low-power adapter), Windows 11 build 26300, pwsh 7.6.11 with
+oh-my-posh.
+
+| Done when | Result |
+|---|---|
+| `cargo xtask dist` produces the zip and its SHA-256 | **Pass**: `target\dist\brizna-0.1.0-x86_64-windows.zip`, 2.27 MB, one top folder `brizna-0.1.0\` with `brizna.exe` (3.55 MB, version resource 0.1.0), `conpty.dll`, `OpenConsole.exe`, `LICENSE-MIT`, `LICENSE-APACHE`, `THIRD-PARTY.md` (52 crates, 138 KiB) and `README.txt`; `<zip>.sha256` in `sha256sum` form. The full build takes 1 min 15 s; `--no-build` restages and rezips in seconds |
+| In portable mode its config, window state, history and shell scripts stay beside the exe, nothing under %APPDATA% or %LOCALAPPDATA% | **Pass** with `cargo xtask dist --check` (below): the unpacked zip, `portable` beside the exe, `APPDATA` and `LOCALAPPDATA` pointed at empty folders; a 900×500 `[window]` in `data\config.toml` comes back in `data\window.toml` after the window is closed; the command typed at the prompt is in `data\history`; the scripts are in `data\shell`; nothing named `brizna` under either variable (pwsh's oh-my-posh wrote its cache under `LOCALAPPDATA`, the shell's own); nothing added beside the exe but `portable` and `data` |
+| The zip runs under a second Windows user | By hand: not run yet (it needs a second account on the machine); the check above stands in for its first run with empty profile folders |
+| Idle and first frame of the `dist` binary within budget, next to the native build | **Pass**: 10 launches each, alternated (`mem-bench --exe`, inbox ConPTY): **9.5 MB** private every run for both; first frame median 111 ms for both (`dist` 107–146 ms, native 102–123 ms); the staged exe with the bundled ConPTY: 9.5 MB, `OpenConsole.exe` 2.2 MB, first frame 106 ms |
+
+`--scenario scrollback`: `dist` +9.4 MB (native +9.1), ingest 1.2 s
+(native 1.1 s), back to 0.5 MB above idle after `clear` (native 0.3);
+`--scenario search`: the two searches 47 and 43 ms (native 43 and 42),
+longest frame 530 µs (native 511 µs), every row within budget for both.
+The x86-64-v2 build is 30 KB smaller than the native one; neither the
+memory nor the speed moved. `cargo test --workspace` and
+`cargo clippy --workspace --all-targets --all-features -- -D warnings`
+clean.
+
+### What changed in the design
+
+- **One function for the paths.** `brizna_config::data_path(DataFile)`
+  gives the place of `Config`, `WindowState`, `History` and
+  `ShellScripts`: `<exe dir>\data\<name>` when `portable_dir()` found the
+  marker, else `%APPDATA%\brizna\` (config, window state: they roam with
+  the user) or `%LOCALAPPDATA%\brizna\` (history, scripts). The marker is
+  looked up once per process (`OnceLock`): the mode does not change while
+  brizna runs. `BRIZNA_HISTORY`, which `mem-bench` sets, still comes
+  first for the history. The config watcher creates `data\` at startup,
+  as it creates `%APPDATA%\brizna` today.
+- **`cargo tree`, not `cargo metadata`.** `cargo tree -e
+  normal,no-proc-macro --target x86_64-pc-windows-msvc -f "{p}|{l}|{r}"`
+  gives name, version, license expression and repository as text: no
+  JSON parser in `xtask`, so no new dependency. Proc macros
+  (`serde_derive`, `bytemuck_derive`, `windows-implement`, ...) are left
+  out: they run at build time and nothing of theirs is in the exe.
+  brizna's own crates are covered by its two license files; a crate from
+  anywhere but crates.io fails the task.
+- **The license texts, not only the expressions.** MIT and Apache-2.0
+  ask for the notice itself, so `THIRD-PARTY.md` also carries every
+  crate's license files (`LICENSE*`, `COPYING*`, `COPYRIGHT*`, `NOTICE*`,
+  `UNLICENSE*`) from cargo's registry sources, each distinct text once
+  under the list of files that hold it (41 texts). A crate without one
+  fails the task. The ConPTY package ships no license file (its
+  `.nuspec` says `MIT`): Windows Terminal's `LICENSE` text sits in
+  `xtask/src/conpty.rs` beside the pinned version.
+- **The build** passes `--target x86_64-pc-windows-msvc` too (the exe
+  lands under the triple; it is copied to `target\dist\build\release`,
+  where `--no-build` and `mem-bench --exe` find it) and clears
+  `CARGO_ENCODED_RUSTFLAGS`, which would win over `RUSTFLAGS`.
+- **`fetch-conpty` split.** `conpty::ensure` fetches and hashes into
+  `target\conpty\<version>`; `fetch` adds the copies next to the local
+  builds. `dist` takes the files from `ensure` and copies nothing else.
+- **`dist --check`** was added to show the portable run without a second
+  account: it unpacks the zip into `target\dist\check`, runs it portable
+  with both variables on empty folders and the default shell, types a
+  command with the real keyboard until the history has it, closes the
+  window with `WM_CLOSE`, and checks the files. It types and clicks, like
+  `chrome-check`. It is not for CI (no desktop to type into).
+- **The zip is not reproducible**: `tar.exe` stores the files' times,
+  and the staging rewrites `THIRD-PARTY.md` and `README.txt` each run, so
+  the hash changes with every `dist`. The release workflow
+  ([milestone 9](m09-release.md)) publishes the hash of the zip it built.
+- **`README.txt`** has CRLF line ends, says where the files go in each
+  mode and that the shells keep their own (PowerShell's history).

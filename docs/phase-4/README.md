@@ -43,7 +43,7 @@ once done, its results.
 | 5 | [Windows Terminal's ConPTY](m05-openconsole.md) | Done 2026-12-15 |
 | 6 | [Configurable keybindings](m06-keybindings.md) | Done 2026-12-16 |
 | 7 | [Color emoji](m07-color-emoji.md) | Done 2026-12-16 (100 and 150 % by hand) |
-| 8 | [Portable build](m08-portable.md) | Proposed |
+| 8 | [Portable build](m08-portable.md) | Done 2026-12-17 (second Windows user by hand) |
 | 9 | [Docs and release workflow](m09-release.md) | Proposed |
 | 10 | [Gate round](m10-gate.md) | Proposed |
 
