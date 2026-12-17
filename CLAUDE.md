@@ -34,7 +34,7 @@ milestones it cites, not the whole phase.
 | `crates/term` | `brizna-term` | `Cell` (u64), `StyleTable`, grid, scrollback, VT (`vte::Perform`), OSC 133 `BlockList`, cwd, the view's row table: bottom anchor and block padding (`term/view.rs`), scrollback search (`search.rs`, `term/search.rs`), OSC 8 links (`link.rs`) and plain URLs (`url.rs`, `term/links.rs`) |
 | `crates/render` | `brizna-render` | `Renderer` trait, D3D11 backend (shared `Gpu`, per-window `Surface`, font sets per scale), `Scene`, glyph atlases (R8 masks, RGBA color emoji, `emoji.rs`), HLSL (`fxc` in `build.rs`) |
 | `crates/theme` | `brizna-theme` | color tokens, dark and light themes, 256-color palette |
-| `crates/config` | `brizna-config` | TOML config at `%APPDATA%\brizna\config.toml` |
+| `crates/config` | `brizna-config` | TOML config at `%APPDATA%\brizna\config.toml`; `data_path`, where everything brizna writes goes (portable mode: `data\` beside the exe) |
 | `crates/trace` | `brizna-trace` | Tracy macros (`span!`, `frame_mark!`, `plot!`), nothing without the `profile` feature; the only crate that names `tracy-client` |
 | `xtask` | `xtask` | `mem-bench` and other dev tasks |
 | `assets/fonts` | | embedded Hack TTFs (MIT/Bitstream, see `LICENSE-Hack.md`) |
@@ -66,6 +66,8 @@ cargo xtask mem-bench --scenario latency      # key-to-present at a pwsh prompt:
 cargo xtask mem-bench --scenario emoji        # 200 lines of emoji: memory over idle, glyph atlases at idle / drawn / minimized
 cargo xtask mem-bench --conpty inbox|bundled  # any scenario (default inbox); bundled fetches the ConPTY first, fails unless OpenConsole hosts the shell
 cargo xtask fetch-conpty        # Windows Terminal's ConPTY, pinned and hashed, next to target\<profile>\brizna.exe
+cargo xtask dist                # x86-64-v2 build, the portable zip and its .sha256 in target\dist
+cargo xtask dist --no-build --check   # unpack the zip, run it portable, type a command, check data\ (types and clicks)
 cargo fmt --all                 # rustfmt.toml: max_width 120 (CI checks it)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo deny check                # licenses, bans (no async runtime), advisories
