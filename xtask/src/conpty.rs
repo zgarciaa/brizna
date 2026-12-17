@@ -14,10 +14,36 @@ use std::process::Command;
 pub const VERSION: &str = "1.25.261109001";
 const SHA256: &str = "3d77f535df848e44225c2a8912ac844fecb23f3057732b639f3034b587496f09";
 const URL: &str = "https://www.nuget.org/api/v2/package/Microsoft.Windows.Console.ConPTY/";
+/// Where the package's source lives.
+pub const PROJECT: &str = "https://github.com/microsoft/terminal";
+/// The package's license (`<license type="expression">MIT</license>` in its
+/// `.nuspec`, which ships no license file): Windows Terminal's `LICENSE`.
+pub const LICENSE: &str = "MIT License
+
+Copyright (c) Microsoft Corporation. All rights reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the \"Software\"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE
+";
 
 /// The x64 files in the package and the names they take beside the exe
 /// (`conpty.dll` looks for `OpenConsole.exe` in its own folder first).
-const FILES: [(&str, &str); 2] = [
+pub const FILES: [(&str, &str); 2] = [
     ("runtimes/win-x64/native/conpty.dll", "conpty.dll"),
     ("build/native/runtimes/x64/OpenConsole.exe", "OpenConsole.exe"),
 ];
@@ -25,7 +51,7 @@ const FILES: [(&str, &str); 2] = [
 /// The build folders whose `brizna.exe` gets the files.
 const PROFILES: [&str; 3] = ["debug", "release", "profiling"];
 
-fn system32(tool: &str) -> PathBuf {
+pub fn system32(tool: &str) -> PathBuf {
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
     PathBuf::from(root).join("System32").join(tool)
 }
@@ -33,7 +59,7 @@ fn system32(tool: &str) -> PathBuf {
 /// `file`'s SHA-256 in lowercase hex, by `certutil -hashfile`. Its output
 /// is localized: the hash is the line of 64 hex digits (older versions put
 /// spaces between the bytes).
-fn sha256(file: &Path) -> Result<String, String> {
+pub fn sha256(file: &Path) -> Result<String, String> {
     let out = Command::new(system32("certutil.exe"))
         .arg("-hashfile")
         .arg(file)
@@ -113,10 +139,9 @@ fn copy_if_changed(from: &Path, to: &Path) -> Result<bool, String> {
 }
 
 /// Makes sure the pinned files are in `target\conpty\<VERSION>` (fetched
-/// and hashed when they are not), then copies them next to every
-/// `target\<profile>\brizna.exe` and into each of `also`. Returns the
-/// folder with the files.
-pub fn fetch(root: &Path, also: &[PathBuf]) -> Result<PathBuf, String> {
+/// and hashed when they are not). Returns the folder with the files and
+/// whether they were already there.
+pub fn ensure(root: &Path) -> Result<(PathBuf, bool), String> {
     let base = root.join("target").join("conpty");
     let dir = base.join(VERSION);
     std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
@@ -130,6 +155,14 @@ pub fn fetch(root: &Path, also: &[PathBuf]) -> Result<PathBuf, String> {
         extract(&nupkg, &dir)?;
         println!("fetch-conpty: {VERSION} in {}", dir.display());
     }
+    Ok((dir, hashed && extracted))
+}
+
+/// `ensure`, then copies the files next to every
+/// `target\<profile>\brizna.exe` and into each of `also`. Returns the
+/// folder with the files.
+pub fn fetch(root: &Path, also: &[PathBuf]) -> Result<PathBuf, String> {
+    let (dir, present) = ensure(root)?;
 
     let targets = PROFILES
         .iter()
@@ -147,7 +180,7 @@ pub fn fetch(root: &Path, also: &[PathBuf]) -> Result<PathBuf, String> {
     for c in &copied {
         println!("fetch-conpty: copied {}", c.display());
     }
-    if hashed && extracted && copied.is_empty() {
+    if present && copied.is_empty() {
         println!("fetch-conpty: {VERSION} up to date");
     }
     Ok(dir)
