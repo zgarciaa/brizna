@@ -185,13 +185,7 @@ pub const EDITOR_HISTORY: &str = "Get-ChildItem -Filter \"*.rs\" | sls $日本cd
 pub fn blocks_sample() -> Result<(), String> {
     let mut out = open_console().map_err(|e| format!("open CONOUT$: {e}"))?;
     let mut s = String::with_capacity(16 * 1024);
-    for (i, pause) in [1340, 420, 180, 2650].into_iter().enumerate() {
-        blocks(&mut s, i, false);
-        out.write_all(s.as_bytes()).and_then(|()| out.flush()).map_err(|e| format!("write: {e}"))?;
-        s.clear();
-        std::thread::sleep(Duration::from_millis(pause));
-        blocks(&mut s, i, true);
-    }
+    timed_blocks(&mut out, &mut s, [(0, 1340), (1, 420), (2, 180), (3, 2650)])?;
     s.push_str(&format!("{BLOCK_A}{BLOCK_PROMPT}{BLOCK_B}\x1b]0;bench:sample\x07"));
     out.write_all(s.as_bytes()).and_then(|()| out.flush()).map_err(|e| format!("write: {e}"))?;
     loop {
@@ -199,21 +193,56 @@ pub fn blocks_sample() -> Result<(), String> {
     }
 }
 
+/// Prints the blocks `(i, pause)`, each `D` mark `pause` ms after its
+/// output; the last one stays in `s`, for the caller to go on.
+fn timed_blocks(out: &mut impl Write, s: &mut String, list: [(usize, u64); 4]) -> Result<(), String> {
+    for (i, pause) in list {
+        blocks(s, i, false);
+        out.write_all(s.as_bytes()).and_then(|()| out.flush()).map_err(|e| format!("write: {e}"))?;
+        s.clear();
+        std::thread::sleep(Duration::from_millis(pause));
+        blocks(s, i, true);
+    }
+    Ok(())
+}
+
+/// The shell of `screenshot --sample readme`, the README's pictures: the
+/// cards of the blocks sample without its color swatches, then a command
+/// half typed in the editor with a suggestion after it. The tab gets a
+/// plain title once the terminal has read the `bench:` one.
+pub fn readme_sample() -> Result<(), String> {
+    let mut out = open_console().map_err(|e| format!("open CONOUT$: {e}"))?;
+    let mut s = String::with_capacity(16 * 1024);
+    timed_blocks(&mut out, &mut s, [(0, 1340), (1, 420), (2, 180), (4, 2650)])?;
+    s.push_str(&format!("{BLOCK_A}{BLOCK_PROMPT}{BLOCK_B}\x1b]0;bench:editor-type#1 {README_TYPED}\x07"));
+    out.write_all(s.as_bytes()).and_then(|()| out.flush()).map_err(|e| format!("write: {e}"))?;
+    std::thread::sleep(Duration::from_millis(150));
+    out.write_all(b"\x1b]0;PowerShell\x07").and_then(|()| out.flush()).map_err(|e| format!("write: {e}"))?;
+    loop {
+        std::thread::sleep(Duration::from_secs(3600));
+    }
+}
+
+const README_TYPED: &str = "Get-ChildItem -Recurse -Filter \"*.rs\"";
+/// The readme sample's history: what the typed text suggests.
+const README_HISTORY: &str = "Get-ChildItem -Recurse -Filter \"*.rs\" | Get-Content | Measure-Object -Line\n";
+
 const BLOCK_A: &str = "\x1b]133;A\x07";
 const BLOCK_B: &str = "\x1b]133;B\x07";
 const BLOCK_PROMPT: &str = "\x1b[32mPS\x1b[0m \x1b[34mC:\\src\\brizna\x1b[0m> ";
 
-/// Block `i` of the blocks sample: its prompt, command and output (`end`
+/// Block `i` of the blocks sample (4: the last one without its swatches): its prompt, command and output (`end`
 /// false), or its `D` mark (`end` true).
 fn blocks(s: &mut String, i: usize, end: bool) {
     use std::fmt::Write;
-    const EXITS: [u8; 4] = [0, 0, 2, 0];
+    const EXITS: [u8; 5] = [0, 0, 2, 0, 0];
     if end {
         let _ = write!(s, "\x1b]133;D;{}\x07", EXITS[i]);
         return;
     }
     let (a, b, c) = (BLOCK_A, BLOCK_B, "\x1b]133;C\x07");
-    let command = ["cargo build --release", "git status --short", "ls missing", "cargo test -p brizna-theme"][i];
+    const TEST: &str = "cargo test -p brizna-theme";
+    let command = ["cargo build --release", "git status --short", "ls missing", TEST, TEST][i];
     if i == 0 {
         s.push_str("\x1b[H\x1b[2J");
     }
@@ -237,6 +266,9 @@ fn blocks(s: &mut String, i: usize, end: bool) {
             s.push_str("running 7 tests\r\n");
             for name in ["blending", "block_card_contrast", "chrome_contrast", "terminal_contrast"] {
                 let _ = write!(s, "test tests::{name} ... \x1b[32mok\x1b[0m\r\n");
+            }
+            if i == 4 {
+                return;
             }
             s.push_str("\x1b[30;42m PASS \x1b[0m 7 passed  \x1b[30;43m SKIP \x1b[0m 0 ignored  \x1b[97;41m FAIL \x1b[0m 0 failed\r\n");
             s.push_str(
@@ -680,6 +712,10 @@ pub fn screenshot(args: &[String]) -> Result<bool, String> {
                     (shot.shell, shot.prefix, shot.ready) = ("blocks-sample", "blocks-", SAMPLE_TITLE);
                     shot.dock = true;
                 }
+                Some("readme") => {
+                    (shot.shell, shot.prefix, shot.ready) = ("readme-sample", "readme-", "bench op=editor-type");
+                    shot.dock = true;
+                }
                 Some("search") => {
                     (shot.shell, shot.prefix, shot.ready) = ("search-sample", "search-", "bench op=search ")
                 }
@@ -692,7 +728,7 @@ pub fn screenshot(args: &[String]) -> Result<bool, String> {
                 }
                 _ => {
                     return Err(
-                        "--sample needs themes, glyphs, ui, editor, dock, blocks, search, palette, links or emoji"
+                        "--sample needs themes, glyphs, ui, editor, dock, blocks, readme, search, palette, links or emoji"
                             .into(),
                     );
                 }
@@ -716,11 +752,16 @@ pub fn screenshot(args: &[String]) -> Result<bool, String> {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("brizna")).map_err(|e| format!("create {}: {e}", dir.display()))?;
     write_config(&dir, themes[0], &shot)?;
-    // The editor sample's history (`Launched::spawn` points `BRIZNA_HISTORY`
-    // at it), for the suggestion after the typed text.
-    if shot.shell == "editor-sample" {
+    // The sample's history (`Launched::spawn` points `BRIZNA_HISTORY` at
+    // it), for the suggestion after the typed text.
+    let history = match shot.shell {
+        "editor-sample" => Some(EDITOR_HISTORY),
+        "readme-sample" => Some(README_HISTORY),
+        _ => None,
+    };
+    if let Some(history) = history {
         let path = dir.join("brizna").join("history");
-        std::fs::write(&path, EDITOR_HISTORY).map_err(|e| format!("write {}: {e}", path.display()))?;
+        std::fs::write(&path, history).map_err(|e| format!("write {}: {e}", path.display()))?;
     }
 
     let mut t = Launched::spawn(&exe, &[("APPDATA", &dir)])?;
