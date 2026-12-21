@@ -2,6 +2,8 @@
 //! (`r | g << 8 | b << 16 | a << 24`), the layout the renderer consumes
 //! (`R8G8B8A8_UNORM`).
 
+use std::sync::LazyLock;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct Rgba(pub u32);
@@ -43,13 +45,19 @@ impl Rgba {
     }
     /// WCAG relative luminance of the color (alpha ignored).
     pub fn luminance(self) -> f64 {
-        let lin = |c: u8| {
-            let c = c as f64 / 255.0;
-            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
-        };
-        0.2126 * lin(self.r()) + 0.7152 * lin(self.g()) + 0.0722 * lin(self.b())
+        let lin = &*LINEAR;
+        0.2126 * lin[self.r() as usize] + 0.7152 * lin[self.g() as usize] + 0.0722 * lin[self.b() as usize]
     }
 }
+
+/// The linear value of each sRGB channel value: `powf` for every channel is
+/// most of the time of a contrast search (`readable`).
+static LINEAR: LazyLock<[f64; 256]> = LazyLock::new(|| {
+    std::array::from_fn(|c| {
+        let c = c as f64 / 255.0;
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    })
+});
 
 /// WCAG contrast ratio between two opaque colors, from 1 to 21.
 pub fn contrast(a: Rgba, b: Rgba) -> f64 {
