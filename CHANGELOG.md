@@ -1,0 +1,71 @@
+# Changelog
+
+What changes in each release of brizna, for the people who use it. The format
+is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions
+follow [Semantic Versioning](https://semver.org/): before 1.0, a minor
+version can change the config or a default.
+
+## [0.1.0] - Unreleased
+
+The first release: a light, fast terminal for Windows 10 1809 and later, x64.
+The program is not signed, so SmartScreen warns the first time: *More info*,
+then *Run anyway*.
+
+### Terminal
+
+- Its own grid and VT parser state: 24-bit color, wide characters and
+  grapheme clusters, all the underline styles, mouse reporting, bracketed
+  paste, the kitty keyboard protocol and win32-input-mode.
+- Scrollback of 10,000 lines by default. Old pages are compressed: 100,000
+  lines of typical text take less than 15 MB.
+- Lines wrap again when the window changes size.
+- Selection and clipboard. Programs can write to the clipboard (OSC 52) but
+  not read it.
+- Links: OSC 8 and plain URLs, opened with Ctrl+click.
+- Search in the scrollback (Ctrl+Shift+F).
+
+### Windows, tabs and panes
+
+- Tabs that can be dragged and renamed, split panes, and several windows in
+  one process. New ones start in the folder of the focused pane.
+- Its own title bar, with Snap Layouts, and dark and light themes, or the one
+  Windows uses.
+- A command palette with every action and its keys (Ctrl+Shift+P).
+
+### Shell integration
+
+- Loaded by itself into PowerShell 7, Windows PowerShell, and bash and zsh in
+  WSL, without touching your profile files.
+- Each command is a card with its duration and exit code. Ctrl+Shift+Up and
+  Ctrl+Shift+Down jump between prompts, a click on a card's header selects
+  the output, and the palette copies the last command or its output.
+- An input editor at the bottom of the pane: several lines, mouse selection,
+  syntax colors, history, and a suggestion from it as you type. Tab and
+  Ctrl+R hand the line to the shell's own completion and search.
+
+### Text and drawing
+
+- Direct3D 11 renderer that draws only when something changes, with the Hack
+  font embedded and box drawing, blocks and Powerline symbols drawn to fit
+  the cell.
+- Characters Hack lacks come from the families you list, then from the ones
+  Windows suggests. Emoji are in color.
+
+### Configuration and packaging
+
+- `config.toml`, applied when you save it, with keys you can rebind.
+- A zip with nothing to install, and a portable mode that keeps every file
+  beside the program.
+- Windows Terminal's console host (`conpty.dll` and `OpenConsole.exe`) in the
+  zip, used by default; the one in Windows is a setting away.
+- No telemetry and no network access.
+
+### Known limits
+
+- No ligatures. Emoji made of several joined ones (families, skin tones,
+  flags) are drawn as their parts.
+- The input editor and the cards need the shell integration, so cmd.exe does
+  not have them.
+- Searches are literal: no regular expressions.
+
+[0.1.0]: https://github.com/zgarciaa/brizna/releases/tag/v0.1.0

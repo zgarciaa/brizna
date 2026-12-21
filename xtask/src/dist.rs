@@ -7,7 +7,12 @@
 //! brizna's licenses, a generated `THIRD-PARTY.md` and a `README.txt`, and
 //! zips it with Windows' own `tar.exe` into
 //! `target\dist\brizna-<version>-x86_64-windows.zip` plus its SHA-256 in
-//! `<zip>.sha256`.
+//! `<zip>.sha256`. The version's section of `CHANGELOG.md` goes to
+//! `target\dist\brizna-<version>-notes.md`, the notes of its GitHub release.
+//!
+//! `--tag <tag>` (the release workflow, on a pushed tag) fails unless the
+//! tag is `v` plus the workspace's version and its changelog section has a
+//! date.
 //!
 //! `--check` then unpacks the zip into an empty folder, turns portable mode
 //! on and runs it like a user, with `APPDATA` and `LOCALAPPDATA` pointed at
@@ -35,17 +40,26 @@ const TARGET: &str = "x86_64-pc-windows-msvc";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const REPO: &str = "https://github.com/zgarciaa/brizna";
 
-/// `cargo xtask dist [--no-build] [--check]`.
+/// `cargo xtask dist [--no-build] [--check] [--tag <tag>]`.
 pub fn dist(args: &[String]) -> Result<bool, String> {
-    let (mut build, mut check) = (true, false);
-    for a in args {
+    let (mut build, mut check, mut tag) = (true, false, None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
         match a.as_str() {
             "--no-build" => build = false,
             "--check" => check = true,
-            _ => return Err(format!("dist: unknown argument {a} (--no-build, --check)")),
+            "--tag" => tag = Some(it.next().ok_or("--tag needs a tag")?),
+            _ => return Err(format!("dist: unknown argument {a} (--no-build, --check, --tag)")),
         }
     }
     let root = workspace_root();
+    // Before the build: a wrong tag or changelog fails at once.
+    let changelog =
+        std::fs::read_to_string(root.join("CHANGELOG.md")).map_err(|e| format!("read CHANGELOG.md: {e}"))?;
+    let notes = release_notes(&changelog, VERSION)?;
+    if let Some(tag) = tag {
+        check_tag(tag, VERSION, &notes)?;
+    }
     let out = root.join("target").join("dist");
     let exe = out.join("build").join("release").join("brizna.exe");
     if build {
@@ -92,6 +106,8 @@ pub fn dist(args: &[String]) -> Result<bool, String> {
     let zip_name = zip.file_name().unwrap().to_string_lossy().into_owned();
     let sha = zip.with_file_name(format!("{zip_name}.sha256"));
     write(&sha, &format!("{hash}  {zip_name}\n"))?;
+    let notes_path = out.join(format!("{name}-notes.md"));
+    write(&notes_path, &notes.text)?;
 
     let size = |p: &Path| std::fs::metadata(p).map(|m| m.len() as f64 / (1024.0 * 1024.0)).unwrap_or(0.0);
     println!("dist: {name}");
@@ -99,10 +115,54 @@ pub fn dist(args: &[String]) -> Result<bool, String> {
     println!("  staged       {}", stage.display());
     println!("  zip          {} ({:.2} MB)", zip.display(), size(&zip));
     println!("  sha256       {hash}");
+    println!("  notes        {} (changelog: {})", notes_path.display(), notes.date);
     if check {
         return portable_check(&zip, &name);
     }
     Ok(true)
+}
+
+/// A version's section of `CHANGELOG.md`.
+#[derive(Debug, PartialEq)]
+struct Notes {
+    /// What follows the version in its heading: `2027-01-15`, `Unreleased`.
+    date: String,
+    text: String,
+}
+
+/// The section under `## [<version>] - <date>`, up to the next version or
+/// the link references at the end of the file.
+fn release_notes(changelog: &str, version: &str) -> Result<Notes, String> {
+    let heading = format!("## [{version}]");
+    let mut lines = changelog.lines();
+    let date = lines
+        .find_map(|l| l.strip_prefix(&heading))
+        .ok_or_else(|| format!("CHANGELOG.md has no `{heading}` section"))?
+        .trim_start_matches([' ', '-'])
+        .trim_end()
+        .to_string();
+    let link = |l: &str| l.starts_with('[') && l.contains("]: ");
+    let body: Vec<&str> = lines.take_while(|l| !l.starts_with("## ") && !link(l)).collect();
+    let text = body.join("\n").trim().to_string();
+    if text.is_empty() {
+        return Err(format!("the `{heading}` section of CHANGELOG.md is empty"));
+    }
+    Ok(Notes { date, text: text + "\n" })
+}
+
+/// A release's tag is `v` plus the workspace's version, and its changelog
+/// section says when (`YYYY-MM-DD`).
+fn check_tag(tag: &str, version: &str, notes: &Notes) -> Result<(), String> {
+    if tag.strip_prefix('v') != Some(version) {
+        return Err(format!("tag {tag} is not v{version}, the version in Cargo.toml"));
+    }
+    let d = notes.date.as_bytes();
+    let dated = d.len() == 10
+        && d.iter().enumerate().all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() });
+    if !dated {
+        return Err(format!("CHANGELOG.md: {version} needs its date (YYYY-MM-DD), not {:?}", notes.date));
+    }
+    Ok(())
 }
 
 fn write(path: &Path, text: &str) -> Result<(), String> {
@@ -335,6 +395,8 @@ to brizna.exe. brizna then keeps all four in a \"data\" folder beside it and
 writes nothing under %APPDATA% or %LOCALAPPDATA%; move or copy the whole
 folder to take your settings along. The shells you run keep their own
 files where they always do (PowerShell's history, for one).
+
+Every setting: {REPO}/blob/v{VERSION}/docs/config.md
 "
     )
 }
@@ -492,4 +554,37 @@ fn top_entries(dir: &Path) -> Result<Vec<String>, String> {
 
 fn list(v: &[String]) -> String {
     if v.is_empty() { "nothing".into() } else { v.join(", ") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LOG: &str = "# Changelog\n\n## [Unreleased]\n\n## [0.2.0] - 2027-03-01\n\n### Fixed\n\n- b [link](x)\n\n\
+                       ## [0.1.0] - Unreleased\n\nFirst.\n\n[0.1.0]: https://example.com\n";
+
+    #[test]
+    fn notes_are_the_version_section() {
+        let n = release_notes(LOG, "0.2.0").unwrap();
+        assert_eq!((n.date.as_str(), n.text.as_str()), ("2027-03-01", "### Fixed\n\n- b [link](x)\n"));
+        let n = release_notes(&LOG.replace('\n', "\r\n"), "0.1.0").unwrap();
+        assert_eq!((n.date.as_str(), n.text.as_str()), ("Unreleased", "First.\n"));
+        assert!(release_notes(LOG, "0.3.0").is_err());
+        assert!(release_notes(LOG, "Unreleased").is_err(), "an empty section");
+    }
+
+    #[test]
+    fn a_tag_needs_the_version_and_a_date() {
+        let (dated, not) = (release_notes(LOG, "0.2.0").unwrap(), release_notes(LOG, "0.1.0").unwrap());
+        assert_eq!(check_tag("v0.2.0", "0.2.0", &dated), Ok(()));
+        for tag in ["0.2.0", "v0.2.1", "v0.2.0-rc1", "vv0.2.0", ""] {
+            assert!(check_tag(tag, "0.2.0", &dated).is_err(), "{tag}");
+        }
+        assert!(check_tag("v0.1.0", "0.1.0", &not).is_err());
+    }
+
+    #[test]
+    fn the_changelog_has_this_version() {
+        release_notes(include_str!("../../CHANGELOG.md"), VERSION).unwrap();
+    }
 }
