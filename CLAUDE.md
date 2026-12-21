@@ -67,6 +67,7 @@ cargo xtask mem-bench --scenario emoji        # 200 lines of emoji: memory over 
 cargo xtask mem-bench --conpty inbox|bundled  # any scenario (default inbox); bundled fetches the ConPTY first, fails unless OpenConsole hosts the shell
 cargo xtask fetch-conpty        # Windows Terminal's ConPTY, pinned and hashed, next to target\<profile>\brizna.exe
 cargo xtask dist                # x86-64-v2 build, the portable zip and its .sha256 in target\dist
+cargo xtask dist --tag v0.1.0   # as the release workflow: fails unless the tag is v<version> and its CHANGELOG.md section has a date
 cargo xtask dist --no-build --check   # unpack the zip, run it portable, type a command, check data\ (types and clicks)
 cargo fmt --all                 # rustfmt.toml: max_width 120 (CI checks it)
 cargo clippy --workspace --all-targets -- -D warnings
@@ -80,6 +81,7 @@ cargo xtask screenshot --sample ui   # rounded rects, segments, UI text, the pan
 cargo xtask screenshot --sample editor   # the input editor dock at a prompt: token colors and a suggestion
 cargo xtask screenshot --sample dock     # the dock with a three-line buffer, a selection and an IME pre-edit
 cargo xtask screenshot --sample blocks [--padding 0]   # block cards: success, failure, a pinned header, colored output
+cargo xtask screenshot --sample readme   # the README's pictures (docs/images, converted to PNG): cards and a suggestion in the editor
 cargo xtask screenshot --sample search   # the search bar and its matches (colored, wide, across a wrap)
 cargo xtask screenshot --sample palette  # the command palette filtered by "pane"
 cargo xtask screenshot --sample links    # a hovered OSC 8 link over two rows, plain URLs
@@ -101,6 +103,11 @@ under `C:\Program Files (x86)\Windows Kits\10\bin\<ver>\x64` or via `FXC`.
   Alacritty/Ghostty for edge cases.
 - `Term` is shared as `Arc<parking_lot::FairMutex<Term>>`; the UI thread only
   holds the lock to copy damaged rows. Parsing never happens on the UI thread.
+- A config key, default or action comes with its row in `docs/config.md`
+  (tests in `crates/config/tests/config_md.rs` and `keymap.rs` compare
+  them), and a change users notice with a line in `CHANGELOG.md`. Releases:
+  `.github/workflows/release.yml`, steps in
+  [CONTRIBUTING.md](CONTRIBUTING.md#releases).
 - Colors cross crate boundaries as packed RGBA `u32` (`brizna_theme::Rgba`).
 - Theme colors (`DARK`, `LIGHT` in `crates/theme`) must keep passing the
   WCAG contrast tests there; review a change with `cargo xtask screenshot`.

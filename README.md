@@ -1,57 +1,100 @@
 # brizna
 
-A light, fast terminal for Windows, written in Rust, with a dark theme by
-default.
+A light, fast terminal for Windows, written in Rust. It sits idle at 9.5 MB
+of memory, with tabs, splits, command cards and its own input editor.
 
-- **Low RAM by design:** < 35 MB idle, < 3 MB per extra tab, 100k scrollback
-  lines in < 15 MB ([budget](docs/ROADMAP.md#ram-budget-a-requirement-not-a-goal)).
-- Direct D3D11 renderer, own compact grid (8-byte cells), ConPTY.
-- Command blocks, an input editor docked at the prompt, command history,
-  scrollback search, a command palette and hyperlinks.
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/light.png">
+  <img alt="brizna with four finished commands, each a card with its duration and exit code, and a command half typed in the editor at the bottom, with a suggestion after it" src="docs/images/dark.png">
+</picture>
 
-Status: **Phases 0–3 done**: own grid and VT (9 MB private idle, 100k
-scrollback lines in +9.5 MB, vttest menus 1, 2, 3, 6 and 8 pass), the
-window, tabs, splits and themes, then shell integration, block cards, the
-input editor with history and suggestions, scrollback search, the command
-palette and OSC 8 links, still at 9.3 MB private idle. Phase 4 (polish and
-a first release) is in design. No releases yet: build from source. See
-[docs/ROADMAP.md](docs/ROADMAP.md) and
-[docs/phase-4/](docs/phase-4/README.md).
+- **Command cards.** Each command shows how long it took and its exit code.
+  Jump between prompts, or click a card's header to select its output.
+- **An input editor at the prompt**, with several lines, syntax colors,
+  history and suggestions. Tab and Ctrl+R still use your shell's own.
+- **It sets itself up** in PowerShell 7, Windows PowerShell, and bash and zsh
+  in WSL, without touching your profile files.
+- **Tabs, split panes and windows** in one process, scrollback search, a
+  command palette, links, color emoji, dark and light themes.
+- **No telemetry, no accounts, no network access.**
 
-## Build
+## How light
 
-Requirements: Windows 10 1809+ (ConPTY), Rust stable (MSVC toolchain), Visual
-Studio C++ build tools, Windows SDK (for `fxc.exe`).
+Memory is a [budget the project has to meet](docs/ROADMAP.md#ram-budget-a-requirement-not-a-goal),
+measured with `cargo xtask mem-bench` on Windows 11 with an Intel UHD GPU.
+It counts the private memory of `brizna.exe`; your shell and its console host
+(about 40 MB with PowerShell 7) come on top in any terminal.
+
+| | Budget | Measured |
+|---|---|---|
+| One window, one tab, idle | < 35 MB | 9.5 MB |
+| Each extra tab | < 3 MB | 0.25–0.28 MB |
+| Each extra window | < 8 MB | 0.35–0.37 MB, plus 18.4 MB of GPU memory |
+| 100,000 lines of scrollback | < 15 MB | 9.4 MB |
+| Start to first frame | < 150 ms | 111 ms (median) |
+| From a key to the frame that shows it | next frame | 7.8 ms (99th percentile) |
+
+## Install
+
+> The first release, 0.1.0, is not out yet. Until then,
+> [build it from source](#build-from-source).
+
+It needs Windows 10 1809 or later, x64.
+
+1. Download `brizna-<version>-x86_64-windows.zip` from the
+   [latest release](https://github.com/zgarciaa/brizna/releases/latest).
+2. Unpack it anywhere and run `brizna.exe`. There is nothing to install.
+
+The program is not signed, so the first time SmartScreen says *Windows
+protected your PC*: choose *More info*, then *Run anyway*. To check the
+download first, compare this with the `.sha256` file next to the zip:
+
+```powershell
+Get-FileHash .\brizna-<version>-x86_64-windows.zip
+```
+
+**Portable mode:** create an empty file named `portable` (no extension) next
+to `brizna.exe`, and brizna keeps its settings and history in a `data` folder
+beside it instead of your user profile.
+
+To remove brizna, delete its folder, `%APPDATA%\brizna` and
+`%LOCALAPPDATA%\brizna`.
+
+## Configure
+
+Press Ctrl+Shift+P and choose *Open the config file*. Most changes apply when
+you save.
+
+```toml
+theme = "system"          # follows Windows
+
+[shell]
+program = "wsl.exe"       # PowerShell when left out
+args = ["-d", "Ubuntu", "--cd", "~"]
+
+[keys]
+"alt+enter" = "split_right"
+```
+
+Every setting, action and default key: [docs/config.md](docs/config.md).
+
+## Build from source
+
+Requirements: Rust stable (MSVC toolchain), the Visual Studio C++ build tools
+and the Windows SDK (for `fxc.exe`).
 
 ```powershell
 cargo run --release
-cargo xtask mem-bench
+cargo xtask fetch-conpty  # optional: Windows Terminal's faster console host
+cargo xtask dist          # the release zip, in target\dist
 ```
 
-Config: `%APPDATA%\brizna\config.toml` (in portable mode, with a file named
-`portable` beside `brizna.exe`: `data\config.toml` there), for example:
+## Status
 
-```toml
-theme = "dark"      # "dark" | "light" | "system" (follows Windows)
-gpu = "low-power"   # "low-power" | "high-performance" | "system"
-
-[font]
-size = 17
-line_height = 1.2
-
-[shell]
-program = "wsl.exe"
-args = ["-d", "Ubuntu", "--cd", "~"]
-integration = true  # inject OSC 133 / cwd marks into pwsh, PowerShell, WSL bash/zsh
-conpty = "auto"     # Windows Terminal's conpty.dll + OpenConsole.exe when next to brizna.exe; "inbox", "bundled"
-
-[editor]
-enabled = true      # brizna's line editor, docked at the bottom at a prompt
-anchor = "bottom"   # the shell's lines stack up from the editor ("top": from the pane's top)
-
-[blocks]
-padding = 1         # blank rows above and below every command's card (0 or 1)
-```
+What each release brings is in the [changelog](CHANGELOG.md); the plan, the
+design and every measurement, in the [roadmap](docs/ROADMAP.md). Phases 0 to
+3 are done, and [Phase 4](docs/phase-4/README.md), which ends with the first
+release, is at its last step.
 
 ## Contributing
 
