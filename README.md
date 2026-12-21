@@ -28,16 +28,13 @@ It counts the private memory of `brizna.exe`; your shell and its console host
 | | Budget | Measured |
 |---|---|---|
 | One window, one tab, idle | < 35 MB | 9.5 MB |
-| Each extra tab | < 3 MB | 0.25–0.28 MB |
-| Each extra window | < 8 MB | 0.35–0.37 MB, plus 18.4 MB of GPU memory |
+| Each extra tab | < 3 MB | 0.26–0.29 MB |
+| Each extra window | < 8 MB | 0.37–0.45 MB, plus 18.5 MB of GPU memory |
 | 100,000 lines of scrollback | < 15 MB | 9.4 MB |
-| Start to first frame | < 150 ms | 111 ms (median) |
-| From a key to the frame that shows it | next frame | 7.8 ms (99th percentile) |
+| Start to first frame | < 150 ms | 108 ms (median) |
+| From a key to the frame that shows it | next frame | 8.1 ms (99th percentile) |
 
 ## Install
-
-> The first release, 0.1.0, is not out yet. Until then,
-> [build it from source](#build-from-source).
 
 It needs Windows 10 1809 or later, x64.
 
@@ -93,8 +90,7 @@ cargo xtask dist          # the release zip, in target\dist
 
 What each release brings is in the [changelog](CHANGELOG.md); the plan, the
 design and every measurement, in the [roadmap](docs/ROADMAP.md). Phases 0 to
-3 are done, and [Phase 4](docs/phase-4/README.md), which ends with the first
-release, is at its last step.
+4 are done; 0.1.0 is the first release.
 
 ## Contributing
 
