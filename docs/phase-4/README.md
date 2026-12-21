@@ -1,6 +1,6 @@
 # Phase 4 — Polish and a first release
 
-Proposed 2026-12-05. Scope, budget and the other phases are in the
+Proposed 2026-12-05, done 2026-12-21. Scope, budget and the other phases are in the
 [roadmap](../ROADMAP.md).
 
 Windows Terminal's ConPTY (`conpty.dll` + `OpenConsole.exe`) as an option
@@ -42,10 +42,10 @@ once done, its results.
 | 4 | [Throughput and latency](m04-throughput-latency.md) | Done 2026-12-15 (vtebench against Windows Terminal after 5) |
 | 5 | [Windows Terminal's ConPTY](m05-openconsole.md) | Done 2026-12-15 |
 | 6 | [Configurable keybindings](m06-keybindings.md) | Done 2026-12-16 |
-| 7 | [Color emoji](m07-color-emoji.md) | Done 2026-12-16 (100 and 150 % by hand) |
+| 7 | [Color emoji](m07-color-emoji.md) | Done 2026-12-16 |
 | 8 | [Portable build](m08-portable.md) | Done 2026-12-17 (second Windows user by hand) |
 | 9 | [Docs and release workflow](m09-release.md) | Done 2026-12-21 (first real run with the `v0.1.0` tag) |
-| 10 | [Gate round](m10-gate.md) | Proposed |
+| 10 | [Gate round](m10-gate.md) | Done 2026-12-21 (second Windows user by hand) |
 
 Milestone 2 comes first. 3 → 4 and 5 → 8 → 9 depend on each other; 6 and 7
 only need 2 and can go in any order after it. 4 measures with the inbox

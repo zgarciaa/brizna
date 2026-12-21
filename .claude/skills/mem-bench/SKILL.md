@@ -28,7 +28,7 @@ cargo xtask mem-bench --scenario history               # 10k history entries loa
 cargo xtask mem-bench --scenario throughput            # 100 MiB flood, pings, frames
 cargo xtask mem-bench --scenario latency               # key to present at a pwsh prompt
 cargo xtask mem-bench --scenario emoji                 # emoji drawn, glyph atlases
-cargo xtask mem-bench --conpty bundled                 # skipped until Phase 4, milestone 5
+cargo xtask mem-bench --conpty bundled                 # Windows Terminal's ConPTY (default: inbox)
 ```
 
 The `blocks`, `search` and `links` scenarios (Phase 3) also use

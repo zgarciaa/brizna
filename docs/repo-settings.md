@@ -7,8 +7,8 @@ to go public (the same settings as `zgarciaa/kerux`). Commands use `gh`;
 
 ## Branches and merges
 
-- `main` is the only long-lived branch; no `development` branch. Releases,
-  when there are any, are tags on `main`.
+- `main` is the only long-lived branch; no `development` branch. Releases
+  are tags on `main`.
 - Two rulesets on the default branch, kept in
   [`.github/rulesets/`](../.github/rulesets/):
   - **`main-protect`**: no deletion, no force push, linear history. No
