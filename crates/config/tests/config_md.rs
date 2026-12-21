@@ -10,7 +10,10 @@ use serde::de::{DeserializeSeed, Deserializer, Error as _, IntoDeserializer, Map
 use serde::{Deserialize, forward_to_deserialize_any};
 use std::collections::BTreeMap;
 
-const DOC: &str = include_str!("../../../docs/config.md");
+/// The reference, with LF line ends (a checkout may have CRLF).
+fn doc() -> String {
+    include_str!("../../../docs/config.md").replace('\r', "")
+}
 
 /// A key `Config` reads.
 #[derive(Debug, Default)]
@@ -142,10 +145,10 @@ struct Row {
 /// names (`keymap.rs` in `brizna-app` checks them).
 fn rows() -> Vec<Row> {
     let mut rows = Vec::new();
-    let mut section = "";
-    for line in DOC.lines() {
+    let mut section = String::new();
+    for line in doc().lines() {
         if let Some(h) = line.strip_prefix("## ") {
-            section = h.strip_prefix("`[").and_then(|s| s.strip_suffix("]`")).unwrap_or("");
+            section = h.strip_prefix("`[").and_then(|s| s.strip_suffix("]`")).unwrap_or("").to_string();
             continue;
         }
         if section == "keys" || !line.starts_with("| `") {
@@ -176,7 +179,7 @@ fn every_key_is_documented() {
     assert!(keys.contains_key("font.size") && keys["shell.program"].optional);
     assert_eq!(keys["theme"].values, ["dark", "light", "system"]);
 
-    assert!(keys.remove("keys").is_some() && DOC.contains("\n## `[keys]`\n"), "the [keys] section");
+    assert!(keys.remove("keys").is_some() && doc().contains("\n## `[keys]`\n"), "the [keys] section");
     let rows = rows();
     for (path, key) in &keys {
         let found: Vec<&Row> = rows.iter().filter(|r| r.path == *path).collect();
@@ -201,7 +204,7 @@ fn the_documented_defaults_are_the_defaults() {
 #[test]
 fn the_examples_parse() {
     let mut examples = 0;
-    for block in DOC.split("```toml\n").skip(1) {
+    for block in doc().split("```toml\n").skip(1) {
         let text = block.split("```").next().unwrap();
         if let Err(e) = brizna_config::parse(text) {
             panic!("docs/config.md: {e}\n{text}");
