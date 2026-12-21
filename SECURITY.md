@@ -2,8 +2,8 @@
 
 ## Supported versions
 
-brizna has no releases yet. Until the first one, only the `main` branch is
-supported; after it, the latest release.
+Only the latest release gets security fixes. Before reporting, check that the
+problem is still there in it, or on the `main` branch.
 
 ## Reporting a vulnerability
 

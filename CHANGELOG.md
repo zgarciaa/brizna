@@ -5,7 +5,7 @@ is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions
 follow [Semantic Versioning](https://semver.org/): before 1.0, a minor
 version can change the config or a default.
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-21
 
 The first release: a light, fast terminal for Windows 10 1809 and later, x64.
 The program is not signed, so SmartScreen warns the first time: *More info*,
