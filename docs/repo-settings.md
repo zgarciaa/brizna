@@ -36,6 +36,15 @@ WARP). Tests marked `#[ignore]` (live shells, measurements, screenshots)
 and the `mem-bench`, `screenshot`, `chrome-check` and `window-check` xtasks
 do not run in CI: they need a desktop session and are run locally.
 
+## Releases
+
+`Release` ([release.yml](../.github/workflows/release.yml)) runs on a pushed
+`v*` tag and leaves a **draft** release that the owner publishes; the steps
+are in [CONTRIBUTING.md](../CONTRIBUTING.md#releases). Its build job only
+reads; `contents: write` is on the job that creates the draft, which runs no
+code of the repo. The repo's default workflow permission stays `read`. No
+secret is needed: the exe is not signed.
+
 ## Apply
 
 ```sh
@@ -68,6 +77,7 @@ default for public repos).
 
 ```sh
 gh api repos/$R/rulesets --jq '.[].name'
+gh repo view $R --json description,repositoryTopics
 gh api repos/$R --jq '{visibility, allow_merge_commit, allow_squash_merge, allow_rebase_merge, delete_branch_on_merge}'
 ```
 
