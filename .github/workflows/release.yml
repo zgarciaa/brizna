@@ -1,0 +1,101 @@
+name: Release
+
+# A pushed `v*` tag builds the zip and leaves a draft release with it, which
+# the owner reviews and publishes. Run by hand, or on a pull request that
+# touches the packaging, it is a dry run: the same build, kept as an
+# artifact of the run, and no release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "xtask/src/dist.rs"
+      - "xtask/src/conpty.rs"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Compiles every dependency, so it never holds a token that can write.
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      checks: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # All of main, to find the tag's commit in it.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: the tag's commit is on main and passed CI
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          commit=$(git rev-parse HEAD)
+          if ! git merge-base --is-ancestor "$commit" origin/main; then
+            echo "::error::$GITHUB_REF_NAME ($commit) is not on main"
+            exit 1
+          fi
+          for name in check deny; do
+            passed=$(gh api "repos/$GITHUB_REPOSITORY/commits/$commit/check-runs?check_name=$name" \
+              --jq '[.check_runs[] | select(.conclusion == "success")] | length')
+            if [ "$passed" -eq 0 ]; then
+              echo "::error::CI's $name has not passed on $commit: wait for it, then run this again"
+              exit 1
+            fi
+          done
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # No build cache: a release is built from the sources alone.
+      - name: dist (release)
+        if: github.event_name == 'push'
+        run: cargo xtask dist --tag $env:GITHUB_REF_NAME
+
+      - name: dist (dry run)
+        if: github.event_name != 'push'
+        run: cargo xtask dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: |
+            target/dist/*.zip
+            target/dist/*.sha256
+            target/dist/*-notes.md
+          if-no-files-found: error
+
+  draft:
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+
+      - name: draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum --check --strict ./*.sha256
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --draft --verify-tag --title "brizna ${GITHUB_REF_NAME#v}" \
+            --notes-file ./*-notes.md ./*.zip ./*.sha256
