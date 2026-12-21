@@ -41,7 +41,8 @@ leak check that fails only above 128 B, since heap noise moves it by
 ±30 B per block.
 `search` prints 100k corpus lines and runs `bench:search <text>`,
 `bench:search-next`, `bench:search-close`, then `bench:palette <filter>`
-and `bench:palette-close`; it checks memory while open and after closing,
+and `bench:palette-close`; it checks memory while open and after closing
+(the search twice: the first may keep < 1 MB, paid once, the second nothing),
 the match count against the corpus, < 250 ms per search and
 `frame_max_us` from `bench:stats` < 16 ms. `links` is the `scrollback`
 scenario with an OSC 8 link on every line. An op no milestone answers yet

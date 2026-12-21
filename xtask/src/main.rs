@@ -38,9 +38,11 @@
 //! - `search`: 100k lines, then `bench:search`, `bench:search-next` and
 //!   `bench:search-close`, then `bench:palette` (its filter typed a char
 //!   at a time) and `bench:palette-close`.
-//!   Esc leaves the view on the last match, in cold pages, whose decode
-//!   cache is the view's and not the search's: `bench:scroll-end` takes
-//!   the view back to the bottom before the closed sample.
+//!   Esc leaves the view on the last match, in cold pages:
+//!   `bench:scroll-end` takes it back to the bottom, which frees their
+//!   decode cache, before the closed sample. The search runs twice: the
+//!   first may keep up to the search's budget (paid once), the second
+//!   nothing more.
 //! - `links`: 100k lines with an OSC 8 link each, like `scrollback`.
 //! - `throughput`: `bench-shell` floods 100 MiB of corpus text with a
 //!   `bench:ping` title in the stream every 250 ms. Reports MB/s, the
@@ -2165,6 +2167,18 @@ fn bench_search(o: &Opts) -> Result<bool, String> {
     // The view back where the `full` sample saw it (see the module docs).
     bench_step(&mut t, &mut cmds, "scroll-end")?;
     let closed = sample_stable(t.pid, Duration::from_secs(30));
+    // The same again: what the first search leaves is paid once, what each
+    // one leaves would be a leak.
+    for needle in [SEARCH_NONE, SEARCH_WORD] {
+        bench_try(&mut t, &mut cmds, "search", needle, SEARCH_WAIT)?;
+    }
+    for _ in 0..nexts {
+        bench_try(&mut t, &mut cmds, "search-next", "", SKIP_AFTER)?;
+    }
+    bench_try(&mut t, &mut cmds, "search-close", "", SKIP_AFTER)?;
+    bench_step(&mut t, &mut cmds, "scroll-end")?;
+    let first_closed = closed;
+    let closed = sample_stable(t.pid, Duration::from_secs(30));
 
     // Typed one char at a time, as from the keyboard: each a filter frame.
     for n in 1..PALETTE_FILTER.len() {
@@ -2186,7 +2200,10 @@ fn bench_search(o: &Opts) -> Result<bool, String> {
             print_mem(&format!("{name} search {needle:?} open"), *m, &format!("   {:+.2} MB", delta_mb(full, *m)));
         }
     }
-    print_mem(&format!("{name} search closed"), closed, &format!("   {:+.2} MB", delta_mb(full, closed)));
+    let left = format!("   {:+.2} MB", delta_mb(full, first_closed));
+    print_mem(&format!("{name} search closed"), first_closed, &left);
+    let left = format!("   {:+.2} MB", delta_mb(first_closed, closed));
+    print_mem(&format!("{name} search closed again"), closed, &left);
     if let Some(m) = palette_open {
         print_mem(&format!("{name} palette open"), m, &format!("   {:+.2} MB", delta_mb(closed, m)));
     }
@@ -2242,11 +2259,15 @@ fn bench_search(o: &Opts) -> Result<bool, String> {
     ok &= frame_ok;
     match close {
         Some(_) => {
-            let left = delta_mb(full, closed);
+            let first = delta_mb(full, first_closed);
+            let small = first < SEARCH_OPEN_BUDGET_MB;
+            let v = verdict(small);
+            println!("  first search closed: {first:+.2} MB kept, budget {SEARCH_OPEN_BUDGET_MB:.0} MB: {v}");
+            let left = delta_mb(first_closed, closed);
             let back = left < CLOSED_SLACK_MB;
             let v = verdict(back);
-            println!("  search closed: {left:+.2} MB from before it opened (within {CLOSED_SLACK_MB} MB): {v}");
-            ok &= back;
+            println!("  second search closed: {left:+.2} MB over the first (within {CLOSED_SLACK_MB} MB): {v}");
+            ok &= small && back;
         }
         None if answered => {
             println!("  search-close: no ack: FAIL");
