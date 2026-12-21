@@ -640,6 +640,22 @@ mod tests {
     }
 
     #[test]
+    fn the_bottom_frees_the_decoded_pages() {
+        let mut t = Term::new(100, 24, 50_000);
+        for i in 0..20_000 {
+            t.advance(format!("{i:0>90}\r\n").as_bytes());
+        }
+        t.scroll_display(isize::MAX / 2);
+        let mut rows = 0;
+        t.for_each_dirty_row(|_, _, _| rows += 1);
+        assert_eq!(rows, 24);
+        let decoded = t.scrollback_heap_bytes();
+        t.scroll_to_bottom();
+        let bottom = t.scrollback_heap_bytes();
+        assert!(bottom + 64 * 1024 <= decoded, "{decoded} B, then {bottom} B");
+    }
+
+    #[test]
     fn selection_spans_scrollback_and_screen() {
         let mut t = term(10, 2, "aa\r\nbb\r\ncc\r\ndd");
         t.scroll_display(2);
