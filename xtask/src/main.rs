@@ -246,11 +246,13 @@ tasks:
       its pinned NuGet package into target\\conpty\\<version>, check its
       SHA-256, and copy both next to every target\\<profile>\\brizna.exe.
       With the files there and hashed it changes nothing.
-  dist [--no-build] [--check]
+  dist [--no-build] [--check] [--tag <tag>]
       Build brizna.exe for x86-64-v2 into target\\dist\\build, stage it with
       the bundled ConPTY, the licenses, THIRD-PARTY.md and README.txt in
       target\\dist\\brizna-<version>, and zip that into
       target\\dist\\brizna-<version>-x86_64-windows.zip with its .sha256.
+      The version's section of CHANGELOG.md goes to brizna-<version>-notes.md.
+      --tag: fail unless <tag> is v<version> and that section has its date.
       --check: unpack the zip into target\\dist\\check, run it portable with
       APPDATA and LOCALAPPDATA empty, type a command and close it; its
       files must all be in data\\ beside the exe. Moves the mouse and types:
@@ -259,12 +261,12 @@ tasks:
       Build the Tracy build (profile `profiling`, feature `profile`) and run
       it; connect the Tracy profiler to it. --check: fail if the release
       brizna.exe or its PDB holds any Tracy symbol or string.
-  screenshot [--theme dark|light] [--sample themes|glyphs|ui|editor|dock|blocks|search|palette|links|emoji]
+  screenshot [--theme dark|light] [--sample themes|glyphs|ui|editor|dock|blocks|readme|search|palette|links|emoji]
              [--line-height <x>] [--fallback <family>] [--no-build]
              [--exe <path>]
       Capture a sample in each theme (default: both, switched live through
       config.toml, plus a switch while minimized) into
-      target\\screenshots\\[glyphs-|ui-|editor-|dock-|blocks-|search-|palette-|links-|emoji-]<theme>[-lh<x>]-<scale>.bmp.
+      target\\screenshots\\[glyphs-|ui-|editor-|dock-|blocks-|readme-|search-|palette-|links-|emoji-]<theme>[-lh<x>]-<scale>.bmp.
   chrome-check [--theme dark|light] [--no-build] [--exe <path>] [--verbose]
       Drive the title bar with three tabs (hit tests, hover with the real
       cursor, the inactive state, clicks on tabs, the new-tab button, a ✕,
@@ -280,7 +282,7 @@ tasks:
       minimize, and Alt+F4, Ctrl+Shift+W and the close button closing only
       that window. Moves the mouse: leave the machine alone while it runs.
   theme-sample, glyph-sample, ui-sample, editor-sample, dock-sample, blocks-sample,
-  search-sample, palette-sample, links-sample, emoji-sample
+  readme-sample, search-sample, palette-sample, links-sample, emoji-sample
       Internal: the shells used by screenshot.
   emit-corpus <dir> <lines>
       Internal: the shell used by the scrollback scenario.
@@ -2804,6 +2806,7 @@ fn main() -> ExitCode {
         Some("editor-sample") => screenshot::editor_sample().map(|()| true),
         Some("dock-sample") => screenshot::dock_sample().map(|()| true),
         Some("blocks-sample") => screenshot::blocks_sample().map(|()| true),
+        Some("readme-sample") => screenshot::readme_sample().map(|()| true),
         Some("search-sample") => screenshot::search_sample().map(|()| true),
         Some("palette-sample") => screenshot::palette_sample().map(|()| true),
         Some("links-sample") => screenshot::links_sample().map(|()| true),
