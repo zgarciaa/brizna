@@ -16,21 +16,39 @@ fn is_graphic(ch: u32) -> bool {
     matches!(ch, 0x2500..=0x259f | 0x2800..=0x28ff | 0xe000..=0xf8ff | 0x1fb00..=0x1fbff | 0xf0000..)
 }
 
+/// Answers of `readable` kept at once (a power of two).
+const READABLE_SLOTS: usize = 256;
+
+/// The last `readable` answers, `(fg, bg, result)` in the slot their colors
+/// hash to: a screen where every cell has its own colors would otherwise
+/// search each one's contrast on each frame, under the terminal lock.
+struct Readable {
+    /// The theme's background and foreground the answers are for.
+    theme: StdCell<(u32, u32)>,
+    slots: [StdCell<(u32, u32, u32)>; READABLE_SLOTS],
+}
+
 thread_local! {
-    /// The last `readable` answer, `(fg, bg, result)`: runs of cells share
-    /// their colors, so most cells of a colored row skip the luminances.
-    static READABLE: StdCell<(u32, u32, u32)> = const { StdCell::new((0, 0, 0)) };
+    static READABLE: Readable = const {
+        Readable { theme: StdCell::new((0, 0)), slots: [const { StdCell::new((0, 0, 0)) }; READABLE_SLOTS] }
+    };
 }
 
 /// `fg` made readable on `bg` (`brizna_theme::readable`), remembered.
 fn readable_fg(fg: Rgba, bg: Rgba, theme: &Theme) -> Rgba {
     READABLE.with(|memo| {
-        let (f, b, r) = memo.get();
+        let colors = (theme.background.0, theme.foreground.0);
+        if memo.theme.replace(colors) != colors {
+            memo.slots.iter().for_each(|s| s.set((0, 0, 0)));
+        }
+        let hash = (fg.0 ^ bg.0.rotate_left(13)).wrapping_mul(0x9e37_79b1);
+        let slot = &memo.slots[hash as usize >> (32 - READABLE_SLOTS.ilog2())];
+        let (f, b, r) = slot.get();
         if (f, b) == (fg.0, bg.0) && r != 0 {
             return Rgba(r);
         }
         let out = readable(fg, bg, theme.background, theme.foreground, MIN_CONTRAST);
-        memo.set((fg.0, bg.0, out.0));
+        slot.set((fg.0, bg.0, out.0));
         out
     })
 }
@@ -211,6 +229,19 @@ mod tests {
             row("\x1b[34;42m\u{e0b0}\u{2588}".as_bytes())[..2].iter().map(|c| c.fg).collect::<Vec<_>>(),
             [DARK.indexed(4).0; 2]
         );
+    }
+
+    #[test]
+    fn remembered_colors_are_those_of_the_theme_in_use() {
+        // Two rounds over more pairs than slots, and a theme change between.
+        for theme in [&DARK, &brizna_theme::LIGHT, &DARK] {
+            for i in (0..2000u32).chain(0..2000) {
+                let c = |k: u32| Rgba::rgb((i * k) as u8, ((i * k) >> 3) as u8, ((i * k) >> 6) as u8);
+                let (fg, bg) = (c(7), c(31));
+                let want = readable(fg, bg, theme.background, theme.foreground, MIN_CONTRAST);
+                assert_eq!(readable_fg(fg, bg, theme), want, "{fg:?} on {bg:?}");
+            }
+        }
     }
 
     #[test]
