@@ -1,0 +1,212 @@
+//! `docs/config.md` against `Config`: every key, enum value and default.
+//!
+//! The keys come from `Config`'s own `Deserialize`, run on a deserializer
+//! that records the fields each struct asks for, so a key added to the
+//! config fails here until it is documented.
+
+use brizna_config::Config;
+use serde::de::value::{Error, MapDeserializer, SeqDeserializer, StrDeserializer};
+use serde::de::{DeserializeSeed, Deserializer, Error as _, IntoDeserializer, MapAccess, Visitor};
+use serde::{Deserialize, forward_to_deserialize_any};
+use std::collections::BTreeMap;
+
+const DOC: &str = include_str!("../../../docs/config.md");
+
+/// A key `Config` reads.
+#[derive(Debug, Default)]
+struct Key {
+    /// The values of an enum.
+    values: &'static [&'static str],
+    /// No default: left out, it is `None`.
+    optional: bool,
+}
+
+/// Deserializes the value at `path`, recording the keys under it.
+struct Probe<'a> {
+    path: String,
+    optional: bool,
+    keys: &'a mut BTreeMap<String, Key>,
+}
+
+impl Probe<'_> {
+    fn leaf(&mut self, values: &'static [&'static str]) {
+        self.keys.insert(self.path.clone(), Key { values, optional: self.optional });
+    }
+}
+
+/// The fields of the struct at `path`, one after another.
+struct Fields<'a> {
+    path: String,
+    names: std::slice::Iter<'static, &'static str>,
+    current: &'static str,
+    keys: &'a mut BTreeMap<String, Key>,
+}
+
+impl<'de> MapAccess<'de> for Fields<'_> {
+    type Error = Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Error> {
+        let Some(name) = self.names.next() else { return Ok(None) };
+        self.current = name;
+        let name: StrDeserializer<Error> = name.into_deserializer();
+        seed.deserialize(name).map(Some)
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Error> {
+        let path = match self.path.as_str() {
+            "" => self.current.to_string(),
+            p => format!("{p}.{}", self.current),
+        };
+        seed.deserialize(Probe { path, optional: false, keys: self.keys })
+    }
+}
+
+impl<'de> Deserializer<'de> for Probe<'_> {
+    type Error = Error;
+
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        visitor.visit_map(Fields { path: self.path, names: fields.iter(), current: "", keys: self.keys })
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        mut self,
+        _name: &'static str,
+        variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        self.leaf(variants);
+        let first: StrDeserializer<Error> = variants[0].into_deserializer();
+        visitor.visit_enum(first)
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(mut self, visitor: V) -> Result<V::Value, Error> {
+        self.optional = true;
+        visitor.visit_some(self)
+    }
+
+    fn deserialize_bool<V: Visitor<'de>>(mut self, visitor: V) -> Result<V::Value, Error> {
+        self.leaf(&[]);
+        visitor.visit_bool(true)
+    }
+
+    fn deserialize_f32<V: Visitor<'de>>(mut self, visitor: V) -> Result<V::Value, Error> {
+        self.leaf(&[]);
+        visitor.visit_f32(1.0)
+    }
+
+    fn deserialize_u64<V: Visitor<'de>>(mut self, visitor: V) -> Result<V::Value, Error> {
+        self.leaf(&[]);
+        visitor.visit_u64(1)
+    }
+
+    fn deserialize_string<V: Visitor<'de>>(mut self, visitor: V) -> Result<V::Value, Error> {
+        self.leaf(&[]);
+        visitor.visit_str("x")
+    }
+
+    fn deserialize_seq<V: Visitor<'de>>(mut self, visitor: V) -> Result<V::Value, Error> {
+        self.leaf(&[]);
+        visitor.visit_seq(SeqDeserializer::<_, Error>::new(std::iter::empty::<()>()))
+    }
+
+    fn deserialize_map<V: Visitor<'de>>(mut self, visitor: V) -> Result<V::Value, Error> {
+        self.leaf(&[]);
+        visitor.visit_map(MapDeserializer::<_, Error>::new(std::iter::empty::<((), ())>()))
+    }
+
+    fn deserialize_any<V: Visitor<'de>>(self, _visitor: V) -> Result<V::Value, Error> {
+        Err(Error::custom(format!("{}: a type this test does not know: add it to `Probe`", self.path)))
+    }
+
+    forward_to_deserialize_any! {
+        i8 i16 i32 i64 i128 u8 u16 u32 u128 f64 char str bytes byte_buf
+        unit unit_struct newtype_struct tuple tuple_struct identifier ignored_any
+    }
+}
+
+/// A row of a key table in `docs/config.md`.
+struct Row {
+    path: String,
+    /// The default as TOML; `None` when it says `unset`.
+    default: Option<String>,
+    text: String,
+}
+
+/// The rows of every key table: under `## Top-level keys` and each
+/// ``## `[section]` ``, except `[keys]`, whose tables list actions and key
+/// names (`keymap.rs` in `brizna-app` checks them).
+fn rows() -> Vec<Row> {
+    let mut rows = Vec::new();
+    let mut section = "";
+    for line in DOC.lines() {
+        if let Some(h) = line.strip_prefix("## ") {
+            section = h.strip_prefix("`[").and_then(|s| s.strip_suffix("]`")).unwrap_or("");
+            continue;
+        }
+        if section == "keys" || !line.starts_with("| `") {
+            continue;
+        }
+        let cells: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
+        assert_eq!(cells.len(), 5, "key, type, default, applies, what it does: {line}");
+        let key = cells[0].trim_matches('`');
+        rows.push(Row {
+            path: if section.is_empty() { key.to_string() } else { format!("{section}.{key}") },
+            default: (cells[2] != "unset").then(|| cells[2].trim_matches('`').to_string()),
+            text: line.to_string(),
+        });
+    }
+    rows
+}
+
+fn config_keys() -> BTreeMap<String, Key> {
+    let mut keys = BTreeMap::new();
+    Config::deserialize(Probe { path: String::new(), optional: false, keys: &mut keys }).unwrap();
+    keys
+}
+
+#[test]
+fn every_key_is_documented() {
+    let mut keys = config_keys();
+    // The probe sees nested keys, options and enums.
+    assert!(keys.contains_key("font.size") && keys["shell.program"].optional);
+    assert_eq!(keys["theme"].values, ["dark", "light", "system"]);
+
+    assert!(keys.remove("keys").is_some() && DOC.contains("\n## `[keys]`\n"), "the [keys] section");
+    let rows = rows();
+    for (path, key) in &keys {
+        let found: Vec<&Row> = rows.iter().filter(|r| r.path == *path).collect();
+        assert_eq!(found.len(), 1, "docs/config.md needs one row for `{path}`");
+        for v in key.values {
+            assert!(found[0].text.contains(&format!("`\"{v}\"`")), "docs/config.md: `{path}` does not list \"{v}\"");
+        }
+        assert_eq!(found[0].default.is_none(), key.optional, "docs/config.md: the default of `{path}`");
+    }
+    for r in &rows {
+        assert!(keys.contains_key(&r.path), "docs/config.md documents `{}`, which is no key", r.path);
+    }
+}
+
+#[test]
+fn the_documented_defaults_are_the_defaults() {
+    // Dotted keys, so the order of the sections does not matter.
+    let toml: String = rows().iter().filter_map(|r| Some(format!("{} = {}\n", r.path, r.default.as_ref()?))).collect();
+    assert_eq!(brizna_config::parse(&toml).unwrap(), Config::default(), "{toml}");
+}
+
+#[test]
+fn the_examples_parse() {
+    let mut examples = 0;
+    for block in DOC.split("```toml\n").skip(1) {
+        let text = block.split("```").next().unwrap();
+        if let Err(e) = brizna_config::parse(text) {
+            panic!("docs/config.md: {e}\n{text}");
+        }
+        examples += 1;
+    }
+    assert!(examples > 0);
+}

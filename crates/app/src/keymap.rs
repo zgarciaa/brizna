@@ -731,6 +731,24 @@ mod tests {
         assert_eq!(k, Keymap::default());
     }
 
+    /// `docs/config.md` lists every action with its default chords, and
+    /// every key name (its other sections: `brizna-config`'s tests).
+    #[test]
+    fn the_reference_lists_the_actions_and_keys() {
+        let doc = include_str!("../../../docs/config.md").replace('\r', "");
+        let doc = &doc[doc.find("\n## `[keys]`\n").unwrap()..];
+        let rows = || doc.lines().filter(|l| l.starts_with("| `"));
+        for (name, action) in NAMES {
+            let chords: Vec<String> = DEFAULTS.iter().filter(|d| d.1 == action).map(|d| format!("`{}`", d.0)).collect();
+            let row = format!("| `{name}` | {} | ", chords.join(", "));
+            assert!(rows().any(|l| l.starts_with(&row)), "docs/config.md needs a row \"{row}\"");
+        }
+        assert_eq!(rows().count(), NAMES.len());
+        for key in NAMED.iter().map(|n| n.0).chain(["plus", "minus", "f1", "f24", "ctrl", "shift", "alt"]) {
+            assert!(doc.contains(&format!("`{key}`")), "docs/config.md does not name the key `{key}`");
+        }
+    }
+
     #[test]
     fn override_and_unbind() {
         let (k, errors) = user(&[
