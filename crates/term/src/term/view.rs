@@ -330,7 +330,8 @@ impl State {
 
     /// Scrolls the view to `offset` (in range). A laid-out view is laid out
     /// again at once, so what reads it next (another prompt jump before the
-    /// frame) sees the new rows.
+    /// frame) sees the new rows. Back at the bottom, the decoded cold pages
+    /// are freed.
     pub(super) fn set_offset(&mut self, offset: usize) {
         if offset == self.display_offset {
             return;
@@ -341,6 +342,11 @@ impl State {
             self.vt.scrolled = true;
             let layout = self.vt.layout;
             self.lay_out_view(layout);
+        }
+        if self.display_offset == 0 {
+            // The rows above the screen are in hot pages: the decoded cold
+            // ones are of no use until the view goes back up.
+            self.scrollback.release_cache();
         }
     }
 
