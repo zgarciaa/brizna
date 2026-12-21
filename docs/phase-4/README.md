@@ -44,7 +44,7 @@ once done, its results.
 | 6 | [Configurable keybindings](m06-keybindings.md) | Done 2026-12-16 |
 | 7 | [Color emoji](m07-color-emoji.md) | Done 2026-12-16 (100 and 150 % by hand) |
 | 8 | [Portable build](m08-portable.md) | Done 2026-12-17 (second Windows user by hand) |
-| 9 | [Docs and release workflow](m09-release.md) | Proposed |
+| 9 | [Docs and release workflow](m09-release.md) | Done 2026-12-21 (first real run with the `v0.1.0` tag) |
 | 10 | [Gate round](m10-gate.md) | Proposed |
 
 Milestone 2 comes first. 3 → 4 and 5 → 8 → 9 depend on each other; 6 and 7
