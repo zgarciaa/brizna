@@ -11,7 +11,7 @@ and each tab's shell are reported separately (every Windows terminal needs them)
 
 | Scenario | Target | Reference |
 |---|---|---|
-| 1 window, 1 tab, idle | **< 35 MB** | Windows Terminal: ~60–90 MB |
+| 1 window, 1 tab, idle | **< 35 MB** | measured 9.3–9.5 MB, with the bundled ConPTY too (Phase 4); Windows Terminal: ~60–90 MB |
 | Each extra tab (empty scrollback) | **< 3 MB** | measured 0.25–0.28 MB (Phase 2) |
 | Each extra split pane | **< 3 MB** | measured 0.20–0.21 MB (Phase 2) |
 | Each extra window | **< 8 MB** | measured 0.35–0.37 MB private (+18.4 MB of GPU memory, outside Private Bytes) |
@@ -21,6 +21,8 @@ and each tab's shell are reported separately (every Windows terminal needs them)
 | Scrollback search open on 100k lines | **< 1 MB**, returned on close | measured −0.14 MB |
 | Command palette open | **< 0.5 MB**, returned on close | measured 0.00 MB |
 | 100k scrollback lines with an OSC 8 link each | **< 15 MB** | measured 10.7 MB |
+| First color emoji | **< 2 MB**, none at idle, freed when every window is minimized | measured 0.55–0.77 MB |
+| After a 100 MB flood and `clear` | within **1 MB** of idle | measured 0.4 MB |
 | 100k scrollback lines × 120 cols (typical text) | **< 15 MB** | `alacritty_terminal` would use ~290 MB (24 B/cell) |
 | After closing tabs or `clear` | memory **is returned** | |
 
@@ -108,13 +110,13 @@ and each tab's shell are reported separately (every Windows terminal needs them)
   release workflow, the docs of a first release. *Gate: idle still
   < 35 MB with the bundled ConPTY; the first color emoji < 2 MB and none
   at idle; key-to-pixel ≤ 1 frame; a `cat` of 100 MB never freezes the
-  UI; no profiling code in the release binary.* Design:
-  [phase-4/](phase-4/README.md) (proposed).
+  UI; no profiling code in the release binary.* Design and results:
+  [phase-4/](phase-4/README.md).
 
 ## Performance
 
 - Startup to first frame **< 150 ms**; key-to-pixel latency **≤ 1 frame**
-  (measured with the editor: p99 7.8 ms from the key to the present that
+  (measured with the editor: p99 8–13 ms from the key to the present that
   shows it, always the next one); ~0% CPU when idle, at a prompt with the
   input editor too.
 - Scrollback search: every match of 100k lines in **< 250 ms** (measured
@@ -122,11 +124,11 @@ and each tab's shell are reported separately (every Windows terminal needs them)
 - Suggestion lookup over 10k history entries: **< 1 ms** per keystroke
   (measured ~200 µs), even with no match.
 - `vtebench` in the Alacritty/WezTerm range; `cat` of 100 MB without freezing
-  the UI (measured: no frame over 1.2 ms, every ping answered within a
-  frame). With the inbox ConPTY a flood runs at ~5.5 MiB/s, conhost's
-  pace, and vtebench is slower than Windows Terminal's own OpenConsole;
-  with that OpenConsole bundled, 9–13 MiB/s
-  ([Phase 4, milestone 5](phase-4/m05-openconsole.md#results));
+  the UI (measured: no frame over 3 ms, every ping answered within a
+  frame). With the inbox ConPTY a flood runs at ~7 MiB/s, conhost's pace;
+  with Windows Terminal's OpenConsole bundled, at ~19 MiB/s, and vtebench
+  is faster than Windows Terminal in 11 of 12 benchmarks
+  ([Phase 4, milestone 10](phase-4/m10-gate.md#vtebench));
   brizna itself parses ~56 MiB/s into a full 100k-line scrollback and
   ~91 MiB/s without one ([Phase 4, milestone 4](phase-4/m04-throughput-latency.md#results)).
 
@@ -207,9 +209,24 @@ Design, per-milestone measurements and the gate round:
 | Shell integration checklist | pwsh 7, PowerShell 5.1, bash and zsh in WSL, oh-my-posh with its own marks — **PASS** after two fixes |
 | vttest menus 1, 2, 3, 6, 8 and rendering checklists | **PASS**, known failures as in Phase 1; every sample at 100, 125 and 150 %, both themes |
 
-### Phase 4 — proposed (2026-12-05)
+### Phase 4 — done (2026-12-21)
 
-Design and milestones: [phase-4/](phase-4/README.md).
+Design, per-milestone measurements and the gate round:
+[phase-4/](phase-4/README.md) ([milestone 10](phase-4/m10-gate.md)).
+
+| Criterion | Result |
+|---|---|
+| Idle, inbox and bundled ConPTY, native and `dist` binary | **9.3–9.5 MB** private — < 35 MB **PASS** |
+| First frame | **102–110 ms** in ten launches, native and `dist`; one of 26 scenario launches at 167 ms — < 150 ms **PASS** |
+| First color emoji | **+0.55–0.77 MB**, none at idle, freed when minimized — < 2 MB **PASS** |
+| 100 MB flood | the longest frame **0.9–3.0 ms**, every ping within a frame, 0.4 MB above idle after `clear`; 7.2 MiB/s (inbox), 18.6 MiB/s (bundled) — **PASS** |
+| Key to pixel with the editor | p99 **8.1–13.3 ms**, always the next present — **PASS** |
+| vtebench against Windows Terminal, bundled ConPTY | faster in **11 of 12**; `scrolling_fullscreen` 22 against 18 ms, the cost of the compressed scrollback; Alacritty stalled |
+| Every earlier scenario, both ConPTYs | within their budgets — **PASS** |
+| 0 allocations per frame | color emoji on screen, the 100 MB flood — **PASS** |
+| Tracy | frames and spans in the `profile` build, nothing in the release binary — **PASS** |
+| Live shells, vttest, keybindings, rendering at 100, 125 and 150 % | **PASS**, known failures as before |
+| The zip, portable | writes nothing outside its folder — **PASS**; a second Windows user by hand |
 
 ### Known risks
 
