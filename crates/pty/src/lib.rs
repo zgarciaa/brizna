@@ -545,6 +545,10 @@ mod tests {
         BUNDLED_FILES.iter().all(|f| std::fs::copy(from.join(f), here.join(f)).is_ok())
     }
 
+    /// Held by the live tests that start shells: `children` sees those of
+    /// every test of the process.
+    static LIVE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// The names of this process's child processes.
     fn children() -> Vec<String> {
         use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -574,6 +578,7 @@ mod tests {
     #[test]
     #[ignore]
     fn live_bundled_echo() {
+        let _live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
         assert!(stage_bundled(), "run `cargo xtask fetch-conpty` first");
         let (pty, out) = echo(Conpty::Bundled);
         assert_eq!(pty.conpty(), Conpty::Bundled);
@@ -698,6 +703,7 @@ mod tests {
     #[test]
     #[ignore]
     fn live_probe() {
+        let _live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
         assert!(stage_bundled(), "run `cargo xtask fetch-conpty` first");
         let (inbox_out, inbox) = probe(Conpty::Inbox);
         let (bundled_out, bundled) = probe(Conpty::Bundled);
