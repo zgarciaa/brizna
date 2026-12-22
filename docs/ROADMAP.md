@@ -112,6 +112,15 @@ and each tab's shell are reported separately (every Windows terminal needs them)
   at idle; key-to-pixel ≤ 1 frame; a `cat` of 100 MB never freezes the
   UI; no profiling code in the release binary.* Design and results:
   [phase-4/](phase-4/README.md).
+- **Phase 5 — Installing on Windows** (proposed 2026-12-21, for 0.2.0): a
+  per-user installer that needs no administrator (Inno Setup), next to the
+  zip, which stays as the portable version; the same file tested in CI and
+  published; an optional *Open brizna here* in Explorer; a winget package
+  after the release; code signing if SignPath accepts it. *Gate: an update
+  keeps the settings, the history and the folder; an open brizna is never
+  closed without its user; uninstalling keeps the data unless told
+  otherwise; idle still < 35 MB and first frame < 150 ms.* Design:
+  [phase-5/](phase-5/README.md).
 
 ## Performance
 
