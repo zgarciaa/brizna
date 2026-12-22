@@ -84,7 +84,7 @@ tests, and what is checked and what is assumed.
 | # | Milestone | Needs | Status |
 |---|---|---|---|
 | 1 | Phase 5 design (these documents) | — | Done 2026-12-21 |
-| 2 | [Startup, measured](m02-startup.md) | — | Proposed |
+| 2 | [Startup, measured](m02-startup.md) | — | Done 2026-12-22 |
 | 3 | [Installer](m03-installer.md) | — | Proposed |
 | 4 | [Installer check and release](m04-installer-check.md) | 3 | Proposed |
 | 5 | [Open brizna here](m05-open-here.md) (can be put off) | 3, 4 | Proposed |

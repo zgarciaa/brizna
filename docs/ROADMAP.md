@@ -254,3 +254,7 @@ Design, per-milestone measurements and the gate round:
   driver's state: 122–150 ms at the Phase 3 gate on a quiet machine, the
   same as the Phase 2 binary that day, and 164–196 ms with a game sharing
   the integrated GPU ([milestone 14](phase-3/m14-gate.md#results)).
+  *Measured (2026-12-22):* 0.1.0 opens in 108 ms (median), 128 ms at most in 20
+  launches on a quiet machine; a busy machine and the first run of new files
+  make it slower, and launches spaced apart are still to be measured
+  ([Phase 5, milestone 2](phase-5/m02-startup.md#results)).
