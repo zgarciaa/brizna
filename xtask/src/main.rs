@@ -65,6 +65,7 @@ mod conpty;
 mod dist;
 mod icon;
 mod inno;
+mod installer_check;
 mod profile;
 mod screenshot;
 mod startup;
@@ -262,7 +263,7 @@ tasks:
       Fetch Inno Setup's compiler into target\\inno\\<version>: its pinned
       installer, checked by SHA-256 and run in its portable mode, which
       writes nothing outside that folder. With it there, does nothing.
-  dist [--no-build] [--check] [--tag <tag>]
+  dist [--no-build] [--check] [--older] [--tag <tag>]
       Build brizna.exe for x86-64-v2 into target\\dist\\build, stage it with
       the bundled ConPTY, the licenses, THIRD-PARTY.md and README.txt in
       target\\dist\\brizna-<version>, and zip that into
@@ -272,10 +273,18 @@ tasks:
       .sha256.
       The version's section of CHANGELOG.md goes to brizna-<version>-notes.md.
       --tag: fail unless <tag> is v<version> and that section has its date.
+      --older: also build the installer as 0.1.99 into target\\dist\\older,
+      for installer-check to update from.
       --check: unpack the zip into target\\dist\\check, run it portable with
       APPDATA and LOCALAPPDATA empty, type a command and close it; its
       files must all be in data\\ beside the exe. Moves the mouse and types:
       leave the machine alone while it runs.
+  installer-check [--published <setup.exe> --older <setup.exe>]
+      Install, update and uninstall a test variant of the installer, built
+      from the files of the last dist: other names than a real brizna, which
+      it does not touch. Its logs go to target\\installer-check\\logs.
+      --published: the file to be published, with the real names; only on a
+      GitHub-hosted runner that has no brizna.
   profile [--check] [--no-build]
       Build the Tracy build (profile `profiling`, feature `profile`) and run
       it; connect the Tracy profiler to it. --check: fail if the release
@@ -2867,6 +2876,8 @@ fn main() -> ExitCode {
         Some("fetch-conpty") => conpty::fetch_conpty(&args[1..], &workspace_root()),
         Some("fetch-inno") => inno::fetch_inno(&args[1..], &workspace_root()),
         Some("dist") => dist::dist(&args[1..]),
+        Some("installer-check") => installer_check::installer_check(&args[1..]),
+        Some("hold-dll") => installer_check::hold_dll(&args[1..]).map(|()| true),
         Some("profile") => profile::profile(&args[1..]),
         Some("screenshot") => screenshot::screenshot(&args[1..]),
         Some("chrome-check") => chrome::chrome_check(&args[1..]),
