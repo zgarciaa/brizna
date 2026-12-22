@@ -50,6 +50,10 @@ before 0.2.0 only have the zip, below.
 
 Neither closes a brizna that is open: they ask you to do it when you are done.
 
+Tick *Add "Open brizna here" to Explorer* in the installer to start brizna from
+a right click on a folder or a drive. On Windows 11 it is under *Show more
+options*.
+
 The program is not signed, so the first time SmartScreen says *Windows
 protected your PC*: choose *More info*, then *Run anyway*. On a Windows 11
 machine with Smart App Control on, Windows may block it with no way around. To

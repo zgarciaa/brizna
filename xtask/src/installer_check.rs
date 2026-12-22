@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{ERROR_SUCCESS, HWND, LPARAM, WPARAM};
 use windows::Win32::System::LibraryLoader::LoadLibraryW;
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY, RRF_RT_REG_SZ,
-    RegCloseKey, RegDeleteTreeW, RegGetValueW, RegOpenKeyExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_SZ, RRF_RT_REG_SZ,
+    RegCloseKey, RegDeleteTreeW, RegGetValueW, RegOpenKeyExW, RegSetKeyValueW,
 };
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -45,7 +45,7 @@ struct Names {
     id: String,
     /// The Start menu and the uninstall entry.
     name: String,
-    /// The program's folder and the data folders.
+    /// The program's folder, the data folders and the Explorer entry's keys.
     folder: String,
 }
 
@@ -66,6 +66,13 @@ impl Names {
 
     fn uninstall_key(&self) -> String {
         format!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{}_is1", self.id)
+    }
+
+    /// The keys of *Open brizna here*: on a folder, on the background of an
+    /// open one and on a drive.
+    fn open_here_keys(&self) -> [String; 3] {
+        ["Directory", r"Directory\Background", "Drive"]
+            .map(|place| format!(r"Software\Classes\{place}\shell\{}", self.folder))
     }
 
     /// The folder under `var`, `APPDATA` or `LOCALAPPDATA`, as brizna and the
@@ -113,9 +120,7 @@ fn published_allowed(env: impl Fn(&str) -> Option<String>, traces: &[String]) ->
 fn traces(names: &Names) -> Result<Vec<String>, String> {
     let mut found = Vec::new();
     let mut keys = vec![names.uninstall_key()];
-    for place in ["Directory", r"Directory\Background", "Drive"] {
-        keys.push(format!(r"Software\Classes\{place}\shell\{}", names.folder));
-    }
+    keys.extend(names.open_here_keys());
     for key in &keys {
         for (root, label) in [(HKEY_CURRENT_USER, "HKCU"), (HKEY_LOCAL_MACHINE, "HKLM")] {
             if reg_exists(root, key) {
@@ -163,6 +168,14 @@ fn reg_string(root: HKEY, key: &str, value: &str) -> Option<String> {
     let data = Some(buf.as_mut_ptr().cast());
     let r = unsafe { RegGetValueW(root, &key, &value, RRF_RT_REG_SZ, None, data, Some(&mut bytes)) };
     (r == ERROR_SUCCESS).then(|| String::from_utf16_lossy(&buf[..bytes as usize / 2]).trim_end_matches('\0').into())
+}
+
+/// Writes the unnamed value of a key of the user, creating the key.
+fn reg_write(key: &str, text: &str) -> Result<(), String> {
+    let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let (data, bytes) = (wide.as_ptr().cast(), size_of_val(&wide[..]) as u32);
+    let r = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(key), None, REG_SZ.0, Some(data), bytes) };
+    if r == ERROR_SUCCESS { Ok(()) } else { Err(format!("write {key}: error {}", r.0)) }
 }
 
 /// Every file under a folder with its bytes, and every folder in it (its name
@@ -411,6 +424,24 @@ impl Check {
         Ok(())
     }
 
+    /// *Open brizna here* starts the brizna of `dir`, or is not there at all.
+    fn check_open_here(&mut self, dir: Option<&Path>) {
+        let keys = self.names.open_here_keys();
+        let Some(dir) = dir else {
+            let none = !keys.iter().any(|k| reg_exists(HKEY_CURRENT_USER, k));
+            return self.check(none, "no Open brizna here in Explorer");
+        };
+        let exe = format!("\"{}\"", dir.join("brizna.exe").display());
+        let (text, command) = (format!("Open {} here", self.names.name), format!(r#"{exe} --cwd "%V\.""#));
+        let right = keys.iter().all(|k| {
+            let get = |key: &str, value: &str| reg_string(HKEY_CURRENT_USER, key, value);
+            get(k, "").as_ref() == Some(&text)
+                && get(k, "Icon").as_ref() == Some(&exe)
+                && get(&format!(r"{k}\command"), "").as_ref() == Some(&command)
+        });
+        self.check(right, "Open brizna here on folders, their background and drives");
+    }
+
     /// The entry and the shortcut are gone, and `dir` has only `left`, or is
     /// gone too.
     fn check_uninstalled(&mut self, dir: &Path, left: &Tree) -> Result<(), String> {
@@ -468,15 +499,17 @@ impl Check {
         self.check_installed(&program, VERSION)?;
         let empty = self.data()?.iter().all(Tree::is_empty);
         self.check(empty, "no data written");
+        self.check_open_here(None);
         let code = self.uninstall(&program)?;
         self.check(code == 0, &format!("uninstalled, exit code 0 ({code})"));
         self.check_uninstalled(&program, &Tree::new())?;
 
         println!("2. update from {}, in another folder", dist::OLDER);
         let app = work.join("another folder");
-        let code = self.install(&older, Some(&app), &[])?;
+        let code = self.install(&older, Some(&app), &["/MERGETASKS=openhere"])?;
         self.check(code == 0, &format!("the older one, exit code 0 ({code})"));
         self.check_installed(&app, dist::OLDER)?;
+        self.check_open_here(Some(&app));
         for (var, file) in data_files {
             write(&self.names.data(var)?.join(file), format!("the user's {file}\n"))?;
         }
@@ -486,6 +519,19 @@ impl Check {
         self.check(code == 0, &format!("exit code 0 ({code})"));
         self.check_installed(&app, VERSION)?;
         self.check_data(&data)?;
+        self.check_open_here(Some(&app));
+        let code = self.install(&setup, None, &["/MERGETASKS=!openhere"])?;
+        self.check(code == 0, &format!("again without Open brizna here ({code})"));
+        self.check_open_here(None);
+        // Somebody's own entry under the same name stays.
+        let theirs = format!(r"{}\command", self.names.open_here_keys()[0]);
+        reg_write(&theirs, "theirs.exe")?;
+        let code = self.install(&setup, None, &[])?;
+        let kept = reg_string(HKEY_CURRENT_USER, &theirs, "").as_deref() == Some("theirs.exe");
+        self.check(code == 0 && kept, &format!("an entry that is not brizna's stays ({code})"));
+        let code = self.install(&setup, None, &["/MERGETASKS=openhere"])?;
+        self.check(code == 0, &format!("and with it ({code})"));
+        self.check_open_here(Some(&app));
 
         println!("3. with brizna in use, silent");
         self.spoil(&app)?;
@@ -527,6 +573,7 @@ impl Check {
         self.check(code == 0, &format!("exit code 0, with a copy in use elsewhere ({code})"));
         drop(elsewhere);
         self.check_uninstalled(&app, &left)?;
+        self.check_open_here(None);
         self.check_data(&data)?;
 
         println!("6. uninstall, answering Yes");
@@ -561,6 +608,9 @@ fn clean_test(names: &Names) -> Result<(), String> {
         return Err(format!("{} is not the test variant", names.id));
     }
     let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(names.uninstall_key())) };
+    for key in names.open_here_keys() {
+        let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(key)) };
+    }
     let _ = std::fs::remove_file(names.shortcut("Programs")?);
     remove_dir(&names.data("APPDATA")?)?;
     remove_dir(&names.data("LOCALAPPDATA")?)

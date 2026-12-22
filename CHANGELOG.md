@@ -13,6 +13,9 @@ version can change the config or a default.
   no administrator. It updates an installed brizna and keeps its settings,
   history and folder, never closes one that is open, and its uninstaller asks
   before deleting your data. The zip stays as the portable version.
+- *Open brizna here* in Explorer, on folders, their background and drives: a
+  box in the installer, unticked. It uses the new `brizna.exe --cwd <folder>`,
+  which starts the first pane in that folder.
 
 ## [0.1.0] - 2026-12-21
 
