@@ -5,6 +5,7 @@
 #[cfg(feature = "alloc-count")]
 mod alloc_count;
 mod app;
+mod args;
 mod blocks;
 mod chrome;
 mod clipboard;
@@ -40,7 +41,11 @@ fn main() {
     brizna_trace::name_thread("ui");
     #[cfg(feature = "alloc-count")]
     alloc_count::track_this_thread();
-    if let Err(e) = app::run(start) {
+    let (cwd, problems) = args::parse(std::env::args_os().skip(1));
+    for p in problems {
+        eprintln!("brizna: {p}");
+    }
+    if let Err(e) = app::run(start, cwd) {
         eprintln!("brizna: {e}");
         unsafe {
             MessageBoxW(None, &HSTRING::from(e.as_str()), &HSTRING::from("brizna"), MB_OK | MB_ICONERROR);

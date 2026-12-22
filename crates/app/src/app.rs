@@ -952,6 +952,8 @@ pub struct App {
     /// Windows to open at the next `about_to_wait`, which has the event
     /// loop: `true` for `bench:window-new`.
     open_requests: Vec<(bool, Option<StartDir>)>,
+    /// Where the first window starts, from `--cwd`.
+    first_dir: Option<StartDir>,
     /// `BRIZNA_BENCH` only: the windows `bench:window-new` opened, newest
     /// last.
     bench_windows: Vec<WindowId>,
@@ -4567,7 +4569,8 @@ impl ApplicationHandler<UserEvent> for App {
         if !self.windows.is_empty() {
             return;
         }
-        if let Err(e) = self.open_window(el, None) {
+        let start = self.first_dir.take();
+        if let Err(e) = self.open_window(el, start) {
             self.error = Some(e);
             el.exit();
         }
@@ -4753,9 +4756,17 @@ impl ApplicationHandler<UserEvent> for App {
     }
 }
 
-/// Runs the app until its last window closes. Returns a startup error
-/// message, if any.
-pub fn run(start: Instant) -> Result<(), String> {
+/// Runs the app until its last window closes, the first one in `cwd` if
+/// given. Returns a startup error message, if any.
+pub fn run(start: Instant, cwd: Option<std::path::PathBuf>) -> Result<(), String> {
+    // Explorer can start brizna inside the folder: out of it, or nobody could
+    // delete or rename it while brizna is open. Where the shortcuts start it.
+    if cwd.is_some()
+        && let Some(home) = std::env::var_os("USERPROFILE")
+        && let Err(e) = std::env::set_current_dir(&home)
+    {
+        eprintln!("current folder: {}: {e}", home.display());
+    }
     let (cfg, cfg_err) = brizna_config::load();
     if let Some(e) = cfg_err {
         eprintln!("config error (using defaults): {e}");
@@ -4796,6 +4807,7 @@ pub fn run(start: Instant) -> Result<(), String> {
         swallow: None,
         double_click: Duration::from_millis(unsafe { GetDoubleClickTime() } as u64),
         open_requests: Vec::new(),
+        first_dir: cwd.map(StartDir::Chosen),
         bench_windows: Vec::new(),
         quit: false,
         error: None,
