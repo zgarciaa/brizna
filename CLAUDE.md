@@ -37,6 +37,7 @@ milestones it cites, not the whole phase.
 | `crates/config` | `brizna-config` | TOML config at `%APPDATA%\brizna\config.toml`; `data_path`, where everything brizna writes goes (portable mode: `data\` beside the exe) |
 | `crates/trace` | `brizna-trace` | Tracy macros (`span!`, `frame_mark!`, `plot!`), nothing without the `profile` feature; the only crate that names `tracy-client` |
 | `xtask` | `xtask` | `mem-bench` and other dev tasks |
+| `installer` | | `brizna.iss`, the per-user installer (Inno Setup); its list of data files is compared with brizna's by tests |
 | `assets/fonts` | | embedded Hack TTFs (MIT/Bitstream, see `LICENSE-Hack.md`) |
 | `assets/shell` | | shell integration scripts (pwsh, bash, zsh, the WSL wrapper), embedded; LF line ends |
 
@@ -67,7 +68,8 @@ cargo xtask mem-bench --scenario emoji        # 200 lines of emoji: memory over 
 cargo xtask mem-bench --scenario startup [--exe <path>]...   # first frame: 20 launches of each exe, alternated; why the slow ones were (--launches, --pause, --fresh)
 cargo xtask mem-bench --conpty inbox|bundled  # any scenario (default inbox); bundled fetches the ConPTY first, fails unless OpenConsole hosts the shell
 cargo xtask fetch-conpty        # Windows Terminal's ConPTY, pinned and hashed, next to target\<profile>\brizna.exe
-cargo xtask dist                # x86-64-v2 build, the portable zip and its .sha256 in target\dist
+cargo xtask fetch-inno          # Inno Setup's compiler, pinned and hashed, in target\inno (dist runs it by itself)
+cargo xtask dist                # x86-64-v2 build, the portable zip, the installer and their .sha256 in target\dist
 cargo xtask dist --tag v0.1.0   # as the release workflow: fails unless the tag is v<version> and its CHANGELOG.md section has a date
 cargo xtask dist --no-build --check   # unpack the zip, run it portable, type a command, check data\ (types and clicks)
 cargo fmt --all                 # rustfmt.toml: max_width 120 (CI checks it)

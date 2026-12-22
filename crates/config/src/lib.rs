@@ -539,6 +539,29 @@ mod tests {
         }
     }
 
+    /// The uninstaller deletes the data by name (`shell` file by file: the
+    /// test in `crates/app/src/shell.rs`).
+    #[test]
+    fn the_uninstaller_knows_every_file() {
+        // A new variant does not compile here until it has its place.
+        let next = |f: &DataFile| match f {
+            DataFile::Config => Some(DataFile::WindowState),
+            DataFile::WindowState => Some(DataFile::History),
+            DataFile::History => Some(DataFile::ShellScripts),
+            DataFile::ShellScripts => None,
+        };
+        let ours: Vec<String> = std::iter::successors(Some(DataFile::Config), next)
+            .filter(|f| *f != DataFile::ShellScripts)
+            .map(|f| format!("DeleteDataFile('{}', '{}');", f.base_var(), f.name()))
+            .collect();
+        let theirs: Vec<&str> = include_str!("../../../installer/brizna.iss")
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("DeleteDataFile(") && !l.contains(r"'shell\"))
+            .collect();
+        assert_eq!(theirs, ours);
+    }
+
     #[test]
     fn not_portable_without_the_marker() {
         // The test binary has no `portable` file beside it.
