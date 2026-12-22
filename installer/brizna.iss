@@ -3,7 +3,7 @@
 ; Stage, the folder with the files. Design: docs\phase-5\m03-installer.md.
 ;
 ; /DTest builds a variant that shares no name with a real brizna, to try the
-; script on a machine that has one.
+; script on a machine that has one. Folder also names the Explorer entry's keys.
 
 #ifdef Test
   #define Id "zgarciaa.brizna.test"
@@ -53,6 +53,7 @@ SelectTasksLabel2=Select the additional tasks you want Setup to perform while in
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; Flags: unchecked
+Name: "openhere"; Description: "Add ""&Open brizna here"" to Explorer (on Windows 11, under Show more options)"; Flags: unchecked
 
 [Dirs]
 ; Removed when uninstalling, if empty, also when it was there before.
@@ -72,6 +73,22 @@ Source: "{#Stage}\THIRD-PARTY.md"; DestDir: "{app}"; Flags: ignoreversion
 ; Not in the program's folder: a program running there would hold it.
 Name: "{autoprograms}\{#Name}"; Filename: "{app}\brizna.exe"; WorkingDir: "{%USERPROFILE}"
 Name: "{autodesktop}\{#Name}"; Filename: "{app}\brizna.exe"; WorkingDir: "{%USERPROFILE}"; Tasks: desktopicon
+
+; "Open brizna here" on a folder, on the background of an open one and on a
+; drive. The \. keeps the backslash that ends a drive's root from taking the
+; quote with it. An update without the box takes away what one with it wrote.
+#define Verb(Place) "Software\Classes\" + Place + "\shell\" + Folder
+#sub OpenHere
+  #define Key Verb(Places[I])
+Root: HKCU; Subkey: "{#Key}"; ValueType: string; ValueData: "Open {#Name} here"; Flags: uninsdeletekey; Tasks: openhere
+Root: HKCU; Subkey: "{#Key}"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\brizna.exe"""; Tasks: openhere
+Root: HKCU; Subkey: "{#Key}\command"; ValueType: string; ValueData: "{code:OpenHereCommand}"; Tasks: openhere
+Root: HKCU; Subkey: "{#Key}"; ValueType: none; Flags: deletekey dontcreatekey; Tasks: not openhere; Check: IsOurVerb('{#Key}')
+#endsub
+#dim Places[3] {"Directory", "Directory\Background", "Drive"}
+#define I
+[Registry]
+#for {I = 0; I < 3; I++} OpenHere
 
 [Run]
 Filename: "{app}\brizna.exe"; WorkingDir: "{%USERPROFILE}"; Description: "Launch brizna"; Flags: postinstall nowait skipifsilent
@@ -187,6 +204,22 @@ begin
     Result := 'brizna keeps its settings and history in this folder. Choose another one for the program.'
   else if FileExists(AddBackslash(Dir) + 'portable') and not InstalledIn(Dir) then
     Result := 'This folder has a portable copy of brizna. Choose another one.';
+end;
+
+{ What Explorer runs, with the folder as %V. }
+function OpenHereCommand(Param: String): String;
+begin
+  Result := ExpandConstant('"{app}\brizna.exe" --cwd "%V\."');
+end;
+
+{ Whether Key, an entry of Explorer, starts this brizna: one somebody else
+  wrote under the same name is not Setup's to delete. }
+function IsOurVerb(Key: String): Boolean;
+var
+  Command: String;
+begin
+  Result := RegQueryStringValue(HKCU, Key + '\command', '', Command) and
+    (CompareText(Command, OpenHereCommand('')) = 0);
 end;
 
 procedure CurPageChanged(CurPageID: Integer);
