@@ -28,6 +28,7 @@ cargo xtask mem-bench --scenario history               # 10k history entries loa
 cargo xtask mem-bench --scenario throughput            # 100 MiB flood, pings, frames
 cargo xtask mem-bench --scenario latency               # key to present at a pwsh prompt
 cargo xtask mem-bench --scenario emoji                 # emoji drawn, glyph atlases
+cargo xtask mem-bench --scenario startup               # first frame, 20 launches; --exe twice to compare
 cargo xtask mem-bench --conpty bundled                 # Windows Terminal's ConPTY (default: inbox)
 ```
 
@@ -73,6 +74,14 @@ within 17 ms; the second launch, editor off, is unbudgeted. `emoji` warms
 up with ASCII, prints 200 lines of emoji and reads `bench:atlas` (bytes of
 the R8 and RGBA atlases) at idle, drawn and minimized: < 2 MB over idle,
 an RGBA atlas once they are drawn and none at idle or minimized.
+
+`startup` (`docs/phase-5/m02-startup.md`) launches each `--exe` 20 times,
+alternated, and prints the median, the maximum and the launches at 150 ms or
+more with their `startup <mark>` lines. Read *machine busy* first: a slow
+launch on a busy machine says little about brizna, so repeat the round on a
+quiet one, with nothing else running and no source file saved meanwhile
+(rust-analyzer would build). `--fresh` copies the exe for each launch (the
+first run of new files), `--pause <secs>` spaces them.
 
 The `tabs`, `minimized` and `windows` scenarios use `xtask bench-shell` as the shell
 (config under `target\mem-bench\<scenario>`) and drive it through command

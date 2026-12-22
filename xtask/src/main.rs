@@ -54,6 +54,8 @@
 //!   Reports p50, p99 and max from the key to the present that shows it.
 //! - `emoji`: 200 lines of emoji after an ASCII-only warm-up, the glyph
 //!   atlases (`bench:atlas`) at idle, with them drawn and minimized.
+//! - `startup`: the first frames of one or more exes, launched in turns
+//!   (`startup.rs`).
 //!
 //! The Phase 3 and 4 scenarios run on any build: an op nobody answers yet
 //! is reported as skipped, not as a failure.
@@ -64,6 +66,7 @@ mod dist;
 mod icon;
 mod profile;
 mod screenshot;
+mod startup;
 mod window_check;
 
 use brizna_term::corpus::Corpus;
@@ -199,9 +202,10 @@ usage: cargo xtask <task>
 tasks:
   mem-bench [--scenario idle|scrollback|tabs|minimized|windows|fallback|
                         blocks|search|links|history|throughput|latency|
-                        emoji]
+                        emoji|startup]
             [--conpty inbox|bundled] [--lines <n>] [--no-build]
             [--settle <secs>] [--exe <path>] [--budget <MB>]
+            [--launches <n>] [--pause <secs>] [--fresh]
       Launch the terminal and check its RAM against the budget.
       idle (default): 1 window, 1 tab, shell idle (< 35 MB).
       scrollback: memory added by <n> lines of scrollback (default 100000,
@@ -239,6 +243,11 @@ tasks:
       with the editor; the shell's own echo with it off, unbudgeted.
       emoji: 200 lines of emoji (< 2 MB over idle), a color atlas once they
       are drawn and none at idle or minimized.
+      startup: 20 launches (or --launches) of each --exe (repeat it to
+      compare builds; none: the release build), alternated: median and
+      maximum of the first frame, and for those over 150 ms where the time
+      went and how busy the machine was. --pause: seconds between launches
+      (default 1). --fresh: a new copy of the exe for each launch.
       --conpty: the ConPTY the scenario's shell runs in (default inbox);
       bundled runs fetch-conpty first and fails a scenario whose shell is
       not hosted by OpenConsole.exe.
@@ -310,6 +319,7 @@ enum Scenario {
     Throughput,
     Latency,
     Emoji,
+    Startup,
 }
 
 /// The ConPTY a scenario's shell runs in.
@@ -355,6 +365,7 @@ struct Opts {
     scenario: Scenario,
     lines: usize,
     conpty: Conpty,
+    startup: startup::Options,
 }
 
 fn parse(args: &[String]) -> Result<Opts, String> {
@@ -366,13 +377,27 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         scenario: Scenario::Idle,
         lines: SCROLLBACK_LINES,
         conpty: Conpty::Inbox,
+        startup: Default::default(),
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--no-build" => o.build = false,
             "--settle" => o.settle = it.next().and_then(|v| v.parse().ok()).ok_or("--settle needs seconds")?,
-            "--exe" => o.exe = Some(it.next().ok_or("--exe needs a path")?.into()),
+            "--exe" => {
+                let exe = PathBuf::from(it.next().ok_or("--exe needs a path")?);
+                o.exe = Some(exe.clone());
+                o.startup.exes.push(exe);
+            }
+            "--launches" => {
+                let n = it.next().and_then(|v| v.parse().ok()).filter(|&n| n > 0).ok_or("--launches needs a count")?;
+                o.startup.launches = Some(n);
+            }
+            "--pause" => {
+                let secs = it.next().and_then(|v| v.parse().ok()).ok_or("--pause needs seconds")?;
+                o.startup.pause = Some(Duration::from_secs(secs));
+            }
+            "--fresh" => o.startup.fresh = true,
             "--budget" => o.budget = Some(it.next().and_then(|v| v.parse().ok()).ok_or("--budget needs MB")?),
             "--lines" => o.lines = it.next().and_then(|v| v.parse().ok()).ok_or("--lines needs a count")?,
             "--conpty" => {
@@ -397,15 +422,20 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                     Some("throughput") => Scenario::Throughput,
                     Some("latency") => Scenario::Latency,
                     Some("emoji") => Scenario::Emoji,
+                    Some("startup") => Scenario::Startup,
                     _ => {
                         return Err("--scenario needs idle, scrollback, tabs, minimized, windows, fallback, blocks, \
-                                    search, links, history, throughput, latency or emoji"
+                                    search, links, history, throughput, latency, emoji or startup"
                             .into());
                     }
                 }
             }
             other => return Err(format!("unknown argument: {other}")),
         }
+    }
+    let s = &o.startup;
+    if o.scenario != Scenario::Startup && (s.exes.len() > 1 || s.launches.is_some() || s.pause.is_some() || s.fresh) {
+        return Err("several --exe, --launches, --pause and --fresh are for --scenario startup".into());
     }
     Ok(o)
 }
@@ -717,11 +747,16 @@ fn print_children(kids: &[(String, Mem)]) {
     }
 }
 
+/// The budget is "under 150 ms", and the app's figure is truncated.
+fn misses_first_frame(ms: u64) -> bool {
+    ms >= FIRST_FRAME_BUDGET_MS
+}
+
 fn print_first_frame(ms: Option<u64>) {
     match ms {
         Some(ms) => println!(
             "  first frame: {ms} ms (budget {FIRST_FRAME_BUDGET_MS} ms) {}",
-            if ms <= FIRST_FRAME_BUDGET_MS { "OK" } else { "OVER" }
+            if misses_first_frame(ms) { "OVER" } else { "OK" }
         ),
         None => println!("  first frame: not reported"),
     }
@@ -738,12 +773,17 @@ fn exe_name(exe: &Path) -> String {
     exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-/// Idle runs on the defaults, the window's size too, in its own `APPDATA`
-/// with only `--conpty`'s `[shell] conpty` in the config (not the user's
-/// `APPDATA`, whose `window.toml` moves with every resize and whose
-/// `auto` would take the bundled ConPTY beside the release build).
-fn idle_config() -> Result<PathBuf, String> {
-    let dir = workspace_root().join("target").join("mem-bench").join("idle");
+/// The folder of a scenario's files.
+fn bench_dir(name: &str) -> PathBuf {
+    workspace_root().join("target").join("mem-bench").join(name)
+}
+
+/// Idle and startup run on the defaults, the window's size too, each in its
+/// own `APPDATA` with only `--conpty`'s `[shell] conpty` in the config (not
+/// the user's `APPDATA`, whose `window.toml` moves with every resize and
+/// whose `auto` would take the bundled ConPTY beside the release build).
+fn idle_config(name: &str) -> Result<PathBuf, String> {
+    let dir = bench_dir(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("brizna")).map_err(|e| format!("create {}: {e}", dir.display()))?;
     let config = format!("[shell]\nconpty = '{}'\n", conpty().key());
@@ -753,7 +793,7 @@ fn idle_config() -> Result<PathBuf, String> {
 
 fn bench_idle(o: &Opts) -> Result<bool, String> {
     let exe = terminal_exe(o)?;
-    let dir = idle_config()?;
+    let dir = idle_config("idle")?;
     let mut t = Launched::spawn(&exe, &[("APPDATA", &dir)])?;
     let first_frame = t.first_frame_ms()?;
     std::thread::sleep(Duration::from_secs(o.settle));
@@ -801,7 +841,7 @@ fn parse_stats(s: &str) -> TermStats {
 /// ConPTY's files beside it once fetched). Returns the directory to use as
 /// `APPDATA`.
 fn bench_config(name: &str, config: &str) -> Result<PathBuf, String> {
-    let dir = workspace_root().join("target").join("mem-bench").join(name);
+    let dir = bench_dir(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("brizna")).map_err(|e| format!("create {}: {e}", dir.display()))?;
     let key = format!("conpty = '{}'\n", conpty().key());
@@ -820,7 +860,7 @@ fn bench_config(name: &str, config: &str) -> Result<PathBuf, String> {
 /// `bench_config` with `xtask <task> <dir> <args...>` as the shell, plus
 /// `extra` TOML.
 fn bench_setup(name: &str, task: &str, args: &[String], extra: &str) -> Result<PathBuf, String> {
-    let dir = workspace_root().join("target").join("mem-bench").join(name);
+    let dir = bench_dir(name);
     let me = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
     // TOML literal strings: no escaping needed for Windows paths.
     let mut shell_args = format!("'{task}', '{}'", dir.display());
@@ -2808,6 +2848,7 @@ fn main() -> ExitCode {
                 Scenario::Throughput => bench_throughput(&o),
                 Scenario::Latency => bench_latency(&o),
                 Scenario::Emoji => bench_emoji(&o),
+                Scenario::Startup => startup::bench(&o),
             }?;
             Ok(ok && !WRONG_HOST.load(std::sync::atomic::Ordering::Relaxed))
         }),
