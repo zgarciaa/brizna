@@ -688,6 +688,7 @@ pub fn screenshot(args: &[String]) -> Result<bool, String> {
         scenario: Scenario::Idle,
         lines: 0,
         conpty: Conpty::Inbox,
+        startup: Default::default(),
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {

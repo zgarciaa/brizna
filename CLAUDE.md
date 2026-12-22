@@ -64,6 +64,7 @@ cargo xtask mem-bench --scenario history      # 10k history entries: load time a
 cargo xtask mem-bench --scenario throughput   # 100 MiB flood: MB/s, longest frame, pings answered within a frame, memory after clear
 cargo xtask mem-bench --scenario latency      # key-to-present at a pwsh prompt: the editor (budgeted) and the shell's echo (needs pwsh 7)
 cargo xtask mem-bench --scenario emoji        # 200 lines of emoji: memory over idle, glyph atlases at idle / drawn / minimized
+cargo xtask mem-bench --scenario startup [--exe <path>]...   # first frame: 20 launches of each exe, alternated; why the slow ones were (--launches, --pause, --fresh)
 cargo xtask mem-bench --conpty inbox|bundled  # any scenario (default inbox); bundled fetches the ConPTY first, fails unless OpenConsole hosts the shell
 cargo xtask fetch-conpty        # Windows Terminal's ConPTY, pinned and hashed, next to target\<profile>\brizna.exe
 cargo xtask dist                # x86-64-v2 build, the portable zip and its .sha256 in target\dist
