@@ -1,6 +1,6 @@
 # Phase 5, milestone 4 — Installer check and release
 
-[Phase 5](README.md) · Proposed 2026-12-21
+[Phase 5](README.md) · Done 2026-12-22
 
 ## Goal
 
@@ -59,8 +59,8 @@ Each one checks the files, the registry entry and the exit code:
    still in place.
 6. **Uninstall answering *Yes***: the check presses the button of the question
    with a window message. brizna's files are gone; an unknown file next to
-   them, and its folder, are not. If a runner has no desktop for this, the step
-   is reported as skipped there and the gate does it by hand.
+   them, and its folder, are not. No runner has lacked a desktop for this so
+   far, so there is no way to skip it: without one, the check fails.
 
 ### The workflow
 
@@ -90,6 +90,29 @@ build (contents: read)            dist: zip, setup, .sha256, notes; the 0.1.99 s
   the data when silent. Both runs go to *Results*.
 - A dry run by pull request, and one by `workflow_dispatch`.
 
+## Results
+
+2026-12-22. Locally, Windows 11 build 26300; in CI, `windows-latest`.
+
+| | Result |
+|---|---|
+| The test variant, on the owner's machine | **Pass**, 32 s. The brizna put there by hand did not change |
+| Dry run by `workflow_dispatch` ([run](https://github.com/zgarciaa/brizna/actions/runs/51112285053)) | **Pass**: the six steps on the real installer; the hash that `installer` tested is the one `build` printed |
+| Dry run by pull request ([run](https://github.com/zgarciaa/brizna/actions/runs/51112292254)) | **Pass**, the same |
+| An installer with `CloseApplications=yes` and no check of the files | **The check fails**, at step 3: with `/FORCECLOSEAPPLICATIONS` it closed what was using brizna, and the uninstaller ran |
+| An installer that deletes the data when silent | **The check fails**, at step 5 and nowhere else: the data is not the same |
+| `--published` on a developer's machine | **Refused**, without the variables and, with them set by hand, because of the brizna it finds |
+
+- A runner's desktop is enough for step 6.
+- The older installer has the same files as the new one, so the check changes
+  the installed ones before each update: a file that is not replaced shows.
+- The uninstaller that once could not remove everything
+  ([milestone 3](m03-installer.md#results)) did not do it again. The check
+  keeps the log of each run, and CI uploads them when it fails.
+
+Not run yet: `draft`, with its comparison of hashes, which only a pushed tag
+starts. The first one is 0.2.0's.
+
 ## Checked and assumed
 
 - Checked: the [exit codes](https://jrsoftware.org/ishelp/topic_setupexitcodes.htm)
@@ -101,5 +124,5 @@ build (contents: read)            dist: zip, setup, .sha256, notes; the 0.1.99 s
   and Inno Setup [marks the uninstaller as needing one](https://jrsoftware.org/ishelp/topic_admininstallmode.htm)
   when a per-user install runs with those rights. Most people run without
   them, so the gate tests a standard account by hand.
-- Assumed: that a runner's desktop is enough for step 6; that nothing in the
-  image leaves a folder named `brizna`.
+- Assumed then, and so it was: that a runner's desktop is enough for step 6;
+  that nothing in the image leaves a folder named `brizna`.
