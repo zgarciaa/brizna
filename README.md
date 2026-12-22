@@ -38,24 +38,36 @@ It counts the private memory of `brizna.exe`; your shell and its console host
 
 It needs Windows 10 1809 or later, x64.
 
-1. Download `brizna-<version>-x86_64-windows.zip` from the
-   [latest release](https://github.com/zgarciaa/brizna/releases/latest).
-2. Unpack it anywhere and run `brizna.exe`. There is nothing to install.
+Download `brizna-<version>-x86_64-setup.exe` from the
+[latest release](https://github.com/zgarciaa/brizna/releases/latest) and run
+it. It installs for your user only and asks for no administrator. Releases
+before 0.2.0 only have the zip, below.
+
+- **Update:** run the installer of the new version. Your settings, history and
+  folder stay.
+- **Uninstall:** from Windows' *Settings*, *Apps*. It asks whether to delete
+  your settings and history too, and keeps them unless you say yes.
+
+Neither closes a brizna that is open: they ask you to do it when you are done.
 
 The program is not signed, so the first time SmartScreen says *Windows
-protected your PC*: choose *More info*, then *Run anyway*. To check the
-download first, compare this with the `.sha256` file next to the zip:
+protected your PC*: choose *More info*, then *Run anyway*. On a Windows 11
+machine with Smart App Control on, Windows may block it with no way around. To
+check a download first, compare this with the `.sha256` file next to it:
 
 ```powershell
-Get-FileHash .\brizna-<version>-x86_64-windows.zip
+Get-FileHash .\brizna-<version>-x86_64-setup.exe
 ```
 
-**Portable mode:** create an empty file named `portable` (no extension) next
-to `brizna.exe`, and brizna keeps its settings and history in a `data` folder
-beside it instead of your user profile.
+### Portable
 
-To remove brizna, delete its folder, `%APPDATA%\brizna` and
-`%LOCALAPPDATA%\brizna`.
+`brizna-<version>-x86_64-windows.zip` needs no installation: unpack it
+anywhere and run `brizna.exe`. Create an empty file named `portable` (no
+extension) next to it, and brizna keeps its settings and history in a `data`
+folder beside it instead of your user profile.
+
+To remove it, delete its folder. Without the `portable` file, its settings and
+history are in `%APPDATA%\brizna` and `%LOCALAPPDATA%\brizna`.
 
 ## Configure
 
@@ -83,7 +95,7 @@ and the Windows SDK (for `fxc.exe`).
 ```powershell
 cargo run --release
 cargo xtask fetch-conpty  # optional: Windows Terminal's faster console host
-cargo xtask dist          # the release zip, in target\dist
+cargo xtask dist          # the release zip and installer, in target\dist
 ```
 
 ## Status

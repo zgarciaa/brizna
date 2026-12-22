@@ -64,6 +64,7 @@ mod chrome;
 mod conpty;
 mod dist;
 mod icon;
+mod inno;
 mod profile;
 mod screenshot;
 mod startup;
@@ -257,11 +258,18 @@ tasks:
       its pinned NuGet package into target\\conpty\\<version>, check its
       SHA-256, and copy both next to every target\\<profile>\\brizna.exe.
       With the files there and hashed it changes nothing.
+  fetch-inno
+      Fetch Inno Setup's compiler into target\\inno\\<version>: its pinned
+      installer, checked by SHA-256 and run in its portable mode, which
+      writes nothing outside that folder. With it there, does nothing.
   dist [--no-build] [--check] [--tag <tag>]
       Build brizna.exe for x86-64-v2 into target\\dist\\build, stage it with
       the bundled ConPTY, the licenses, THIRD-PARTY.md and README.txt in
       target\\dist\\brizna-<version>, and zip that into
       target\\dist\\brizna-<version>-x86_64-windows.zip with its .sha256.
+      The same files go into the installer (fetch-inno,
+      installer\\brizna.iss), brizna-<version>-x86_64-setup.exe, with its
+      .sha256.
       The version's section of CHANGELOG.md goes to brizna-<version>-notes.md.
       --tag: fail unless <tag> is v<version> and that section has its date.
       --check: unpack the zip into target\\dist\\check, run it portable with
@@ -2857,6 +2865,7 @@ fn main() -> ExitCode {
         Some("bench-attach") => bench_attach(&args[1..]).map(|()| true),
         Some("icon") => icon::icon().map(|()| true),
         Some("fetch-conpty") => conpty::fetch_conpty(&args[1..], &workspace_root()),
+        Some("fetch-inno") => inno::fetch_inno(&args[1..], &workspace_root()),
         Some("dist") => dist::dist(&args[1..]),
         Some("profile") => profile::profile(&args[1..]),
         Some("screenshot") => screenshot::screenshot(&args[1..]),

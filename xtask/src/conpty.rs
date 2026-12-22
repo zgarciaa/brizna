@@ -76,16 +76,15 @@ pub fn sha256(file: &Path) -> Result<String, String> {
         .ok_or_else(|| format!("no SHA-256 in certutil's output for {}", file.display()))
 }
 
-/// Downloads the package to `nupkg` and checks its hash; a mismatch deletes
-/// it and fails.
-fn download(nupkg: &Path) -> Result<(), String> {
-    let part = nupkg.with_extension("part");
-    let url = format!("{URL}{VERSION}");
-    println!("fetch-conpty: downloading {url}");
+/// Downloads `url` to `to` for `task` and checks its hash; a mismatch
+/// deletes it and fails.
+pub fn download(task: &str, url: &str, hash: &str, to: &Path) -> Result<(), String> {
+    let part = to.with_extension("part");
+    println!("{task}: downloading {url}");
     let st = Command::new(system32("curl.exe"))
         .args(["-fsSL", "--retry", "2", "-o"])
         .arg(&part)
-        .arg(&url)
+        .arg(url)
         .status()
         .map_err(|e| format!("curl: {e}"))?;
     if !st.success() {
@@ -93,11 +92,11 @@ fn download(nupkg: &Path) -> Result<(), String> {
         return Err(format!("curl failed on {url}"));
     }
     let got = sha256(&part)?;
-    if got != SHA256 {
+    if got != hash {
         let _ = std::fs::remove_file(&part);
-        return Err(format!("{url}: SHA-256 {got}, expected {SHA256}; deleted"));
+        return Err(format!("{url}: SHA-256 {got}, expected {hash}; deleted"));
     }
-    std::fs::rename(&part, nupkg).map_err(|e| format!("rename {}: {e}", part.display()))
+    std::fs::rename(&part, to).map_err(|e| format!("rename {}: {e}", part.display()))
 }
 
 /// Extracts the x64 files from `nupkg` into `dir`, flat.
@@ -149,7 +148,7 @@ pub fn ensure(root: &Path) -> Result<(PathBuf, bool), String> {
     let hashed = nupkg.is_file() && sha256(&nupkg)? == SHA256;
     let extracted = FILES.iter().all(|(_, name)| dir.join(name).is_file());
     if !hashed {
-        download(&nupkg)?;
+        download("fetch-conpty", &format!("{URL}{VERSION}"), SHA256, &nupkg)?;
     }
     if !hashed || !extracted {
         extract(&nupkg, &dir)?;

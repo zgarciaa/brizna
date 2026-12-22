@@ -5,6 +5,15 @@ is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions
 follow [Semantic Versioning](https://semver.org/): before 1.0, a minor
 version can change the config or a default.
 
+## [Unreleased]
+
+### Added
+
+- An installer, `brizna-<version>-x86_64-setup.exe`: for your user only, with
+  no administrator. It updates an installed brizna and keeps its settings,
+  history and folder, never closes one that is open, and its uninstaller asks
+  before deleting your data. The zip stays as the portable version.
+
 ## [0.1.0] - 2026-12-21
 
 The first release: a light, fast terminal for Windows 10 1809 and later, x64.

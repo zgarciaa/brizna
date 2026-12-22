@@ -82,10 +82,11 @@ The tasks that need more than the unit tests, all under `cargo xtask`:
 | `mem-bench --scenario <name>` | one budget row: `scrollback`, `tabs`, `minimized`, `windows`, `fallback`, `blocks`, `search`, `links`, `history`, `throughput`, `latency`, `emoji` |
 | `mem-bench --conpty bundled` | the same, on Windows Terminal's ConPTY |
 | `fetch-conpty` | that ConPTY, pinned and hashed, next to your local builds |
+| `fetch-inno` | Inno Setup's compiler, pinned and hashed, in `target\inno`; `dist` runs it by itself |
 | `screenshot --sample <name>` | captures: `themes`, `glyphs`, `ui`, `editor`, `dock`, `blocks`, `readme`, `search`, `palette`, `links`, `emoji` |
 | `chrome-check`, `window-check` | the title bar and window checklists (they move the mouse) |
 | `profile` | the Tracy build (below) |
-| `dist` | the release zip; `dist --check` runs it in portable mode (it types and clicks) |
+| `dist` | the release zip and installer; `dist --check` runs it in portable mode (it types and clicks) |
 
 The pictures of the README are `docs/images/dark.png` and `light.png`:
 `screenshot --sample readme` at 125 %, converted from BMP to PNG.
@@ -98,11 +99,12 @@ The maintainer cuts them from `main`:
    section of `CHANGELOG.md` its date: `## [0.1.0] - 2027-01-15`.
 2. Once it is merged and `CI` has passed on `main`, tag that commit and push
    the tag: `git tag v0.1.0`, then `git push origin v0.1.0`.
-3. The [Release workflow](.github/workflows/release.yml) builds the zip and
-   leaves a draft release with it, its `.sha256` and the changelog section.
+3. The [Release workflow](.github/workflows/release.yml) builds the zip
+   and the installer and leaves a draft release with them, their `.sha256` and
+   the changelog section.
    It stops if the commit is not on `main` or has not passed `check` and
    `deny`, or if the tag does not match the version or the date is missing.
-4. Review the draft on GitHub, try the zip, and publish it.
+4. Review the draft on GitHub, try the zip and the installer, and publish it.
 
 The workflow run by hand, or by a pull request that touches the packaging, is
 a dry run: it builds the same files and keeps them as an artifact.

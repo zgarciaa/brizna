@@ -772,6 +772,22 @@ mod tests {
         s.write("exit\r");
     }
 
+    /// The uninstaller deletes the data by name (the rest: the test in
+    /// `crates/config/src/lib.rs`).
+    #[test]
+    fn the_uninstaller_knows_every_script() {
+        let ours: Vec<String> = FILES
+            .iter()
+            .map(|(name, _)| format!(r"DeleteDataFile('LOCALAPPDATA', 'shell\{}');", name.replace('/', r"\")))
+            .collect();
+        let theirs: Vec<&str> = include_str!("../../../installer/brizna.iss")
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with(r"DeleteDataFile('LOCALAPPDATA', 'shell\"))
+            .collect();
+        assert_eq!(theirs, ours);
+    }
+
     #[test]
     fn scripts_install_once() {
         let dir = std::env::temp_dir().join(format!("brizna-shell-test-{}", std::process::id()));
