@@ -16,6 +16,9 @@
 //! tag is `v` plus the workspace's version and its changelog section has a
 //! date.
 //!
+//! `--older` also builds the installer as an older version into
+//! `target\dist\older`, for `installer-check` (`installer_check.rs`).
+//!
 //! `--check` then unpacks the zip into an empty folder, turns portable mode
 //! on and runs it like a user, with `APPDATA` and `LOCALAPPDATA` pointed at
 //! empty folders: a command typed at the prompt and the window closed, its
@@ -41,17 +44,22 @@ const RUSTFLAGS: &str = "-C target-cpu=x86-64-v2 -C target-feature=+crt-static";
 const TARGET: &str = "x86_64-pc-windows-msvc";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const REPO: &str = "https://github.com/zgarciaa/brizna";
+/// The version `--older` gives the same files, for `installer-check` to update
+/// from. Once an installer is published, the last one takes its place, pinned
+/// by its SHA-256 (docs/phase-5/m04-installer-check.md).
+pub const OLDER: &str = "0.1.99";
 
-/// `cargo xtask dist [--no-build] [--check] [--tag <tag>]`.
+/// `cargo xtask dist [--no-build] [--check] [--older] [--tag <tag>]`.
 pub fn dist(args: &[String]) -> Result<bool, String> {
-    let (mut build, mut check, mut tag) = (true, false, None);
+    let (mut build, mut check, mut older, mut tag) = (true, false, false, None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--no-build" => build = false,
             "--check" => check = true,
+            "--older" => older = true,
             "--tag" => tag = Some(it.next().ok_or("--tag needs a tag")?),
-            _ => return Err(format!("dist: unknown argument {a} (--no-build, --check, --tag)")),
+            _ => return Err(format!("dist: unknown argument {a} (--no-build, --check, --older, --tag)")),
         }
     }
     let root = workspace_root();
@@ -105,8 +113,11 @@ pub fn dist(args: &[String]) -> Result<bool, String> {
         return Err(format!("tar -a -c -f {} failed", zip.display()));
     }
     let hash = write_sha256(&zip)?;
-    let setup = inno::compile(&root, VERSION, &stage, &out, &format!("{name}-x86_64-setup"))?;
+    let setup = inno::compile(&root, VERSION, &stage, &out, &format!("{name}-x86_64-setup"), false)?;
     let setup_hash = write_sha256(&setup)?;
+    if older {
+        inno::compile(&root, OLDER, &stage, &out.join("older"), &format!("brizna-{OLDER}-x86_64-setup"), false)?;
+    }
     let notes_path = out.join(format!("{name}-notes.md"));
     write(&notes_path, &notes.text)?;
 
@@ -458,6 +469,22 @@ fn type_line(text: &str) {
     key(VK_RETURN);
 }
 
+/// Unpacks `zip` into `dir`.
+pub fn unzip(zip: &Path, dir: &Path) -> Result<(), String> {
+    let st = Command::new(conpty::system32("tar.exe"))
+        .arg("-x")
+        .arg("-f")
+        .arg(zip)
+        .arg("-C")
+        .arg(dir)
+        .status()
+        .map_err(|e| format!("tar: {e}"))?;
+    if !st.success() {
+        return Err(format!("tar -x -f {} failed", zip.display()));
+    }
+    Ok(())
+}
+
 /// The unpacked zip, run portable: see the module doc.
 fn portable_check(zip: &Path, name: &str) -> Result<bool, String> {
     let dir = zip.with_file_name("check");
@@ -466,17 +493,7 @@ fn portable_check(zip: &Path, name: &str) -> Result<bool, String> {
     for d in [&dir, &appdata, &local] {
         std::fs::create_dir_all(d).map_err(|e| format!("create {}: {e}", d.display()))?;
     }
-    let st = Command::new(conpty::system32("tar.exe"))
-        .arg("-x")
-        .arg("-f")
-        .arg(zip)
-        .arg("-C")
-        .arg(&dir)
-        .status()
-        .map_err(|e| format!("tar: {e}"))?;
-    if !st.success() {
-        return Err(format!("tar -x -f {} failed", zip.display()));
-    }
+    unzip(zip, &dir)?;
     let app = dir.join(name);
     let shipped = top_entries(&app)?;
     write(&app.join("portable"), "")?;

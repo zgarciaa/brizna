@@ -21,7 +21,7 @@ const URL: &str = "https://github.com/jrsoftware/issrc/releases/download/is-7_1_
 pub const PROJECT: &str = "https://jrsoftware.org/isinfo.php";
 
 /// The installer's script, from the workspace root.
-const SCRIPT: &str = r"installer\brizna.iss";
+pub const SCRIPT: &str = r"installer\brizna.iss";
 
 /// Makes sure the pinned compiler is in `target\inno\<VERSION>`. Returns
 /// `ISCC.exe` and whether it was already there.
@@ -72,8 +72,16 @@ pub fn fetch_inno(args: &[String], root: &Path) -> Result<bool, String> {
 }
 
 /// Compiles the installer of `version` from the files in `stage` into
-/// `out\<name>.exe`.
-pub fn compile(root: &Path, version: &str, stage: &Path, out: &Path, name: &str) -> Result<PathBuf, String> {
+/// `out\<name>.exe`. `test`: the variant that shares no name with a real
+/// brizna.
+pub fn compile(
+    root: &Path,
+    version: &str,
+    stage: &Path,
+    out: &Path,
+    name: &str,
+    test: bool,
+) -> Result<PathBuf, String> {
     let (iscc, _) = ensure(root)?;
     let script = root.join(SCRIPT);
     let text = std::fs::read_to_string(&script).map_err(|e| format!("read {SCRIPT}: {e}"))?;
@@ -91,6 +99,7 @@ pub fn compile(root: &Path, version: &str, stage: &Path, out: &Path, name: &str)
         .arg(format!("/DStage={}", stage.display()))
         .arg(format!("/O{}", out.display()))
         .arg(format!("/F{name}"))
+        .args(test.then_some("/DTest"))
         .arg(&script)
         .status()
         .map_err(|e| format!("{}: {e}", iscc.display()))?;

@@ -72,6 +72,7 @@ cargo xtask fetch-inno          # Inno Setup's compiler, pinned and hashed, in t
 cargo xtask dist                # x86-64-v2 build, the portable zip, the installer and their .sha256 in target\dist
 cargo xtask dist --tag v0.1.0   # as the release workflow: fails unless the tag is v<version> and its CHANGELOG.md section has a date
 cargo xtask dist --no-build --check   # unpack the zip, run it portable, type a command, check data\ (types and clicks)
+cargo xtask installer-check     # after dist: installs, updates and uninstalls a test variant of the installer (30 s, other names than a real brizna); CI runs it on the published file
 cargo fmt --all                 # rustfmt.toml: max_width 120 (CI checks it)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo deny check                # licenses, bans (no async runtime), advisories

@@ -1,9 +1,10 @@
 name: Release
 
-# A pushed `v*` tag builds the zip and the installer and leaves a draft
-# release with them, which the owner reviews and publishes. Run by hand, or
-# on a pull request that touches the packaging, it is a dry run: the same
-# build, kept as an artifact of the run, and no release.
+# A pushed `v*` tag builds the zip and the installer, installs, updates and
+# uninstalls that installer, and leaves a draft release with both, which the
+# owner reviews and publishes. Run by hand, or on a pull request that touches
+# the packaging, it is a dry run: the same build and check, kept as an
+# artifact of the run, and no release.
 on:
   push:
     tags: ["v*"]
@@ -14,7 +15,11 @@ on:
       - "xtask/src/dist.rs"
       - "xtask/src/conpty.rs"
       - "xtask/src/inno.rs"
+      - "xtask/src/installer_check.rs"
       - "installer/**"
+      # Where the list of the data files lives.
+      - "crates/config/src/lib.rs"
+      - "crates/app/src/shell.rs"
 
 permissions:
   contents: read
@@ -66,11 +71,11 @@ jobs:
       # No build cache: a release is built from the sources alone.
       - name: dist (release)
         if: github.event_name == 'push'
-        run: cargo xtask dist --tag $env:GITHUB_REF_NAME
+        run: cargo xtask dist --older --tag $env:GITHUB_REF_NAME
 
       - name: dist (dry run)
         if: github.event_name != 'push'
-        run: cargo xtask dist
+        run: cargo xtask dist --older
 
       - uses: actions/upload-artifact@v7
         with:
@@ -82,9 +87,63 @@ jobs:
             target/dist/*-notes.md
           if-no-files-found: error
 
+      # Only for the check: never in the release.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: older
+          path: target/dist/older/*-setup.exe
+          if-no-files-found: error
+
+  # Installs, updates and uninstalls the very file to be published, on a
+  # machine thrown away afterwards.
+  installer:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      sha256: ${{ steps.hash.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: target/dist
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: older
+          path: target/dist/older
+
+      - name: hashes
+        id: hash
+        shell: bash
+        working-directory: target/dist
+        run: |
+          sha256sum --check --strict ./*.sha256
+          echo "sha256=$(sha256sum ./*-setup.exe | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+
+      - name: installer-check
+        shell: bash
+        run: |
+          cargo xtask installer-check \
+            --published target/dist/*-setup.exe --older target/dist/older/*-setup.exe
+
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: installer-logs
+          path: target/installer-check/logs
+
   draft:
     if: github.event_name == 'push'
-    needs: build
+    needs: installer
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -97,8 +156,11 @@ jobs:
       - name: draft release
         env:
           GH_TOKEN: ${{ github.token }}
+          TESTED: ${{ needs.installer.outputs.sha256 }}
         run: |
           sha256sum --check --strict ./*.sha256
+          # The file that was tested is the one that is published.
+          echo "$TESTED  $(ls ./*-setup.exe)" | sha256sum --check --strict
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --draft --verify-tag --title "brizna ${GITHUB_REF_NAME#v}" \
             --notes-file ./*-notes.md ./*.zip ./*-setup.exe ./*.sha256
