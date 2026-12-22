@@ -58,12 +58,14 @@ impl ShellKind {
 }
 
 /// The directory a new pane starts in: the focused pane's cwd, as its
-/// shell reported it.
+/// shell reported it, or the one brizna was started with.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StartDir {
     Windows(PathBuf),
     /// A path inside WSL: only a `wsl` shell can start there (`--cd`).
     Posix(String),
+    /// From `--cwd`: it wins over a start directory in the configured args.
+    Chosen(PathBuf),
 }
 
 /// How to start a shell: its args and environment with the integration
@@ -121,6 +123,12 @@ pub fn launch(
     l.env.push((COLORTERM.0.into(), COLORTERM.1.into()));
     match start {
         Some(StartDir::Windows(p)) => l.cwd = Some(p.clone()),
+        Some(StartDir::Chosen(p)) => {
+            l.cwd = Some(p.clone());
+            if kind == ShellKind::Wsl {
+                wsl_drop_start(&mut l.args);
+            }
+        }
         Some(StartDir::Posix(p)) if kind == ShellKind::Wsl && !wsl_has_start(args) => {
             l.args.splice(0..0, ["--cd".to_string(), p.clone()]);
         }
@@ -226,6 +234,26 @@ fn wsl_runs_something(args: &[String]) -> bool {
 /// The wsl args already choose the start directory (`--cd` or `~`).
 fn wsl_has_start(args: &[String]) -> bool {
     args.iter().any(|a| a == "~" || a.eq_ignore_ascii_case("--cd"))
+}
+
+/// Takes the start directory (`--cd <dir>`, `~`) out of the wsl args, not out
+/// of the command after the options: `wsl.exe` then starts in its own current
+/// directory.
+fn wsl_drop_start(args: &mut Vec<String>) {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "~" {
+            args.remove(i);
+        } else if args[i].eq_ignore_ascii_case("--cd") {
+            args.drain(i..(i + 2).min(args.len()));
+        } else if WSL_VALUED.iter().any(|v| args[i].eq_ignore_ascii_case(v)) {
+            i += 2;
+        } else if args[i].eq_ignore_ascii_case("--system") {
+            i += 1;
+        } else {
+            break;
+        }
+    }
 }
 
 /// A file dropped on a pane, as text for its shell (or the program it
@@ -379,6 +407,29 @@ mod tests {
         assert_eq!((l.args.len(), l.cwd), (0, Some(PathBuf::from("C:\\"))));
     }
 
+    #[test]
+    fn a_chosen_directory_wins() {
+        let chosen = StartDir::Chosen(PathBuf::from(r"C:\src"));
+        let start = |kind, args: &[&str]| {
+            let l = launch(kind, &strings(args), false, Some(&chosen), Some("D:\\".into()));
+            assert_eq!(l.cwd, Some(PathBuf::from(r"C:\src")), "{args:?}");
+            l.args
+        };
+        for (args, want) in [
+            (&["-d", "Ubuntu"][..], &["-d", "Ubuntu"][..]),
+            (&["-d", "Ubuntu", "--cd", "~"], &["-d", "Ubuntu"]),
+            (&["--CD", "/tmp", "-u", "root", "--system"], &["-u", "root", "--system"]),
+            (&["~", "-d", "Ubuntu"], &["-d", "Ubuntu"]),
+            (&["--cd"], &[]),
+            // What the command after the options takes is not wsl's.
+            (&["~", "-e", "ls", "~"], &["-e", "ls", "~"]),
+            (&["-d", "~", "--", "x", "--cd", "y"], &["-d", "~", "--", "x", "--cd", "y"]),
+        ] {
+            assert_eq!(start(ShellKind::Wsl, args), strings(want), "{args:?}");
+        }
+        assert_eq!(start(ShellKind::Other, &["~", "--cd", "x"]), strings(&["~", "--cd", "x"]));
+    }
+
     /// The ConPTY of the live tests: the inbox one, or with
     /// `BRIZNA_LIVE_CONPTY=bundled` Windows Terminal's, whose files are
     /// first copied next to the test binary from the nearest folder above it
@@ -415,18 +466,24 @@ mod tests {
 
     impl Live {
         fn spawn(program: &str, args: &[&str]) -> Self {
-            Self::spawn_edited(program, args, |_| {})
+            Self::spawn_edited(program, args, None, |_| {})
         }
 
-        /// Like `spawn`, with `edit` applied to the injected args.
-        fn spawn_edited(program: &str, args: &[&str], edit: impl FnOnce(&mut Vec<String>)) -> Self {
+        /// Like `spawn`, in `start` if given and with `edit` applied to the
+        /// injected args.
+        fn spawn_edited(
+            program: &str,
+            args: &[&str],
+            start: Option<&StartDir>,
+            edit: impl FnOnce(&mut Vec<String>),
+        ) -> Self {
             use std::io::Read;
             let stem = Path::new(program).file_stem().unwrap().to_string_lossy().into_owned();
             let mut l = launch(
                 ShellKind::of(&stem),
                 &strings(args),
                 true,
-                None,
+                start,
                 std::env::var_os("USERPROFILE").map(PathBuf::from),
             );
             assert!(l.injected);
@@ -724,6 +781,46 @@ mod tests {
         }
     }
 
+    /// `--cwd` on a real shell: a drive's root, and a name with spaces and
+    /// accents. `cwd` is how the shell writes the folder.
+    fn live_chosen(program: &str, args: &[&str], cwd: impl Fn(&Path) -> String + Sync) {
+        let stem = Path::new(program).file_stem().unwrap().to_string_lossy();
+        let named = std::env::temp_dir().join(format!("brizna año nuevo {stem} {}", std::process::id()));
+        std::fs::create_dir_all(&named).unwrap();
+        let check = |dir: &Path| {
+            let start = StartDir::Chosen(dir.into());
+            let mut s = Live::spawn_edited(program, args, Some(&start), |_| {});
+            // The user's profile loads first, however long it takes.
+            s.wait = std::time::Duration::from_secs(150);
+            s.prompt();
+            assert_eq!(s.term.cwd().map(|c| c.path().to_string()), Some(cwd(dir)));
+        };
+        // Together: a slow profile is waited for once.
+        std::thread::scope(|s| {
+            for dir in [Path::new("C:\\"), &named] {
+                let check = &check;
+                s.spawn(move || check(dir));
+            }
+        });
+        let _ = std::fs::remove_dir(&named);
+    }
+
+    #[test]
+    #[ignore = "starts pwsh"]
+    fn live_pwsh_chosen_directory() {
+        live_chosen("pwsh.exe", &["-NoLogo"], |dir| dir.to_string_lossy().into_owned());
+    }
+
+    /// Over the config's own `--cd`.
+    #[test]
+    #[ignore = "starts WSL"]
+    fn live_wsl_chosen_directory() {
+        live_chosen("wsl.exe", &["--cd", "~"], |dir| {
+            let unix = dropped_path(dir, ShellKind::Wsl);
+            unix.trim_matches([' ', '\'']).trim_end_matches('/').to_string()
+        });
+    }
+
     #[test]
     #[ignore = "starts WSL"]
     fn live_wsl_bash() {
@@ -738,7 +835,7 @@ mod tests {
     #[test]
     #[ignore = "starts WSL with zsh"]
     fn live_wsl_zsh() {
-        let mut s = Live::spawn_edited("wsl.exe", &[], |args| {
+        let mut s = Live::spawn_edited("wsl.exe", &[], None, |args| {
             let last = args.last_mut().unwrap();
             assert_eq!(last, "exec sh \"$BRIZNA_SHELL_DIR/brizna.sh\"");
             *last = "exec env SHELL=\"$(command -v zsh)\" sh \"$BRIZNA_SHELL_DIR/brizna.sh\"".into();

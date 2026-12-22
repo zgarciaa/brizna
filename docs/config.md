@@ -37,6 +37,14 @@ not show. To read them, start brizna from PowerShell with:
 Start-Process .\brizna.exe -RedirectStandardError brizna.log
 ```
 
+## Starting in a folder
+
+`brizna.exe --cwd <folder>` starts the first pane in that folder, over `cwd` in
+[`[shell]`](#shell) and over a `--cd` or `~` in the `args` of `wsl.exe`. It is
+the only argument brizna takes. *Open brizna here*, which the installer can add
+to Explorer, uses it. A folder that does not exist is skipped, with a message
+on standard error.
+
 ## Portable mode
 
 An empty file named `portable` (no extension) next to `brizna.exe` keeps
