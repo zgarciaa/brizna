@@ -68,7 +68,7 @@ dependencies = [
 
 [[package]]
 name = "brizna-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "brizna-config",
  "brizna-pty",
@@ -83,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "brizna-config"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "toml",
@@ -91,14 +91,14 @@ dependencies = [
 
 [[package]]
 name = "brizna-pty"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "brizna-render"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "brizna-trace",
  "etagere",
@@ -110,7 +110,7 @@ dependencies = [
 
 [[package]]
 name = "brizna-term"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "brizna-trace",
  "unicode-width",
@@ -119,11 +119,11 @@ dependencies = [
 
 [[package]]
 name = "brizna-theme"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "brizna-trace"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tracy-client",
 ]
@@ -1730,7 +1730,7 @@ checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "brizna-term",
  "brizna-theme",
