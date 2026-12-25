@@ -235,19 +235,20 @@ Design, per-milestone measurements and the gate round:
 | 0 allocations per frame | color emoji on screen, the 100 MB flood — **PASS** |
 | Tracy | frames and spans in the `profile` build, nothing in the release binary — **PASS** |
 | Live shells, vttest, keybindings, rendering at 100, 125 and 150 % | **PASS**, known failures as before |
-| The zip, portable | writes nothing outside its folder — **PASS**; a second Windows user by hand |
+| The zip, portable | writes nothing outside its folder — **PASS**; on a standard account too ([Phase 5](phase-5/m06-gate.md#results)) |
 
-### Phase 5 — the gate round done (2026-12-25), 0.2.0 not out yet
+### Phase 5 — the gate round done (2026-12-25), 0.2.0 is a draft
 
 Design, per-milestone measurements and the gate round:
 [phase-5/](phase-5/README.md) ([milestone 6](phase-5/m06-gate.md)).
 
 | Criterion | Result |
 |---|---|
-| Install, update, uninstall and install again, with the wizard | the settings, the history and the folder stay — **PASS** without elevation on the owner's account; a second, standard account **not run** |
+| Install, update, uninstall and install again, with the wizard | the settings, the history and the folder stay — **PASS** without elevation on the owner's account; on a standard account in CI, silent, **PASS** |
 | An open brizna | never closed, and what runs in it goes on; silent, the installer and the uninstaller stop — **PASS** |
 | Someone who does not use a terminal | **not run** |
-| The file to be published, installed, updated and uninstalled in CI | **PASS** in a dry run; the `draft` job starts with the tag |
+| The file to be published, installed, updated and uninstalled in CI | **PASS**, in a dry run and on the draft's own file |
+| The winget manifest: install, list, upgrade with brizna open and closed, uninstall | **PASS** on a hosted runner; not sent, it needs 0.2.0 published ([milestone 7](phase-5/m07-winget.md)) |
 | *Open brizna here*, with real clicks | a folder, its background, a drive's root — **PASS** |
 | Idle, the installed copy | **9.6 MB** private — < 35 MB **PASS** |
 | First frame, the installed copy | **108 ms** (median), 114 ms at most in 20 launches; 0.1.0 alternated with it, 106 ms — < 150 ms **PASS** |

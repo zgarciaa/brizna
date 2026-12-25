@@ -54,11 +54,12 @@ CI. Here, the same script was compiled around the dry run's files with another
 | Criterion | Result |
 |---|---|
 | On a second, standard account | **Not run**: creating one takes an administrator. In its place, the same life on the owner's account without elevation, in an empty profile (`APPDATA` and `LOCALAPPDATA` in a folder of its own): 0.1.0's files installed with the wizard, a command and a setting, update, uninstall keeping the data, install again, uninstall deleting them. **Pass**, and nothing asked for an administrator |
+| The same on a standard account, later that day | **Pass**, on a hosted runner ([installer](https://github.com/zgarciaa/brizna/actions/runs/51746868657), [zip](https://github.com/zgarciaa/brizna/actions/runs/51746411180)) with the draft's files: an account that is not an administrator and cannot write to Program Files. Every step of `installer-check --published`, silent but for the uninstaller's questions, and the zip in portable mode, typing a command. The wizard was not tried there |
 | Someone who does not use a terminal | **Not run** |
 | An update keeps the settings, the history and the folder | **Pass**: in a folder that is not the default one, `config.toml` and `history` are the same, and the arrow up brings the old command. `window.toml` too, byte for byte, in `installer-check` |
 | An open brizna, with a command counting in it | **Pass**. Installer and uninstaller ask; *Try again* asks again while it is open and goes on once it is closed; *Cancel* changes nothing. Silent, they end with 7 and 1. No file changed and the command went on counting each time. A portable copy in use blocked nothing, and neither did the owner's brizna |
 | Uninstalling never deletes what is not brizna's; silent, it keeps the data | **Pass** (`installer-check`) |
-| CI checked the very file of the draft | **Pass** in the dry run: `build` and `installer`, with tokens that only read. **Not run**: the `draft` job, which only a tag starts |
+| CI checked the very file of the draft | **Pass** in the dry run: `build` and `installer`, with tokens that only read. The `draft` job ran with the tag `v0.2.0` ([run](https://github.com/zgarciaa/brizna/actions/runs/51743015666)): the draft's setup file has the hash that `installer` tested |
 | The zip is as before | **Pass**: `dist --check` on the dry run's `brizna.exe` |
 | *Open brizna here* | **Pass** with real clicks through *Show more options*: a folder with spaces, accents and `&`, its background, `C:\` and its background; the shell starts in each. The network and WSL folders are [milestone 5](m05-open-here.md#results)'s |
 | SmartScreen, on the published file marked as downloaded | It warns as the README says. *Run anyway* was not pressed, for the reason above |
@@ -127,8 +128,7 @@ milestone 2 explains.
 
 ### Left for the owner
 
-1. The two items not run: a second standard account (the installer, and the zip
-   in portable mode), and someone who does not use a terminal. Or the decision
-   to publish without them.
-2. The tag `v0.2.0`, with the date in `CHANGELOG.md` if it is another day, and
-   the draft: it is the first run of that job.
+1. The item not run: someone who does not use a terminal. Or the decision to
+   publish without it.
+2. The draft of 0.2.0, made on 2026-12-25 from the tag: review it and publish
+   it.

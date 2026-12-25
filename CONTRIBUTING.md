@@ -106,9 +106,31 @@ The maintainer cuts them from `main`:
    It stops if the commit is not on `main` or has not passed `check` and
    `deny`, or if the tag does not match the version or the date is missing.
 4. Review the draft on GitHub, try the zip and the installer, and publish it.
+5. Send the version to [winget](#winget).
 
 The workflow run by hand, or by a pull request that touches the packaging, is
 a dry run: it builds and checks the same files and keeps them as an artifact.
+
+### winget
+
+The manifest of the package `zgarciaa.brizna` is in `installer/winget/`. With
+the release published, because winget needs its public URL:
+
+1. In the three files, set `PackageVersion`; in `InstallerUrl` and
+   `ReleaseNotesUrl`, the new tag; and in `InstallerSha256`, the hash in the
+   release's `-setup.exe.sha256`.
+2. `winget validate --manifest installer\winget`.
+3. Copy them to a fork of
+   [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs), in
+   `manifests/z/zgarciaa/brizna/<version>/`, and open a pull request with that
+   folder alone, *New package: zgarciaa.brizna version 0.2.0* the first time
+   and *Update: zgarciaa.brizna to <version>* later. Say in it that
+   uninstalling keeps the user's settings on purpose.
+
+To try it before, `winget install --manifest installer\winget` needs
+`winget settings --enable LocalManifestFiles` from an administrator, and
+SmartScreen warns, which it should not when winget installs from its own
+source.
 
 ## Profiling
 
