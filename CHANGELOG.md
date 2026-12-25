@@ -5,7 +5,7 @@ is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions
 follow [Semantic Versioning](https://semver.org/): before 1.0, a minor
 version can change the config or a default.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-25
 
 ### Added
 
@@ -80,4 +80,5 @@ then *Run anyway*.
   not have them.
 - Searches are literal: no regular expressions.
 
+[0.2.0]: https://github.com/zgarciaa/brizna/releases/tag/v0.2.0
 [0.1.0]: https://github.com/zgarciaa/brizna/releases/tag/v0.1.0
