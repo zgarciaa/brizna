@@ -88,7 +88,7 @@ tests, and what is checked and what is assumed.
 | 3 | [Installer](m03-installer.md) | — | Done 2026-12-22 |
 | 4 | [Installer check and release](m04-installer-check.md) | 3 | Done 2026-12-22 |
 | 5 | [Open brizna here](m05-open-here.md) (can be put off) | 3, 4 | Done 2026-12-22 |
-| 6 | [Gate round and 0.2.0](m06-gate.md) | 2, 3, 4, and 5 if it is in | Proposed |
+| 6 | [Gate round and 0.2.0](m06-gate.md) | 2, 3, 4, and 5 if it is in | Round done 2026-12-25; [two items and the release](m06-gate.md#left-for-the-owner) are the owner's |
 | 7 | [winget](m07-winget.md) | 6, with 0.2.0 published | Proposed |
 | 8 | [Code signing](m08-signing.md) | 6, and an answer from outside | Proposed |
 

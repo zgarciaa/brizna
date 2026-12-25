@@ -1,6 +1,7 @@
 # Phase 5, milestone 6 — Gate round and 0.2.0
 
-[Phase 5](README.md) · Proposed 2026-12-21
+[Phase 5](README.md) · Proposed 2026-12-21 · Round done 2026-12-25, except
+[what is left for the owner](#left-for-the-owner)
 
 ## Goal
 
@@ -35,3 +36,99 @@ reviews the draft, tries its installer and publishes it, as in
 
 The round is the test. A fix made during it repeats the items it touches, and
 the table says which build each number is from.
+
+## Results
+
+2026-12-25: Windows 11 build 26300, Intel UHD (low-power adapter), 1920×1080 at
+125 %, plugged in, pwsh 7, Ubuntu on WSL 2, the bundled ConPTY
+1.25.261109001. `brizna.exe` is the one of the
+[dry run](https://github.com/zgarciaa/brizna/actions/runs/51730047288)
+(SHA-256 `ab47db68…`), unless a row says otherwise.
+
+**How the installer was tried here.** This machine has a brizna put by hand, in
+the default folder and in the Start menu, and it was open: the setup file to be
+published would have replaced its shortcut. So that file was installed only in
+CI. Here, the same script was compiled around the dry run's files with another
+`AppId` and name, and the wizard was driven with the real mouse and keyboard.
+
+| Criterion | Result |
+|---|---|
+| On a second, standard account | **Not run**: creating one takes an administrator. In its place, the same life on the owner's account without elevation, in an empty profile (`APPDATA` and `LOCALAPPDATA` in a folder of its own): 0.1.0's files installed with the wizard, a command and a setting, update, uninstall keeping the data, install again, uninstall deleting them. **Pass**, and nothing asked for an administrator |
+| Someone who does not use a terminal | **Not run** |
+| An update keeps the settings, the history and the folder | **Pass**: in a folder that is not the default one, `config.toml` and `history` are the same, and the arrow up brings the old command. `window.toml` too, byte for byte, in `installer-check` |
+| An open brizna, with a command counting in it | **Pass**. Installer and uninstaller ask; *Try again* asks again while it is open and goes on once it is closed; *Cancel* changes nothing. Silent, they end with 7 and 1. No file changed and the command went on counting each time. A portable copy in use blocked nothing, and neither did the owner's brizna |
+| Uninstalling never deletes what is not brizna's; silent, it keeps the data | **Pass** (`installer-check`) |
+| CI checked the very file of the draft | **Pass** in the dry run: `build` and `installer`, with tokens that only read. **Not run**: the `draft` job, which only a tag starts |
+| The zip is as before | **Pass**: `dist --check` on the dry run's `brizna.exe` |
+| *Open brizna here* | **Pass** with real clicks through *Show more options*: a folder with spaces, accents and `&`, its background, `C:\` and its background; the shell starts in each. The network and WSL folders are [milestone 5](m05-open-here.md#results)'s |
+| SmartScreen, on the published file marked as downloaded | It warns as the README says. *Run anyway* was not pressed, for the reason above |
+| The wizard and the uninstaller at 100 and 150 %, light and dark | **Pass**: 24 captures, nothing cut |
+| Every `mem-bench` scenario, both ConPTYs | **Pass** (table below), `minimized` after a rerun |
+| Idle, the installed copy | **Pass**: **9.6 MB**, as from the zip |
+| First frame, the installed copy | **Pass**: 20 of 20 under 150 ms, median **108 ms**, 2 ms over 0.1.0's (below) |
+| Shell integration live tests | **Pass**: the seven of `brizna-app` with each ConPTY, the two of `brizna-pty` |
+| Tests, clippy with all features, `cargo fmt --check`, `cargo deny check` | **Pass**: 475 tests |
+
+### Startup
+
+First frames in ms, bundled ConPTY. The machine was at most 7 % busy in the
+first two rows, which are one round, alternated:
+
+| Round | Median | Maximum | Over 150 ms |
+|---|---|---|---|
+| The installed copy | **108** | **114** | **0 of 20** |
+| 0.1.0's zip | 106 | 112 | 0 of 20 |
+| The zip's, launches 30 s apart | 98 | 106 | 0 of 10 |
+
+The last row settles what [milestone 2](m02-startup.md#results) left open: a GPU
+driver that has gone idle does not make brizna slower.
+
+The launch before the first round, which is in no count, took 165 ms: new files, as
+milestone 2 explains.
+
+### Memory and speed
+
+| Scenario | Inbox | Bundled |
+|---|---|---|
+| Idle | 9.6 MB | 9.6 MB |
+| `scrollback` | +9.8 MB, 0.6 MB above idle after `clear` | +9.2 MB, 0.3 MB |
+| `tabs` | 0.26 MB per tab, 0.21 MB per pane | 0.29 / 0.22 MB |
+| `windows` | 0.38 MB per window, 18.4 MB of GPU memory | 0.49 MB, 18.5 MB |
+| `minimized` | 19.5 MB of GPU memory freed, restore 2 ms | the same |
+| `fallback` | +0.70 MB | +0.83 MB |
+| `blocks` | 52.7 B per block, the leak check +42.6 B | 52.7 B, +56.5 B |
+| `search` | 55 / 46 ms, the longest frame 0.6 ms | 52 / 47 ms, 0.6 ms |
+| `links` | +10.9 MB | +10.4 MB |
+| `history` | 2.1 ms to load, +0.41 MB, a suggestion in 76–79 µs | 2.2 ms, +0.55 MB, 54–74 µs |
+| `throughput` | 9.8 MiB/s, the longest frame 2.2 ms | 49.5 MiB/s, 2.4 ms |
+| `latency`, the editor | p99 8.1 ms | p99 8.2 ms |
+| `emoji` | +0.57 MB | +0.73 MB |
+
+- `minimized` with the bundled ConPTY failed *private while cloaked not above
+  visible* once, by less than the 0.1 MB the table shows, then passed three
+  times in a row. Its twin did the same in the
+  [Phase 4 gate](../phase-4/m10-gate.md#results): the check has no slack.
+- `throughput` with the bundled ConPTY was 18.6 MiB/s in the Phase 4 gate.
+  Nothing in this phase touches that path, and why it is faster now was not
+  looked into.
+
+### Found
+
+- **`dist --no-build` packed an old exe under the new version's name**, right
+  after the version changed. It now fails. The release workflow always builds,
+  so it was never exposed to this.
+- With Windows in light mode the uninstaller's questions are Windows' own
+  dialogs, with its buttons in the language of Windows. `installer-check`
+  presses *Yes* by its text, so on a machine in light mode and in another
+  language it would wait and fail. CI is in English. Not changed.
+- In the light theme, the arguments of a command already run in pwsh are
+  almost unreadable: PSReadLine paints them white. It was so in 0.1.0
+  ([Phase 2, milestone 4](../phase-2/m04-themes.md)). Not changed.
+
+### Left for the owner
+
+1. The two items not run: a second standard account (the installer, and the zip
+   in portable mode), and someone who does not use a terminal. Or the decision
+   to publish without them.
+2. The tag `v0.2.0`, with the date in `CHANGELOG.md` if it is another day, and
+   the draft: it is the first run of that job.

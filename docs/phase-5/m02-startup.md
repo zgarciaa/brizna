@@ -108,13 +108,14 @@ of slow launches were found, both with evidence:
 
 The bundled ConPTY alone, once its files have run, costs about 2 ms: cleared.
 
-**Not answered: launches 30 s apart.** Three rounds were tried (8, 5 and 8
+**Not answered then: launches 30 s apart** (answered at the
+[gate](m06-gate.md#startup): 98 ms, 106 at most, on a quiet machine). Three rounds were tried (8, 5 and 8
 launches), and in all three other work, Rust builds in the one where the
 processes were logged, kept the machine 18-92 % busy. They gave medians of
 279, 264 and 200 ms with 19 of 21 launches over the budget, and most of the
 extra time in the device. The load is enough to explain slow launches, but the
-rounds do not tell it from the driver going idle, so this suspect stays open.
-To settle it, on a machine with nothing else running:
+rounds do not tell it from the driver going idle, so this suspect stayed open.
+What settles it, on a machine with nothing else running:
 `cargo xtask mem-bench --scenario startup --conpty bundled --pause 30`.
 
 No fix in brizna comes out of this. The gate should run its round on a quiet machine

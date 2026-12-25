@@ -11,7 +11,7 @@ and each tab's shell are reported separately (every Windows terminal needs them)
 
 | Scenario | Target | Reference |
 |---|---|---|
-| 1 window, 1 tab, idle | **< 35 MB** | measured 9.3–9.5 MB, with the bundled ConPTY too (Phase 4); Windows Terminal: ~60–90 MB |
+| 1 window, 1 tab, idle | **< 35 MB** | measured 9.6 MB, with the bundled ConPTY and installed too (Phase 5); Windows Terminal: ~60–90 MB |
 | Each extra tab (empty scrollback) | **< 3 MB** | measured 0.25–0.28 MB (Phase 2) |
 | Each extra split pane | **< 3 MB** | measured 0.20–0.21 MB (Phase 2) |
 | Each extra window | **< 8 MB** | measured 0.35–0.37 MB private (+18.4 MB of GPU memory, outside Private Bytes) |
@@ -112,14 +112,14 @@ and each tab's shell are reported separately (every Windows terminal needs them)
   at idle; key-to-pixel ≤ 1 frame; a `cat` of 100 MB never freezes the
   UI; no profiling code in the release binary.* Design and results:
   [phase-4/](phase-4/README.md).
-- **Phase 5 — Installing on Windows** (proposed 2026-12-21, for 0.2.0): a
+- **Phase 5 — Installing on Windows** (for 0.2.0): a
   per-user installer that needs no administrator (Inno Setup), next to the
   zip, which stays as the portable version; the same file tested in CI and
   published; an optional *Open brizna here* in Explorer; a winget package
   after the release; code signing if SignPath accepts it. *Gate: an update
   keeps the settings, the history and the folder; an open brizna is never
   closed without its user; uninstalling keeps the data unless told
-  otherwise; idle still < 35 MB and first frame < 150 ms.* Design:
+  otherwise; idle still < 35 MB and first frame < 150 ms.* Design and results:
   [phase-5/](phase-5/README.md).
 
 ## Performance
@@ -237,6 +237,22 @@ Design, per-milestone measurements and the gate round:
 | Live shells, vttest, keybindings, rendering at 100, 125 and 150 % | **PASS**, known failures as before |
 | The zip, portable | writes nothing outside its folder — **PASS**; a second Windows user by hand |
 
+### Phase 5 — the gate round done (2026-12-25), 0.2.0 not out yet
+
+Design, per-milestone measurements and the gate round:
+[phase-5/](phase-5/README.md) ([milestone 6](phase-5/m06-gate.md)).
+
+| Criterion | Result |
+|---|---|
+| Install, update, uninstall and install again, with the wizard | the settings, the history and the folder stay — **PASS** without elevation on the owner's account; a second, standard account **not run** |
+| An open brizna | never closed, and what runs in it goes on; silent, the installer and the uninstaller stop — **PASS** |
+| Someone who does not use a terminal | **not run** |
+| The file to be published, installed, updated and uninstalled in CI | **PASS** in a dry run; the `draft` job starts with the tag |
+| *Open brizna here*, with real clicks | a folder, its background, a drive's root — **PASS** |
+| Idle, the installed copy | **9.6 MB** private — < 35 MB **PASS** |
+| First frame, the installed copy | **108 ms** (median), 114 ms at most in 20 launches; 0.1.0 alternated with it, 106 ms — < 150 ms **PASS** |
+| Every earlier scenario, both ConPTYs | within their budgets — **PASS** |
+
 ### Known risks
 
 - **100k-line scrollback budget (< 15 MB).** That is ~150 B per line, i.e.
@@ -256,5 +272,6 @@ Design, per-milestone measurements and the gate round:
   the integrated GPU ([milestone 14](phase-3/m14-gate.md#results)).
   *Measured (2026-12-22):* 0.1.0 opens in 108 ms (median), 128 ms at most in 20
   launches on a quiet machine; a busy machine and the first run of new files
-  make it slower, and launches spaced apart are still to be measured
-  ([Phase 5, milestone 2](phase-5/m02-startup.md#results)).
+  make it slower
+  ([Phase 5, milestone 2](phase-5/m02-startup.md#results)). Launches 30 s apart
+  do not: 98 ms (median), 106 ms at most ([milestone 6](phase-5/m06-gate.md#startup)).
