@@ -1,6 +1,6 @@
 # brizna
 
-A light, fast terminal for Windows, written in Rust. It sits idle at 9.5 MB
+A light, fast terminal for Windows, written in Rust. It sits idle at 9.6 MB
 of memory, with tabs, splits, command cards and its own input editor.
 
 <picture>
@@ -27,12 +27,12 @@ It counts the private memory of `brizna.exe`; your shell and its console host
 
 | | Budget | Measured |
 |---|---|---|
-| One window, one tab, idle | < 35 MB | 9.5 MB |
+| One window, one tab, idle | < 35 MB | 9.6 MB |
 | Each extra tab | < 3 MB | 0.26–0.29 MB |
-| Each extra window | < 8 MB | 0.37–0.45 MB, plus 18.5 MB of GPU memory |
-| 100,000 lines of scrollback | < 15 MB | 9.4 MB |
+| Each extra window | < 8 MB | 0.38–0.49 MB, plus 18.5 MB of GPU memory |
+| 100,000 lines of scrollback | < 15 MB | 9.2–9.8 MB |
 | Start to first frame | < 150 ms | 108 ms (median) |
-| From a key to the frame that shows it | next frame | 8.1 ms (99th percentile) |
+| From a key to the frame that shows it | next frame | 8.2 ms (99th percentile) |
 
 ## Install
 
@@ -106,7 +106,7 @@ cargo xtask dist          # the release zip and installer, in target\dist
 
 What each release brings is in the [changelog](CHANGELOG.md); the plan, the
 design and every measurement, in the [roadmap](docs/ROADMAP.md). Phases 0 to
-4 are done; 0.1.0 is the first release.
+4 are done; phase 5, installing on Windows, starts with 0.2.0.
 
 ## Contributing
 
