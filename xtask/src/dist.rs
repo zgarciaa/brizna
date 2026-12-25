@@ -78,6 +78,11 @@ pub fn dist(args: &[String]) -> Result<bool, String> {
     if !exe.is_file() {
         return Err(format!("{} is missing: run `cargo xtask dist` without --no-build", exe.display()));
     }
+    // `--no-build` after a version bump: an old exe under the new name.
+    let built = file_version(&exe)?;
+    if built != VERSION {
+        return Err(format!("{} is {built}, not {VERSION}: run `cargo xtask dist` without --no-build", exe.display()));
+    }
     let (conpty_dir, _) = conpty::ensure(&root)?;
 
     let name = format!("brizna-{VERSION}");
@@ -123,7 +128,7 @@ pub fn dist(args: &[String]) -> Result<bool, String> {
 
     let size = |p: &Path| std::fs::metadata(p).map(|m| m.len() as f64 / (1024.0 * 1024.0)).unwrap_or(0.0);
     println!("dist: {name}");
-    println!("  brizna.exe   {:.2} MB, version {}", size(&stage.join("brizna.exe")), file_version(&exe)?);
+    println!("  brizna.exe   {:.2} MB, version {built}", size(&stage.join("brizna.exe")));
     println!("  staged       {}", stage.display());
     println!("  zip          {} ({:.2} MB)", zip.display(), size(&zip));
     println!("  sha256       {hash}");
