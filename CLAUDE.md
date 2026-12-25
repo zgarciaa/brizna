@@ -37,7 +37,7 @@ milestones it cites, not the whole phase.
 | `crates/config` | `brizna-config` | TOML config at `%APPDATA%\brizna\config.toml`; `data_path`, where everything brizna writes goes (portable mode: `data\` beside the exe) |
 | `crates/trace` | `brizna-trace` | Tracy macros (`span!`, `frame_mark!`, `plot!`), nothing without the `profile` feature; the only crate that names `tracy-client` |
 | `xtask` | `xtask` | `mem-bench` and other dev tasks |
-| `installer` | | `brizna.iss`, the per-user installer (Inno Setup); its list of data files is compared with brizna's by tests |
+| `installer` | | `brizna.iss`, the per-user installer (Inno Setup); its list of data files is compared with brizna's by tests; `winget/`, the manifest of the winget package |
 | `assets/fonts` | | embedded Hack TTFs (MIT/Bitstream, see `LICENSE-Hack.md`) |
 | `assets/shell` | | shell integration scripts (pwsh, bash, zsh, the WSL wrapper), embedded; LF line ends |
 

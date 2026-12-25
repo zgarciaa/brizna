@@ -1,6 +1,7 @@
 # Phase 5, milestone 7 — winget
 
-[Phase 5](README.md) · Proposed 2026-12-21
+[Phase 5](README.md) · Proposed 2026-12-21 · Manifest written and tried
+2026-12-25; sending it [waits for 0.2.0](#left-for-the-owner)
 
 ## Goal
 
@@ -38,12 +39,57 @@ published, because the manifest needs the final URL and its SHA-256.
 - Later versions: a step after publishing a release, by hand. Automating it
   needs a token that can write to a fork; not worth it at this pace.
 
+- The files are in [`installer/winget/`](../../installer/winget/), so the next
+  version starts from them.
+
 ## Tests
 
 - `winget validate --manifest <folder>`.
 - On the second account, after the merge: install, `winget list`, upgrade with
   brizna open and closed, uninstall. The upgrade needs a later version, so its
   result may have to wait for one.
+
+## Results
+
+2026-12-25, with the setup file of the draft release (SHA-256 `2ddc9eab…`).
+`winget validate` passes with winget 1.30. The rest ran on a hosted runner
+([run](https://github.com/zgarciaa/brizna/actions/runs/51746632785)), with
+winget 1.11 and a copy of the manifest that downloads from the runner itself,
+because a draft has no public URL. The older version is the same staging built
+as 0.1.99.
+
+| | Result |
+|---|---|
+| `winget install` of 0.1.99, then `winget list` | **Pass**: listed with its version |
+| `winget upgrade` with brizna open | **Pass**: refused (`0x8A150111`), *Files modified by the installer are currently in use by a different application*. brizna stays open and on 0.1.99 |
+| `winget upgrade` with it closed | **Pass**: 0.2.0, and `config.toml` is the same |
+| `winget uninstall`, by manifest and by `ProductCode` | **Pass**: the program is gone, the settings stay |
+| `winget install --silent` | **Pass** |
+
+- **SmartScreen stops a local manifest.** The first try waited for its dialog
+  until it was cancelled. For a manifest that does not come from a trusted
+  source, winget leaves the file marked as downloaded from the internet; from
+  its own source it marks it as trusted
+  ([its code](https://github.com/microsoft/winget-cli/blob/master/src/AppInstallerCLICore/Workflows/DownloadFlow.cpp)).
+  The runs of the table have the runner's address as a trusted site, for that
+  same mark. So `winget install zgarciaa.brizna` should not show the warning,
+  which is not seen yet, and `winget install --manifest` does.
+- winget 1.11 warns that the `$schema` line of the three files does not match
+  its pattern; 1.30 does not. Packages already in the repository have the same
+  line.
+- Code 7 is also the one for a folder that Setup refuses, so winget says *in
+  use* there too. Only `--location` can lead to it.
+
+### Left for the owner
+
+1. Publish the 0.2.0 draft. Its installer's URL and SHA-256 are already in the
+   manifest: if the file changes, so must they.
+2. Send the pull request to `microsoft/winget-pkgs`, with the steps in
+   [CONTRIBUTING.md](../../CONTRIBUTING.md#winget), and accept Microsoft's
+   contributor agreement there.
+3. Once it is merged: install, list and uninstall from winget on a real
+   machine, and add winget to the README's *Install*, with the note about
+   `winget upgrade` typed inside brizna.
 
 ## Checked and assumed
 
