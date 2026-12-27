@@ -6,8 +6,9 @@
 
 Ctrl and the wheel, or the keyboard, make the text of a window larger or
 smaller. Done when: going from 6 to 72 and back leaves the text and a full
-scrollback as they were; vim refits at each size; and the memory is within 1 MB
-of before.
+scrollback as they were; vim refits at each size; and the memory is within
+1.5 MB of before (proposed as 1 MB; the owner raised it on 2026-12-27, after
+measuring at 125 %).
 
 ## Design
 
@@ -87,7 +88,7 @@ still its own, and it gets its set when it changes size with one free.
   its size; with live glyphs only, it grows as today.
 - Unit (`brizna-app`): steps and limits, the notches of a frame, a saved size.
 - `mem-bench --scenario text-size`, new: a full 10,000-line scrollback, from 6 to
-  72 and back; memory, the size of the atlas, the longest frame, the number of
+  72 and back, and the same with four more tabs as full; memory, the size of the atlas, the longest frame, the number of
   resizes against frames.
 - `alloc-count`: 0 allocations per frame once the size settles.
 - By hand: vim, `less` and Claude Code while the size changes; a touchpad; two
@@ -104,31 +105,35 @@ still its own, and it gets its set when it changes size with one free.
 
 ## Results
 
-Measured 2026-12-27 on the release build, at 125 %, with the machine idle.
+Measured 2026-12-27 on the release build, with the machine idle, at 125 % where no
+other scale is given.
 
 | Check | Result |
 |---|---|
 | Unit tests | **Pass**: a full scrollback there and back with its blocks, output in between, the cap; the stale atlas; steps, limits and notches |
 | Text and scrollback, 17 to 6 to 72 to 17 | every row there: 10,031 of 10,000 (24,490 at 72) |
-| Memory after it, full 10,000-line scrollback | **Over**: +1.24 to +1.38 MB in three runs, against 1 MB |
-| Glyph atlas | 256 KiB before and at the end |
-| Longest frame | 8.2 ms (budget 16), of which the refit is 1.8 ms at most |
+| Memory after it, full 10,000-line scrollback | 100 % and 125 %: **pass**, +1.19 to +1.39 MB (budget 1.5). 150 %: **over**, +2.19 to +2.38 MB |
+| Glyph atlas | 256 KiB throughout at 100 and 125 %; at 150 %, 72 px needs 1 MiB, and it stays until no window is visible |
+| Longest frame | 8.5 ms (budget 16), of which the refit is 1.9 ms at most |
+| The same with five full tabs | 9.6 to 13.5 ms, at the three scales; the refit is 5.9 ms, 8.7 at most |
 | Bursts of 11, 66 and 30 notches | one change each |
 | Bundled ConPTY | the same figures |
 | Allocations | once settled, 0 in 292 of 296 frames with output; before any change, in 293 of 295 |
 | First frame, 20 launches against 0.2.1 | median 102.5 ms against 104 ms |
-| 100 and 150 % | not run: left for the [gate](m08-gate.md) |
 | By hand | **pending** |
 
 - **The memory.** It is not a leak: the first pass leaves it and more passes add
-  nothing. Bursts leave under 0.1 MB; going size by size leaves the rest. brizna's
+  nothing, at 125 and at 150 %. Bursts leave under 0.1 MB; going size by size leaves the rest. brizna's
   own live allocations account for under 0.2 MB of it. Minimizing gave back about
   0.5 MB in one run and 0.4 MB in another, so part is the graphics driver's.
+- **At 150 %** part of the rest is the atlas, 0.75 MB. Shrinking it on the way back
+  was tried and dropped: at every size it made it worse (+3.3 MB, the driver holds on
+  to old textures), and once per trip it gave +1.9 to +2.7 MB, no clear gain.
 - What grew with the 6 px grid and stayed (+2.1 MB at first) now shrinks: the
   instance buffer when a font set goes, and the cells of the panes and of the
   screens when more than half is spare.
-- **Hidden tabs refit with the visible one.** The bench has one full pane, at 1.2 ms
-  a refit. Several full panes add up, and that sum was not measured.
+- **Hidden tabs refit with the visible one**, about 1.2 ms for each full pane. Five
+  fit in a frame; many more would not, and then the change takes longer than one.
 - Back at the configured size, up to a screen of rows may stay past
   `scrollback.lines` until the next row is pushed: they are the ones the shorter
   screen gave up.
