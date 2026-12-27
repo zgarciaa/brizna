@@ -677,6 +677,9 @@ pub struct Scrollback {
     rows: usize,
     /// Row cap (`scrollback.lines` in the config).
     max: usize,
+    /// Rows kept past `max`: those a larger text size added to the same
+    /// text (see `settle_cap`).
+    extra: usize,
     /// Width rows are laid out at.
     cols: usize,
     /// Rows kept hot (`HOT_ROWS`, lowered by tests).
@@ -702,6 +705,7 @@ impl Scrollback {
             cache_mru: 0,
             rows: 0,
             max,
+            extra: 0,
             cols: cols.max(1),
             hot_rows: HOT_ROWS,
             compress_pending: false,
@@ -832,8 +836,8 @@ impl Scrollback {
         p.rows += added;
         self.rows += added;
 
-        let evicted = self.rows > self.max;
-        self.evict_to_max();
+        let evicted = self.rows > self.cap();
+        self.evict_to_cap();
         if self.compress_pending {
             self.compress_old();
             brizna_trace::plot!("scrollback hot pages", self.page_counts().0 - self.page_counts().1);
@@ -876,9 +880,33 @@ impl Scrollback {
         }
     }
 
-    fn evict_to_max(&mut self) {
-        while self.rows > self.max {
-            let excess = self.rows - self.max;
+    /// The rows kept now.
+    fn cap(&self) -> usize {
+        self.max.saturating_add(self.extra)
+    }
+
+    /// Lifts the cap for a refit that must not lose rows; `settle_cap` puts
+    /// one back.
+    pub(crate) fn lift_cap(&mut self) {
+        self.extra = usize::MAX;
+    }
+
+    /// The cap after a change of the text size: with larger text the same
+    /// lines take more rows, and the cap covers them. At the `configured`
+    /// size it is `max` again, and the rows past it leave with the next one
+    /// pushed; if they are more than `slack`, which is what the screen could
+    /// have given (its rows moved up while it was shorter), there was output
+    /// meanwhile, and they leave now.
+    pub(crate) fn settle_cap(&mut self, configured: bool, slack: usize) {
+        self.extra = if configured { 0 } else { self.rows.saturating_sub(self.max) };
+        if self.rows > self.cap() + slack {
+            self.evict_to_cap();
+        }
+    }
+
+    fn evict_to_cap(&mut self) {
+        while self.rows > self.cap() {
+            let excess = self.rows - self.cap();
             if self.pages.len() > 1 && self.pages[0].rows <= excess {
                 // The whole oldest page goes: no need to thaw it.
                 if let Some(p) = self.pages.pop_front() {
@@ -1079,7 +1107,7 @@ impl Scrollback {
         for x in spots {
             *x = Spot::Scrollback(total.saturating_sub(1), 0);
         }
-        self.evict_to_max();
+        self.evict_to_cap();
         let evicted = total - self.rows;
         if evicted > 0 {
             for x in all.iter_mut() {
@@ -1289,14 +1317,15 @@ impl Scrollback {
         Some(base + j)
     }
 
-    /// Changes the row cap (`scrollback.lines` reloaded). The oldest rows
-    /// past a lower cap are evicted; 0 drops everything.
+    /// Changes the row cap (`scrollback.lines` reloaded; a larger text's
+    /// `extra` stays). The oldest rows past a lower cap are evicted; 0 drops
+    /// everything.
     pub fn set_max(&mut self, max: usize) {
         self.max = max;
         if max == 0 {
             self.clear();
-        } else if self.rows > max {
-            self.evict_to_max();
+        } else if self.rows > self.cap() {
+            self.evict_to_cap();
             self.pages.shrink_to_fit();
         }
     }
@@ -1309,6 +1338,7 @@ impl Scrollback {
         self.cache = Vec::new();
         self.pool = Vec::new();
         self.rows = 0;
+        self.extra = 0;
         self.dedup = Dedup::default();
         self.links = LinkStore::default();
         self.enc_meta = Vec::new();
