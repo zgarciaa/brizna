@@ -130,5 +130,20 @@ milestone 2 explains.
 
 1. The item not run: someone who does not use a terminal. Or the decision to
    publish without it.
-2. The draft of 0.2.0, made on 2026-12-25 from the tag: review it and publish
-   it.
+2. The draft of 0.2.1, made on 2026-12-27 from the tag: review it, publish it
+   and delete the draft of 0.2.0.
+
+### 0.2.1 replaces 0.2.0
+
+Before 0.2.0 was published, a bug turned up: with keys typed before the prompt,
+the shell could run another command than the one on screen
+([phase 3, milestone 7](../phase-3/m07-input-editor.md)). 0.2.1 is 0.2.0 with
+that fix, and 0.2.0 stays unpublished. The round above was not run again. What
+was, for 0.2.1:
+
+| | Result |
+|---|---|
+| Tests, clippy, fmt, `cargo deny` | **Pass** |
+| The draft's setup file, installed, updated and uninstalled in CI | **Pass** ([run](https://github.com/zgarciaa/brizna/actions/runs/52059656313)) |
+| Idle, inbox ConPTY, local release build | **9.3 MB** private: **Pass** |
+| First frame, 20 launches alternated with 0.2.0 | **Over the budget, both**: 191 ms (median) against 198.5 ms, all 40 over 150 ms, with the machine about 25 % busy. No slower than 0.2.0; not repeated on a quiet machine |

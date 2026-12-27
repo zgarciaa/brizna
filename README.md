@@ -106,7 +106,7 @@ cargo xtask dist          # the release zip and installer, in target\dist
 
 What each release brings is in the [changelog](CHANGELOG.md); the plan, the
 design and every measurement, in the [roadmap](docs/ROADMAP.md). Phases 0 to
-4 are done; phase 5, installing on Windows, starts with 0.2.0.
+4 are done; phase 5, installing on Windows, starts with 0.2.1.
 
 ## Contributing
 
