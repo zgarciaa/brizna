@@ -11,10 +11,16 @@ version can change the config or a default.
 
 - Maximize pane (Ctrl+Shift+Z, or the palette): the focused pane fills its tab
   and goes back to its place with the same key. The tab shows a mark meanwhile.
+- Text size: Ctrl and the wheel, or Ctrl++ and Ctrl+-, make the text of a
+  window larger or smaller, and Ctrl+0 resets it. It lasts until the window
+  closes, and larger text loses none of the scrollback.
 
 ### Changed
 
 - Ctrl+Shift+Z no longer redoes in the input editor; Ctrl+Y does, as before.
+- Ctrl and the wheel no longer scroll nor reach a program that reads the mouse,
+  and Ctrl++, Ctrl+- and Ctrl+0 no longer reach the shell. `"ctrl+minus" =
+  "none"` in `[keys]` gives a key back.
 
 ## [0.2.1] - 2026-12-26
 
