@@ -502,6 +502,24 @@ impl Term {
         }
     }
 
+    /// `resize` for a change of the text size, which keeps the text the same:
+    /// a scrollback whose lines wrap into more rows keeps them all, past its
+    /// cap, until the size is the `configured` one again (see
+    /// `Scrollback::settle_cap`). Also when the grid does not change.
+    pub fn resize_text(&mut self, cols: usize, lines: usize, configured: bool) {
+        self.s.scrollback.lift_cap();
+        self.resize(cols, lines);
+        let s = &mut self.s;
+        let before = s.scrollback.len();
+        s.scrollback.settle_cap(configured, s.lines);
+        if s.scrollback.len() != before {
+            s.display_offset = s.display_offset.min(s.max_offset());
+            s.check_selection();
+            s.check_blocks();
+            s.full_damage = true;
+        }
+    }
+
     /// Scrolls the view through the scrollback. `delta > 0` = up.
     pub fn scroll_display(&mut self, delta: isize) {
         if self.s.alt {
@@ -2158,6 +2176,127 @@ mod tests {
         assert_eq!(t.display_offset(), 0);
         t.advance(b"\r\ng");
         assert_eq!(t.scrollback_len(), 0);
+    }
+
+    /// Every row of the scrollback and the screen, trailing blank ones apart.
+    fn whole_text(t: &mut Term) -> Vec<String> {
+        let first = t.s.top_line - t.scrollback_len() as u64;
+        let mut out = Vec::new();
+        for line in first..t.s.top_line + t.s.lines as u64 {
+            let mut s = String::new();
+            if let Some((cells, tables, _)) = t.s.line(line) {
+                cells.iter().for_each(|&c| tables.push_text(c, &mut s));
+            }
+            out.push(s.trim_end().to_string());
+        }
+        while out.last().is_some_and(String::is_empty) {
+            out.pop();
+        }
+        out
+    }
+
+    /// A full scrollback of 500 rows: lines of 30 to 100 columns, some with
+    /// wide chars, each a block.
+    fn full_of_blocks() -> Term {
+        let mut t = Term::new(40, 12, 500);
+        for i in 0..400 {
+            let text = if i % 7 == 0 { "日本語 " } else { "word " };
+            let line = format!("{i} {}", text.repeat(5 + i % 13));
+            t.advance(
+                format!("\x1b]133;A\x07$ \x1b]133;B\x07c{i}\r\n\x1b]133;C\x07{line}\r\n\x1b]133;D;0\x07").as_bytes(),
+            );
+        }
+        t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert_eq!(t.scrollback_len(), 500);
+        t
+    }
+
+    /// Each block with the text its marks are on.
+    fn block_texts(t: &mut Term) -> Vec<(String, String)> {
+        let marks: Vec<_> = t.blocks().iter().map(|b| (b.prompt(), b.output())).collect();
+        let mut at = |line: u64, col: u16| {
+            let mut s = String::new();
+            if let Some((cells, tables, _)) = t.s.line(line) {
+                cells.iter().skip(col as usize).for_each(|&c| tables.push_text(c, &mut s));
+            }
+            s.trim_end().to_string()
+        };
+        marks.into_iter().map(|(p, o)| (at(p.line, p.col), o.map_or(String::new(), |o| at(o.line, o.col)))).collect()
+    }
+
+    #[test]
+    fn a_text_size_there_and_back_keeps_a_full_scrollback() {
+        let mut t = full_of_blocks();
+        let (rows, blocks) = (whole_text(&mut t), block_texts(&mut t));
+        // Down to a quarter of the columns in steps, on to smaller text than
+        // the configured, and back.
+        for (cols, lines) in [(25, 8), (10, 3), (18, 5), (90, 27)] {
+            t.resize_text(cols, lines, false);
+            assert_eq!(t.blocks().len(), blocks.len(), "{cols} cols");
+        }
+        t.resize_text(10, 3, false);
+        assert!(t.scrollback_len() > 1200, "{}", t.scrollback_len());
+        t.resize_text(40, 12, true);
+        assert_eq!(whole_text(&mut t), rows);
+        // The first block's prompt had left before: a refit puts such a mark
+        // on the first row.
+        assert_eq!(block_texts(&mut t)[1..], blocks[1..]);
+        // The cap is the configured one again: the next row pushed says so.
+        t.advance("\r\n".repeat(13).as_bytes());
+        assert_eq!(t.scrollback_len(), 500);
+    }
+
+    #[test]
+    fn output_with_larger_text_evicts_only_the_oldest_rows() {
+        let mut t = full_of_blocks();
+        let rows = whole_text(&mut t);
+        t.resize_text(10, 3, false);
+        let (cap, narrow) = (t.scrollback_len(), whole_text(&mut t));
+        for i in 0..20 {
+            t.advance(format!("\r\nnew {i}").as_bytes());
+        }
+        // The raised cap holds, and what is left is the end of what was.
+        assert_eq!(t.scrollback_len(), cap);
+        let now = whole_text(&mut t);
+        let gone = narrow.len() + 20 - now.len();
+        assert_eq!(now[..now.len() - 20], narrow[gone..]);
+        t.resize_text(40, 12, true);
+        let back = whole_text(&mut t);
+        let kept = &back[..back.len() - 20];
+        // The first row may be the rest of a line cut by the eviction.
+        assert!(rows.ends_with(&kept[1..]), "{:?}", &kept[..2]);
+        // Far more output than the configured cap leaves at once.
+        t.resize_text(10, 3, false);
+        t.advance("x\r\n".repeat(3000).as_bytes());
+        assert!(t.scrollback_len() > 1000);
+        t.resize_text(40, 12, true);
+        assert_eq!(t.scrollback_len(), 500);
+        assert!(t.blocks().len() <= 1);
+    }
+
+    #[test]
+    fn a_window_resize_still_evicts_at_the_cap() {
+        let mut t = full_of_blocks();
+        t.resize(10, 12);
+        assert_eq!(t.scrollback_len(), 500);
+        // With larger text, at the raised one.
+        let mut t = full_of_blocks();
+        t.resize_text(20, 6, false);
+        let cap = t.scrollback_len();
+        assert!(cap > 500);
+        t.resize(10, 6);
+        assert_eq!(t.scrollback_len(), cap);
+        // No scrollback stays none, and a clear forgets the raise.
+        let mut t = Term::new(40, 4, 0);
+        t.advance("word word word word word word\r\n".repeat(20).as_bytes());
+        t.resize_text(10, 2, false);
+        t.advance(b"a\r\nb\r\nc\r\n");
+        assert_eq!(t.scrollback_len(), 0);
+        let mut t = full_of_blocks();
+        t.resize_text(10, 3, false);
+        t.advance(b"\x1b[3J");
+        t.advance("x\r\n".repeat(3000).as_bytes());
+        assert_eq!(t.scrollback_len(), 500);
     }
 
     #[test]

@@ -222,6 +222,10 @@ pub(crate) fn rewrap(
     let mut take = |cells: &[Cell], wrapped: bool| {
         let mut row = pool.pop().unwrap_or_else(|| Row::new(0));
         row.cells.clear();
+        if row.cells.capacity() > 2 * cols {
+            // Much wider before: not worth keeping.
+            row.cells = Vec::with_capacity(cols);
+        }
         row.cells.extend_from_slice(cells);
         if wrapped && cells.len() < cols {
             // Broken before a wide char: mark the pad.
