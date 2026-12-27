@@ -394,9 +394,16 @@ impl WindowState {
         self.tabs.iter().enumerate().find_map(|(t, tab)| tab.panes.iter().position(|p| p.id == id).map(|p| (t, p)))
     }
 
-    /// Tab `t` is drawn: it is the active one in a visible window.
-    fn drawn(&self, t: usize) -> bool {
-        self.visibility == Visibility::Visible && t == self.active
+    /// Pane `p` of tab `t` is drawn: it has a place in the active tab of a
+    /// visible window.
+    fn drawn(&self, t: usize, p: usize) -> bool {
+        self.visible() && t == self.active && self.tabs[t].is_shown(self.tabs[t].panes[p].id)
+    }
+
+    /// Some pane would not be drawn in a visible window: a hidden tab's or a
+    /// covered one.
+    fn has_undrawn(&self) -> bool {
+        self.tabs.len() > 1 || self.tabs[self.active].covers()
     }
 
     fn visible(&self) -> bool {
@@ -473,7 +480,7 @@ impl WindowState {
     }
 
     fn mark_drawn_dirty(&self) {
-        for p in &self.tabs[self.active].panes {
+        for p in self.tabs[self.active].shown() {
             p.session.term.lock().mark_all_dirty();
         }
     }
@@ -1483,6 +1490,9 @@ impl App {
         let mut link_pane = None;
         for p in 0..win.tabs[t].panes.len() {
             let tab = &mut win.tabs[t];
+            if !tab.is_shown(tab.panes[p].id) {
+                continue;
+            }
             let focused = tab.focus == tab.panes[p].id;
             let pane = &mut tab.panes[p];
             pane.session.wakeup_pending.store(false, Ordering::Release);
@@ -1634,13 +1644,13 @@ impl App {
         // Block cards, under the panes (which draw nothing over their
         // default background) and under the dock bands.
         let tab = &win.tabs[t];
-        for p in &tab.panes {
+        for p in tab.shown() {
             blocks::build(&mut win.scene, &p.cards, p.view, &p.frame, p.dock.top(), theme, win.cell, win.ui, win.scale);
         }
         // Each editor dock's band reaches its pane's edges (under the pane,
         // which draws nothing over its default background), with a line on
         // top.
-        for p in &tab.panes {
+        for p in tab.shown() {
             if let Some(top) = p.dock.top() {
                 let f = &p.frame;
                 let y = (f.rect.y + f.padding[1] + top as f32 * win.cell.height as f32).round();
@@ -1664,14 +1674,12 @@ impl App {
             win.scene.over.push(Prim::Rect { rect: d.rect, color: color.0 });
         }
         let palette_open = win.palette.is_some();
-        if tab.panes.len() > 1 || palette_open {
-            for p in tab.panes.iter().filter(|p| palette_open || p.id != tab.focus) {
-                win.scene.over.push(Prim::Rect { rect: p.frame.rect, color: theme.pane_dim.0 });
-            }
+        for p in tab.shown().filter(|p| palette_open || p.id != tab.focus) {
+            win.scene.over.push(Prim::Rect { rect: p.frame.rect, color: theme.pane_dim.0 });
         }
         // Scrollbar thumbs, over the dims.
         let radius = scrollbar::radius(win.scale);
-        for p in &mut win.tabs[t].panes {
+        for p in win.tabs[t].shown_mut() {
             let shown = scrollbar::shown(p.scroll, p.scroll_until, now, win.mouse.on_scrollbar(p.id));
             let thumb =
                 shown.then(|| scrollbar::thumb(scrollbar::track(p.frame.rect, win.scale), p.rows, p.scroll, win.scale));
@@ -1686,7 +1694,7 @@ impl App {
         }
         // Search bars, over everything in their panes.
         let focus = win.tabs[t].focus;
-        for p in &mut win.tabs[t].panes {
+        for p in win.tabs[t].shown_mut() {
             if let Some(bar) = p.search.as_deref_mut() {
                 let focused = win.focused && p.id == focus && !palette_open;
                 search::build(&mut win.scene, bar, p.frame.rect, theme, win.ui, win.scale, focused);
@@ -1716,7 +1724,7 @@ impl App {
     fn draw_scene(&mut self, w: usize) -> Option<Result<(), RenderError>> {
         let gpu = self.gpu.as_mut()?;
         let win = &mut self.windows[w];
-        let frames = win.tabs[win.active].panes.iter().map(|p| &p.frame);
+        let frames = win.tabs[win.active].shown().map(|p| &p.frame);
         Some(gpu.draw(&mut win.surface, &win.scene, frames))
     }
 
@@ -1799,7 +1807,7 @@ impl App {
         }
     }
 
-    /// An undrawn pane (in a hidden tab or a hidden window) draws nothing,
+    /// An undrawn pane (hidden tab, hidden window or covered) draws nothing,
     /// but its title (the tab's title, and the taskbar's for the active
     /// tab), OSC 52 writes and `bench:` ops must not wait until it is
     /// shown. Takes them under a short lock, without a snapshot.
@@ -1830,10 +1838,10 @@ impl App {
                 // wakes us.
                 let mut any = false;
                 for t in 0..self.windows[w].tabs.len() {
-                    if self.windows[w].drawn(t) {
-                        continue;
-                    }
                     for p in 0..self.windows[w].tabs[t].panes.len() {
+                        if self.windows[w].drawn(t, p) {
+                            continue;
+                        }
                         if self.windows[w].tabs[t].panes[p].session.wakeup_pending.swap(false, Ordering::AcqRel) {
                             any = true;
                             // Ticks change no tabs (bench ops wait), so the
@@ -1875,7 +1883,7 @@ impl App {
             let visible = win.visible();
             let mut redraw = false;
             let t = win.active;
-            for p in &mut win.tabs[t].panes {
+            for p in win.tabs[t].shown_mut() {
                 let Some(until) = p.scroll_until else { continue };
                 if visible && now < until {
                     next = Some(next.map_or(until, |n| n.min(until)));
@@ -1907,9 +1915,9 @@ impl App {
         // A wakeup whose redraw will not happen left the flag set: the
         // first tick clears it.
         win.tick_at = Some(Instant::now());
-        // Hidden tabs are released already.
+        // Hidden tabs and covered panes are released already.
         let t = win.active;
-        for p in &mut win.tabs[t].panes {
+        for p in win.tabs[t].shown_mut() {
             p.release();
         }
         // The pointer leave may never come for a button that minimized.
@@ -1988,8 +1996,8 @@ impl App {
             eprintln!("bench op=visible window={}", win.num);
         }
         win.visibility = Visibility::Visible;
-        // Hidden tabs keep their ticks.
-        win.tick_at = (win.tabs.len() > 1).then(Instant::now);
+        // Hidden tabs and covered panes keep their ticks.
+        win.tick_at = win.has_undrawn().then(Instant::now);
         win.probe_at = None;
         win.mark_drawn_dirty();
         win.window.request_redraw();
@@ -2300,7 +2308,7 @@ impl App {
         if win.focused {
             report_focus(win.tabs[old].focused(), false);
         }
-        for p in &mut win.tabs[old].panes {
+        for p in win.tabs[old].shown_mut() {
             p.release();
         }
         win.active = i;
@@ -2396,8 +2404,8 @@ impl App {
         drop(pane);
         let ms = t0.elapsed().as_millis();
         let win = &self.windows[w];
-        if win.drawn(t) {
-            win.window.request_redraw();
+        if t == win.active {
+            win.redraw();
         }
         if self.bench {
             eprintln!("bench op=close panes={} ms={ms} tab={t} pane={}", self.pane_count(), id.0);
@@ -2846,11 +2854,9 @@ impl App {
         let (x, y) = (win.mouse.pos.x as f32, win.mouse.pos.y as f32);
         let inside = |r: Rect| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
         let t = win.active;
-        let Some(p) = win.tabs[t].panes.iter().position(|p| p.search.as_ref().is_some_and(|b| inside(b.rect))) else {
-            return false;
-        };
-        let id = win.tabs[t].panes[p].id;
-        let on_toggle = win.tabs[t].panes[p].search.as_ref().is_some_and(|b| inside(b.toggle));
+        let hit = win.tabs[t].shown().find_map(|p| p.search.as_ref().filter(|b| inside(b.rect)).map(|b| (p.id, b)));
+        let Some((id, bar)) = hit else { return false };
+        let on_toggle = inside(bar.toggle);
         if win.tabs[t].focus != id {
             self.focus_pane(w, id);
         }
@@ -2876,7 +2882,7 @@ impl App {
             }
             let t = win.active;
             let mut redraw = false;
-            for pane in &mut win.tabs[t].panes {
+            for pane in win.tabs[t].shown_mut() {
                 let Some(bar) = pane.search.as_deref_mut().filter(|b| b.busy) else { continue };
                 brizna_trace::span!("search tick");
                 let mut term = pane.session.term.lock();
@@ -4744,7 +4750,7 @@ impl ApplicationHandler<UserEvent> for App {
                 // A closed pane's last wakeup, or a headless session's.
                 let Some((w, t, p)) = self.find_pane(id) else { return };
                 let win = &mut self.windows[w];
-                if win.drawn(t) {
+                if win.drawn(t, p) {
                     win.window.request_redraw();
                 } else if win.tick_at.is_none() {
                     // While a tick is scheduled the flag stays set and
