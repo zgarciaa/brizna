@@ -15,7 +15,7 @@
 
 use super::{State, Term};
 use crate::blocks::{BlockEvents, BlockList, LinePos};
-use crate::cell::Cell;
+use crate::cell::{Cell, trimmed_len};
 use crate::reflow::Spot;
 use crate::tables::Tables;
 
@@ -40,6 +40,21 @@ impl Term {
             return None;
         }
         self.s.blocks.at_prompt().map(|b| PromptInfo { prompt: b.prompt(), input: b.input() })
+    }
+
+    /// Whether the shell's own line at its prompt has text: something not
+    /// blank between `B` and the cursor (keys typed before the prompt came,
+    /// which the shell echoes once it reads them). Text after the cursor
+    /// (PSReadLine's prediction, a right prompt) does not count.
+    pub fn shell_line_has_text(&self) -> bool {
+        let Some(b) = self.at_prompt().and_then(|p| p.input) else { return false };
+        let end = self.s.cursor_pos();
+        (b.line..=end.line).any(|line| {
+            let Some((cells, _)) = self.screen_line(line) else { return false };
+            let from = if line == b.line { b.col as usize } else { 0 };
+            let to = if line == end.line { end.col as usize } else { cells.len() }.min(cells.len());
+            from < to && trimmed_len(&cells[from..to]) > 0
+        })
     }
 
     /// What changed in the blocks since the last call (for the UI's
@@ -284,6 +299,36 @@ mod tests {
         assert_eq!(t.prompt_count(), 2);
         t.advance(b"\x1b[?1049l\x1b[3J\x1bc");
         assert_eq!(t.prompt_count(), 2);
+    }
+
+    #[test]
+    fn text_in_the_shell_line() {
+        let mut t = Term::new(10, 4, 100);
+        // Typed before the prompt: not the prompt's line.
+        t.advance(b"ab\r\n");
+        assert!(!t.shell_line_has_text());
+        t.advance(A);
+        t.advance(b"PS> ");
+        assert!(!t.shell_line_has_text());
+        t.advance(B);
+        assert!(!t.shell_line_has_text());
+        // A prediction after the cursor and blanks are not text.
+        t.advance(b"\x1b7dir\x1b8");
+        assert!(!t.shell_line_has_text());
+        t.advance(b"\x1b[K  ");
+        assert!(!t.shell_line_has_text());
+        t.advance(b"\x08\x08c");
+        assert!(t.shell_line_has_text());
+        t.advance(b"\x08 \x08");
+        assert!(!t.shell_line_has_text());
+        // Up to the last column (a pending wrap), and wrapped.
+        t.advance(b"     x");
+        assert!(t.shell_line_has_text());
+        t.advance(b"y");
+        assert!(t.shell_line_has_text());
+        // The command runs.
+        t.advance(b"\r\n\x1b]133;C\x07out");
+        assert!(!t.shell_line_has_text());
     }
 
     #[test]

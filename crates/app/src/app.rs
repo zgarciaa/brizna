@@ -971,6 +971,50 @@ pub struct App {
     theme_override: Option<ThemeChoice>,
 }
 
+/// How a multi-line buffer reaches the shell of `kind` in its current modes.
+fn multiline(term: &Term, kind: ShellKind) -> Multiline {
+    let m = term.modes();
+    if m.bracketed_paste {
+        Multiline::Bracketed
+    } else if kind == ShellKind::PowerShell && m.win32_input {
+        Multiline::ShiftEnter
+    } else {
+        Multiline::Joined
+    }
+}
+
+/// Hands `pane`'s line over to the shell if the shell's own already has text
+/// (`dock::shell_has_line`): the buffer, typed after it, goes after it.
+fn yield_line(pane: &mut Pane, enabled: bool) {
+    if !pane.dock.ahead {
+        return;
+    }
+    let (mode, prompt) = {
+        let term = pane.session.term.lock();
+        if !dock::shell_has_line(&pane.dock, &term, enabled) {
+            return;
+        }
+        (multiline(&term, pane.session.kind), term.prompt_count())
+    };
+    hand_over(pane, mode, prompt);
+}
+
+/// The editor's buffer goes to the shell without Enter, and the editor steps
+/// aside until the next prompt.
+fn hand_over(pane: &mut Pane, mode: Multiline, prompt: u64) {
+    let mut buf = Vec::new();
+    editor::handover_bytes(pane.editor.text(), mode, &mut buf);
+    pane.editor.reset();
+    pane.walk = None;
+    pane.dock.preedit.clear();
+    pane.dock.parked = Some(prompt);
+    pane.dock.handover = true;
+    pane.dock.ahead = false;
+    if !buf.is_empty() {
+        pane.session.write(buf);
+    }
+}
+
 /// The focused pane of window `w`, if its editor is active: how a
 /// multi-line buffer reaches its shell, the prompt it is at, and whether
 /// the grid has a selection. A free function so the caller can borrow the
@@ -980,18 +1024,11 @@ fn editor_target(windows: &mut [WindowState], enabled: bool, w: usize) -> Option
     let t = win.active;
     let pane = win.tabs[t].focused_mut();
     let enabled = enabled != pane.editor_flip;
+    yield_line(pane, enabled);
     let (mode, prompt) = {
         let term = pane.session.term.lock();
         dock::active_prompt(&term, enabled, pane.dock.parked)?;
-        let m = term.modes();
-        let mode = if m.bracketed_paste {
-            Multiline::Bracketed
-        } else if pane.session.kind == ShellKind::PowerShell && m.win32_input {
-            Multiline::ShiftEnter
-        } else {
-            Multiline::Joined
-        };
-        (mode, term.prompt_count())
+        (multiline(&term, pane.session.kind), term.prompt_count())
     };
     Some((pane, mode, prompt))
 }
@@ -1449,6 +1486,8 @@ impl App {
             let focused = tab.focus == tab.panes[p].id;
             let pane = &mut tab.panes[p];
             pane.session.wakeup_pending.store(false, Ordering::Release);
+            // Before the suggestion and the dock: both follow the editor.
+            yield_line(pane, self.cfg.editor.enabled != pane.editor_flip);
             // The suggestion is looked up again only after an edit (the
             // first one loads the history), before the terminal's lock.
             let ecfg = &self.cfg.editor;
@@ -3307,6 +3346,7 @@ impl App {
         pane.dock.preedit.clear();
         pane.dock.parked = Some(prompt);
         pane.dock.handover = false;
+        pane.dock.ahead = false;
         pane.session.term.lock().scroll_to_bottom();
         let n = buf.len();
         pane.session.write(buf);
@@ -3450,15 +3490,7 @@ impl App {
     fn editor_handover(&mut self, w: usize, mode: Multiline, prompt: u64) -> bool {
         let win = &mut self.windows[w];
         let pane = win.tabs[win.active].focused_mut();
-        let mut buf = Vec::new();
-        editor::handover_bytes(pane.editor.text(), mode, &mut buf);
-        pane.editor.reset();
-        pane.dock.preedit.clear();
-        pane.dock.parked = Some(prompt);
-        pane.dock.handover = true;
-        if !buf.is_empty() {
-            pane.session.write(buf);
-        }
+        hand_over(pane, mode, prompt);
         false
     }
 
@@ -3502,6 +3534,7 @@ impl App {
                     let t = win.active;
                     let pane = win.tabs[t].focused_mut();
                     pane.dock.preedit.clear();
+                    pane.dock.ahead = true;
                     pane.session.write(text.into_bytes());
                 }
                 self.windows[w].window.request_redraw();
@@ -3596,6 +3629,8 @@ impl App {
         let mut buf = Vec::with_capacity(text.len() + 12);
         encode_paste(text, bracketed, &mut buf);
         session.write(buf);
+        let win = &mut self.windows[w];
+        win.tabs[win.active].focused_mut().dock.ahead = true;
         win.window.request_redraw();
     }
 
@@ -3832,6 +3867,10 @@ impl App {
         }
         if !self.key_buf.is_empty() {
             session.write(self.key_buf.clone());
+            let win = &mut self.windows[w];
+            if pressed && !is_modifier(key) {
+                win.tabs[win.active].focused_mut().dock.ahead = true;
+            }
             win.window.request_redraw();
         }
     }

@@ -5,6 +5,15 @@ is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions
 follow [Semantic Versioning](https://semver.org/): before 1.0, a minor
 version can change the config or a default.
 
+## [Unreleased]
+
+### Fixed
+
+- Keys typed before the prompt was ready (a shell still starting, a command
+  still running) no longer stay hidden in the shell's line: `claudep` could
+  run as `cclaudep` after erasing and typing it again. The whole line now
+  goes to the shell, which edits it until the next prompt.
+
 ## [0.2.0] - 2026-12-25
 
 ### Added

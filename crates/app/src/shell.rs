@@ -617,6 +617,39 @@ mod tests {
         s.write("exit\r");
     }
 
+    /// A key typed while the shell starts ends up in the shell's own line,
+    /// after the prompt's marks: the editor sees it there and hands the rest
+    /// of the line over, so it can be erased and runs whole.
+    #[test]
+    #[ignore = "starts pwsh"]
+    fn live_pwsh_typed_ahead() {
+        live_typed_ahead("pwsh.exe");
+    }
+
+    #[test]
+    #[ignore = "starts Windows PowerShell"]
+    fn live_windows_powershell_typed_ahead() {
+        live_typed_ahead("powershell.exe");
+    }
+
+    fn live_typed_ahead(program: &str) {
+        let mut s = Live::spawn(program, &["-NoLogo"]);
+        s.write("c");
+        s.prompt();
+        s.until("the echo of the key", |t| t.shell_line_has_text());
+        assert_eq!(s.run("md /c exit 3"), Some(3));
+        assert!(!s.term.shell_line_has_text());
+        // The same while a command runs.
+        let n = s.term.prompt_count();
+        s.write("Start-Sleep 1\r");
+        s.until("the command", |t| t.blocks().open().is_some_and(|b| b.is_running()));
+        s.write("c");
+        s.until("the next prompt", |t| t.prompt_count() > n && t.at_prompt().is_some_and(|p| p.input.is_some()));
+        s.until("the echo of the key", |t| t.shell_line_has_text());
+        assert_eq!(s.run("md /c exit 4"), Some(4));
+        s.write("exit\r");
+    }
+
     /// A real oh-my-posh prompt with its own shell integration, set up as a
     /// profile would before brizna's script wraps it: every mark comes
     /// once, and blocks still get their exit codes. Needs `oh-my-posh` on

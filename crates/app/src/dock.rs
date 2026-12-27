@@ -49,6 +49,9 @@ pub struct Dock {
     /// submit: while the shell edits its line at that prompt, the dock
     /// mirrors the live prompt's rows, so the line does not jump.
     pub handover: bool,
+    /// Keys went to the shell since the last submit or handover: its line
+    /// at the next prompt may start with them (`shell_has_line`).
+    pub ahead: bool,
     /// The IME's composition, drawn underlined at the cursor.
     pub preedit: String,
     /// What the last frame drew.
@@ -99,6 +102,15 @@ pub fn active_prompt(term: &Term, enabled: bool, parked: Option<u64>) -> Option<
         return None;
     }
     term.at_prompt().filter(|p| p.input.is_some())
+}
+
+/// Whether the shell's own line already has text at the prompt the editor is
+/// active at: keys typed before the prompt came (a shell still starting, a
+/// command still running) went to the shell, which echoes them once it reads
+/// its line. The editor must then hand its buffer over: the dock would hide
+/// that text, and a submit would run it with the buffer after it.
+pub fn shell_has_line(dock: &Dock, term: &Term, enabled: bool) -> bool {
+    dock.ahead && active_prompt(term, enabled, dock.parked).is_some() && term.shell_line_has_text()
 }
 
 /// The live prompt's first line: its `A` line, or the next one when `A`
@@ -628,6 +640,38 @@ mod tests {
         t.advance(b"ls");
         draw(&mut dock, &e, &mut t, &mut f);
         assert_eq!((dock.top(), row_text(&mut f, 2)), (None, "$ ls".into()));
+    }
+
+    #[test]
+    fn keys_typed_before_the_prompt_take_the_line_to_the_shell() {
+        let mut t = at_prompt();
+        let (mut dock, mut e, mut f) = (Dock { ahead: true, ..Dock::default() }, Editor::default(), Frame::default());
+        // The prompt came, the shell has not echoed the key yet: the editor
+        // takes the next ones.
+        assert!(!shell_has_line(&dock, &t, true));
+        e.type_text("laudep");
+        assert!(draw(&mut dock, &e, &mut t, &mut f));
+        // The echo: the shell's line is not empty.
+        t.advance(b"c");
+        assert!(shell_has_line(&dock, &t, true));
+        assert!(!shell_has_line(&dock, &t, false));
+        // Handed over, the whole line shows once, in the shell's line.
+        dock.parked = Some(t.prompt_count());
+        (dock.handover, dock.ahead) = (true, false);
+        e.reset();
+        t.advance(b"laudep");
+        assert!(!shell_has_line(&dock, &t, true));
+        assert!(!draw(&mut dock, &e, &mut t, &mut f));
+        assert_eq!((row_text(&mut f, 2), row_text(&mut f, 5)), ("".into(), "$ claudep".into()));
+        // The editor is back at the next prompt.
+        t.advance(b"\r\n\x1b]133;C\x07");
+        t.advance(A);
+        t.advance(b"$ ");
+        t.advance(B);
+        assert!(draw(&mut dock, &e, &mut t, &mut f));
+        // Without keys sent to the shell, its line is not looked at.
+        t.advance(b"x");
+        assert!(!shell_has_line(&dock, &t, true));
     }
 
     #[test]

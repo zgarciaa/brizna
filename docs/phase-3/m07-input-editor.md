@@ -225,3 +225,19 @@ sample types one line), 100 and 150 %.
   [milestone 13](m13-block-padding.md). Tests: `term::view::tests`,
   `an_anchored_view_stacks_the_output_on_the_dock`,
   `cards_follow_a_bottom_anchored_view`.
+
+2026-12-26, from use with pwsh:
+
+- **Keys typed before the prompt.** Until `B` arrives keys go to the shell
+  (a profile or a running program may read them), so a key typed while the
+  shell starts landed in its own line and the rest in the editor. The dock
+  hid the first, Backspace could not reach it and a submit ran both:
+  `claudep` typed again after erasing it ran as `cclaudep`. Now, once keys
+  went to the shell (`Dock::ahead`) and its line has text at the editor's
+  prompt (`Term::shell_line_has_text`, between `B` and the cursor), the
+  editor hands its buffer over as Tab does: it goes after that text, in the
+  order typed, and the dock mirrors the shell's line until the next prompt.
+  Holding the keys back for the editor instead would hang a profile that
+  asks for something. Tests: `text_in_the_shell_line`,
+  `keys_typed_before_the_prompt_take_the_line_to_the_shell`,
+  `live_pwsh_typed_ahead`, `live_windows_powershell_typed_ahead`.
