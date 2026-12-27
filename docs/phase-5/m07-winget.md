@@ -1,15 +1,15 @@
 # Phase 5, milestone 7 — winget
 
 [Phase 5](README.md) · Proposed 2026-12-21 · Manifest written and tried
-2026-12-25; sending it [waits for 0.2.0](#left-for-the-owner)
+2026-12-25; sending it [waits for 0.2.1](#left-for-the-owner)
 
 ## Goal
 
 `winget install zgarciaa.brizna` and `winget upgrade` work. Done when: the
-manifest of 0.2.0 is merged in
+manifest of 0.2.1 is merged in
 [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs); installing,
 listing and uninstalling with it work on a real machine; and
-`CONTRIBUTING.md` has the steps for the next version. It starts once 0.2.0 is
+`CONTRIBUTING.md` has the steps for the next version. It starts once 0.2.1 is
 published, because the manifest needs the final URL and its SHA-256.
 
 ## Design
@@ -21,7 +21,7 @@ published, because the manifest needs the final URL and its SHA-256.
   |---|---|
   | `PackageIdentifier` | `zgarciaa.brizna`, for good: another name would be another package |
   | `InstallerType`, `Scope` | `inno`, `user` |
-  | `InstallerUrl` | the setup file of the `v0.2.0` release, never `latest` |
+  | `InstallerUrl` | the setup file of the `v0.2.1` release, never `latest` |
   | `ProductCode` | `zgarciaa.brizna_is1`, the name Inno Setup [gives the uninstall key](https://jrsoftware.org/ishelp/topic_setup_appid.htm) |
   | `MinimumOSVersion` | `10.0.17763.0` |
   | `ExpectedReturnCodes` | `7` → `packageInUseByApplication` |
@@ -80,9 +80,14 @@ as 0.1.99.
 - Code 7 is also the one for a folder that Setup refuses, so winget says *in
   use* there too. Only `--location` can lead to it.
 
+2026-12-27: the manifest points to 0.2.1, which
+[replaces 0.2.0](m06-gate.md#021-replaces-020). `winget validate` passes; the
+runs of the table were not repeated, since only the version, the URLs and the
+hash changed.
+
 ### Left for the owner
 
-1. Publish the 0.2.0 draft. Its installer's URL and SHA-256 are already in the
+1. Publish the 0.2.1 draft. Its installer's URL and SHA-256 are already in the
    manifest: if the file changes, so must they.
 2. Send the pull request to `microsoft/winget-pkgs`, with the steps in
    [CONTRIBUTING.md](../../CONTRIBUTING.md#winget), and accept Microsoft's
