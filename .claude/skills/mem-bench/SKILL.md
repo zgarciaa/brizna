@@ -28,6 +28,7 @@ cargo xtask mem-bench --scenario history               # 10k history entries loa
 cargo xtask mem-bench --scenario throughput            # 100 MiB flood, pings, frames
 cargo xtask mem-bench --scenario latency               # key to present at a pwsh prompt
 cargo xtask mem-bench --scenario emoji                 # emoji drawn, glyph atlases
+cargo xtask mem-bench --scenario text-size             # text size there and back, full scrollback
 cargo xtask mem-bench --scenario startup               # first frame, 20 launches; --exe twice to compare
 cargo xtask mem-bench --conpty bundled                 # Windows Terminal's ConPTY (default: inbox)
 ```
