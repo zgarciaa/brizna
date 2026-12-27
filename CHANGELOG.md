@@ -5,16 +5,9 @@ is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions
 follow [Semantic Versioning](https://semver.org/): before 1.0, a minor
 version can change the config or a default.
 
-## [Unreleased]
+## [0.2.1] - 2026-12-26
 
-### Fixed
-
-- Keys typed before the prompt was ready (a shell still starting, a command
-  still running) no longer stay hidden in the shell's line: `claudep` could
-  run as `cclaudep` after erasing and typing it again. The whole line now
-  goes to the shell, which edits it until the next prompt.
-
-## [0.2.0] - 2026-12-25
+It has everything of 0.2.0, which was not published.
 
 ### Added
 
@@ -25,6 +18,13 @@ version can change the config or a default.
 - *Open brizna here* in Explorer, on folders, their background and drives: a
   box in the installer, unticked. It uses the new `brizna.exe --cwd <folder>`,
   which starts the first pane in that folder.
+
+### Fixed
+
+- Keys typed before the prompt was ready (a shell still starting, a command
+  still running) no longer stay hidden in the shell's line: `claudep` could
+  run as `cclaudep` after erasing and typing it again. The whole line now
+  goes to the shell, which edits it until the next prompt.
 
 ## [0.1.0] - 2026-12-21
 
@@ -89,5 +89,5 @@ then *Run anyway*.
   not have them.
 - Searches are literal: no regular expressions.
 
-[0.2.0]: https://github.com/zgarciaa/brizna/releases/tag/v0.2.0
+[0.2.1]: https://github.com/zgarciaa/brizna/releases/tag/v0.2.1
 [0.1.0]: https://github.com/zgarciaa/brizna/releases/tag/v0.1.0
