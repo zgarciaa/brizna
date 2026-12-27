@@ -1,7 +1,7 @@
 # Phase 5, milestone 6 — Gate round and 0.2.0
 
-[Phase 5](README.md) · Proposed 2026-12-21 · Round done 2026-12-25, except
-[what is left for the owner](#left-for-the-owner)
+[Phase 5](README.md) · Proposed 2026-12-21 · Round done 2026-12-25 ·
+0.2.1 published 2026-12-27 · [One measurement pending](#left-for-the-owner)
 
 ## Goal
 
@@ -55,7 +55,7 @@ CI. Here, the same script was compiled around the dry run's files with another
 |---|---|
 | On a second, standard account | **Not run**: creating one takes an administrator. In its place, the same life on the owner's account without elevation, in an empty profile (`APPDATA` and `LOCALAPPDATA` in a folder of its own): 0.1.0's files installed with the wizard, a command and a setting, update, uninstall keeping the data, install again, uninstall deleting them. **Pass**, and nothing asked for an administrator |
 | The same on a standard account, later that day | **Pass**, on a hosted runner ([installer](https://github.com/zgarciaa/brizna/actions/runs/51746868657), [zip](https://github.com/zgarciaa/brizna/actions/runs/51746411180)) with the draft's files: an account that is not an administrator and cannot write to Program Files. Every step of `installer-check --published`, silent but for the uninstaller's questions, and the zip in portable mode, typing a command. The wizard was not tried there |
-| Someone who does not use a terminal | **Not run** |
+| Someone who does not use a terminal | **Pass** for installing, as reported by the owner on 2026-12-27: another person installed brizna on their own PC and everything worked. Updating and uninstalling were not reported |
 | An update keeps the settings, the history and the folder | **Pass**: in a folder that is not the default one, `config.toml` and `history` are the same, and the arrow up brings the old command. `window.toml` too, byte for byte, in `installer-check` |
 | An open brizna, with a command counting in it | **Pass**. Installer and uninstaller ask; *Try again* asks again while it is open and goes on once it is closed; *Cancel* changes nothing. Silent, they end with 7 and 1. No file changed and the command went on counting each time. A portable copy in use blocked nothing, and neither did the owner's brizna |
 | Uninstalling never deletes what is not brizna's; silent, it keeps the data | **Pass** (`installer-check`) |
@@ -128,17 +128,16 @@ milestone 2 explains.
 
 ### Left for the owner
 
-1. The item not run: someone who does not use a terminal. Or the decision to
-   publish without it.
-2. The draft of 0.2.1, made on 2026-12-27 from the tag: review it, publish it
-   and delete the draft of 0.2.0.
+The first frame of 0.2.1 on a quiet machine
+(`cargo xtask mem-bench --scenario startup`): the owner published without it
+and left it for 2026-12-28.
 
 ### 0.2.1 replaces 0.2.0
 
 Before 0.2.0 was published, a bug turned up: with keys typed before the prompt,
 the shell could run another command than the one on screen
 ([phase 3, milestone 7](../phase-3/m07-input-editor.md)). 0.2.1 is 0.2.0 with
-that fix, and 0.2.0 stays unpublished. The round above was not run again. What
+that fix, and 0.2.0 was never published: its draft is deleted, its tag stays. The round above was not run again. What
 was, for 0.2.1:
 
 | | Result |
