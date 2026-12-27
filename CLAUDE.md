@@ -55,7 +55,7 @@ cargo test --release -p brizna-term --test parse_speed -- --ignored --nocapture 
 cargo xtask mem-bench           # release build + RAM measurement vs budget
 cargo xtask mem-bench --scenario scrollback   # 100k-line scrollback budget
 cargo xtask mem-bench --scenario tabs         # per-tab / per-pane cost, returned on close; a maximized pane over one with output
-cargo xtask mem-bench --scenario minimized    # memory while minimized, no frames while minimized or cloaked
+cargo xtask mem-bench --scenario minimized    # memory while minimized, no frames while minimized or cloaked; a pane closed meanwhile
 cargo xtask mem-bench --scenario windows      # per-window cost (and GPU memory), returned on close
 cargo xtask mem-bench --scenario fallback     # first use of the font fallback (< 2 MB), none of it at idle
 cargo xtask mem-bench --scenario blocks       # per-block cost of OSC 133 blocks (< 64 B), returned on clear; prompt jumps

@@ -122,6 +122,9 @@ const FIRST_FRAME_BUDGET_MS: u64 = 150;
 const RESTORE_BUDGET_MS: u64 = 50;
 /// Output while minimized in the minimized scenario.
 const STREAM_MS: u64 = 3000;
+/// Lines beside the pane it closes while minimized: far under the default
+/// scrollback, also in half the columns.
+const MINIMIZED_LINES: usize = 3000;
 const SCROLLBACK_LINES: usize = 100_000;
 /// Memory still held after a clear below this counts as "returned".
 const RETURNED_SLACK_MB: f64 = 1.0;
@@ -224,7 +227,8 @@ tasks:
       them gives the memory and the threads back.
       minimized: memory and GPU memory while minimized, after output while
       minimized and after restoring; no frames while minimized, restore
-      < 50 ms; then no frames while cloaked.
+      < 50 ms; then no frames while cloaked; then a pane closed while
+      minimized, whose neighbour keeps its scrollback.
       windows: 2 extra windows (< 8 MB each, GPU memory recorded), the
       newest minimized and restored (only its surface trimmed, < 50 ms),
       and whether closing them gives the memory and the threads back.
@@ -1978,6 +1982,19 @@ fn bench_minimized(o: &Opts) -> Result<bool, String> {
         bench_step(&mut t, &mut cmds, "uncloak")?;
         uncloak = t.wait_line("bench op=uncloaked ", Duration::from_secs(10))?;
     }
+
+    // A pane closed while minimized (its shell ended): the one beside it
+    // gets its space, and keeps its scrollback.
+    cmds.send(&format!("lines {MINIMIZED_LINES}"))?;
+    let alone = bench_sync(&mut t, &mut cmds, "alone", Duration::from_secs(30))?;
+    bench_step(&mut t, &mut cmds, "split")?;
+    show(hwnd, SW_MINIMIZE);
+    t.wait_line("bench op=minimized", Duration::from_secs(10))?.ok_or("the second minimize was not seen")?;
+    bench_step(&mut t, &mut cmds, "close")?;
+    let closed = bench_sync(&mut t, &mut cmds, "closed", Duration::from_secs(10)).unwrap_or_default();
+    show(hwnd, SW_RESTORE);
+    t.wait_line("bench op=restored ", Duration::from_secs(10))?.ok_or("the second restore was not seen")?;
+    let back = bench_sync(&mut t, &mut cmds, "back", Duration::from_secs(30))?;
     let (kids, log) = t.finish();
 
     let name = exe_name(&exe);
@@ -2079,7 +2096,19 @@ fn bench_minimized(o: &Opts) -> Result<bool, String> {
             false
         }
     };
-    Ok(gpu_ok && private_ok && title_ok && restore_ok && cloak_ok)
+    // The screen may have given or taken a few rows.
+    let kept = (closed.cols, back.cols) == (alone.cols, alone.cols) && back.lines + 100 >= alone.lines;
+    println!(
+        "  pane closed while minimized: its neighbour had {}x{} columns x rows, then {}x{}, restored {}x{}: {}",
+        alone.cols,
+        alone.lines,
+        closed.cols,
+        closed.lines,
+        back.cols,
+        back.lines,
+        verdict(kept)
+    );
+    Ok(gpu_ok && private_ok && title_ok && restore_ok && cloak_ok && kept)
 }
 
 /// GPU memory difference `b − a` in MB, if both were read.
