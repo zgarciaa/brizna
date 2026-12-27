@@ -123,7 +123,7 @@ the release published, because winget needs its public URL:
 3. Copy them to a fork of
    [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs), in
    `manifests/z/zgarciaa/brizna/<version>/`, and open a pull request with that
-   folder alone, *New package: zgarciaa.brizna version 0.2.0* the first time
+   folder alone, *New package: zgarciaa.brizna version 0.2.1* the first time
    and *Update: zgarciaa.brizna to <version>* later. Say in it that
    uninstalling keeps the user's settings on purpose.
 
