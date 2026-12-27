@@ -193,6 +193,10 @@ const PING_TAIL: usize = 256 * 1024;
 /// the pause after each key.
 const KEYS: usize = 200;
 const KEY_EVERY: Duration = Duration::from_millis(50);
+/// The text-size scenario's scrollback, the default one, and the R8 atlas
+/// it may reach: 1024×1024, what the glyphs of 72 px alone may need.
+const TEXT_SIZE_LINES: usize = 10_000;
+const TEXT_SIZE_ATLAS: u64 = 1024 * 1024;
 /// Lines the emoji scenario prints.
 const EMOJI_LINES: usize = 200;
 /// `DETACHED_PROCESS`: `bench-attach` starts without a console.
@@ -204,7 +208,7 @@ usage: cargo xtask <task>
 tasks:
   mem-bench [--scenario idle|scrollback|tabs|minimized|windows|fallback|
                         blocks|search|links|history|throughput|latency|
-                        emoji|startup]
+                        emoji|text-size|startup]
             [--conpty inbox|bundled] [--lines <n>] [--no-build]
             [--settle <secs>] [--exe <path>] [--budget <MB>]
             [--launches <n>] [--pause <secs>] [--fresh]
@@ -245,6 +249,10 @@ tasks:
       with the editor; the shell's own echo with it off, unbudgeted.
       emoji: 200 lines of emoji (< 2 MB over idle), a color atlas once they
       are drawn and none at idle or minimized.
+      text-size: text from 6 to 72 px and back, a step at a time and in
+      bursts, over a full 10000-line scrollback: memory back within 1 MB,
+      the atlas, one resize per frame however many steps, no frame over
+      16 ms, and every row there at the end.
       startup: 20 launches (or --launches) of each --exe (repeat it to
       compare builds; none: the release build), alternated: median and
       maximum of the first frame, and for those over 150 ms where the time
@@ -336,6 +344,7 @@ enum Scenario {
     Throughput,
     Latency,
     Emoji,
+    TextSize,
     Startup,
 }
 
@@ -439,10 +448,11 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                     Some("throughput") => Scenario::Throughput,
                     Some("latency") => Scenario::Latency,
                     Some("emoji") => Scenario::Emoji,
+                    Some("text-size") => Scenario::TextSize,
                     Some("startup") => Scenario::Startup,
                     _ => {
                         return Err("--scenario needs idle, scrollback, tabs, minimized, windows, fallback, blocks, \
-                                    search, links, history, throughput, latency, emoji or startup"
+                                    search, links, history, throughput, latency, emoji, text-size or startup"
                             .into());
                     }
                 }
@@ -1058,6 +1068,108 @@ impl Commands {
         self.next += 1;
         Ok(())
     }
+}
+
+/// One applied change of the text size, from the app's ack.
+struct SizeStep {
+    steps: u64,
+    size: u64,
+    us: u64,
+}
+
+/// Sends the steps `args` in one title and waits for the frame that applies
+/// them.
+fn text_size(t: &mut Launched, cmds: &mut Commands, args: &str) -> Result<SizeStep, String> {
+    let ack = bench_try(t, cmds, "text-size", args, Duration::from_secs(10))?
+        .ok_or_else(|| format!("no answer to text-size {args}"))?;
+    let get = |k| field(&ack, k).unwrap_or(0);
+    Ok(SizeStep { steps: get("steps"), size: get("size"), us: get("us") })
+}
+
+fn bench_text_size(o: &Opts) -> Result<bool, String> {
+    let exe = terminal_exe(o)?;
+    let extra = format!("[font]\nsize = 17.0\n\n[scrollback]\nlines = {TEXT_SIZE_LINES}\n\n");
+    let dir = bench_setup("text-size", "bench-shell", &["ascii".into()], &extra)?;
+    let mut cmds = Commands { dir: dir.clone(), next: 0 };
+    let mut t = Launched::spawn(&exe, &[("APPDATA", &dir)])?;
+    let first_frame = t.first_frame_ms()?;
+    cmds.send(&format!("lines {}", TEXT_SIZE_LINES + 1000))?;
+    bench_sync(&mut t, &mut cmds, "full", Duration::from_secs(60))?;
+    std::thread::sleep(Duration::from_secs(o.settle));
+    let full = bench_sync(&mut t, &mut cmds, "before", SEARCH_WAIT)?;
+    let before = sample_stable(t.pid, Duration::from_secs(30));
+    let atlas = |t: &mut Launched, cmds: &mut Commands| -> Result<u64, String> {
+        Ok(bench_try(t, cmds, "atlas", "", SKIP_AFTER)?.and_then(|a| field(&a, "r8")).unwrap_or(0))
+    };
+    let atlas_before = atlas(&mut t, &mut cmds)?;
+    // Resets the longest frame.
+    bench_step(&mut t, &mut cmds, "stats")?;
+
+    // 17 to 6, to 72, and back to 17, a step at a time.
+    let mut all = Vec::new();
+    let mut atlas_max = 0;
+    let mut largest = TermStats::default();
+    for (n, by) in [(11, "-1"), (66, "1"), (55, "-1")] {
+        for _ in 0..n {
+            all.push(text_size(&mut t, &mut cmds, by)?);
+        }
+        atlas_max = atlas_max.max(atlas(&mut t, &mut cmds)?);
+        if by == "1" {
+            largest = bench_sync(&mut t, &mut cmds, "largest", SEARCH_WAIT)?;
+        }
+    }
+    let stats = bench_step(&mut t, &mut cmds, "stats")?;
+    let (frames, frame_max) = (field(&stats, "frames"), field(&stats, "frame_max_us").unwrap_or(u64::MAX));
+    // The same in bursts, ending with a reset.
+    let bursts = [["-1"; 11].join(" "), ["1"; 66].join(" "), ["-1"; 30].join(" "), "reset".into()];
+    let mut burst = Vec::new();
+    for b in &bursts {
+        burst.push(text_size(&mut t, &mut cmds, b)?);
+    }
+    let back = bench_sync(&mut t, &mut cmds, "back", SEARCH_WAIT)?;
+    let after = sample_stable(t.pid, Duration::from_secs(30));
+    let (kids, log) = t.finish();
+
+    println!("mem-bench: text size 17 to 6 to 72 to 17 over {} scrollback rows (settle {} s)", full.lines, o.settle);
+    let name = exe_name(&exe);
+    print_header();
+    print_mem(&format!("{name} before"), before, "");
+    print_mem(&format!("{name} after"), after, &format!("   {:+.2} MB", delta_mb(before, after)));
+    print_children(&kids);
+    print_first_frame(first_frame);
+    print_log(&log);
+    let mut us: Vec<u64> = all.iter().map(|s| s.us).collect();
+    us.sort_unstable();
+    println!(
+        "  {} changes ({} frames since launch): refit p50 {} µs, max {} µs",
+        all.len(),
+        frames.unwrap_or(0),
+        quantile(&us, 0.5),
+        us.last().copied().unwrap_or(0)
+    );
+    println!("  rows at 72 px: {} (cap {TEXT_SIZE_LINES})", largest.lines);
+    let mut ok = true;
+    let mut check = |what: String, pass: bool| {
+        println!("  {what}: {}", verdict(pass));
+        ok &= pass;
+    };
+    let budget = o.budget.unwrap_or(RETURNED_SLACK_MB);
+    let added = delta_mb(before, after);
+    check(format!("private delta {added:+.2} MB, budget {budget:.0} MB"), added < budget);
+    check(
+        format!("atlas {} KiB before, {} KiB at most", atlas_before / 1024, atlas_max / 1024),
+        atlas_before > 0 && atlas_max <= TEXT_SIZE_ATLAS,
+    );
+    check(format!("longest frame {frame_max} µs, budget {FRAME_BUDGET_US} µs"), frame_max < FRAME_BUDGET_US);
+    let applied: Vec<_> = burst.iter().map(|b| (b.steps, b.size)).collect();
+    check(
+        format!("bursts applied once each, (steps, size): {applied:?}"),
+        applied == [(11, 6), (66, 72), (30, 42), (1, 17)],
+    );
+    // The rows the screen gave while it was shorter may stay past the cap.
+    let kept = back.cols == full.cols && back.lines >= full.lines;
+    check(format!("rows back at 17 px: {} of {}", back.lines, full.lines), kept);
+    Ok(ok)
 }
 
 /// The shell of the scenarios driven through command files. Every tab and
@@ -2956,6 +3068,7 @@ fn main() -> ExitCode {
                 Scenario::Throughput => bench_throughput(&o),
                 Scenario::Latency => bench_latency(&o),
                 Scenario::Emoji => bench_emoji(&o),
+                Scenario::TextSize => bench_text_size(&o),
                 Scenario::Startup => startup::bench(&o),
             }?;
             Ok(ok && !WRONG_HOST.load(std::sync::atomic::Ordering::Relaxed))
