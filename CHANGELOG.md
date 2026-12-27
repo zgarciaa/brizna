@@ -22,6 +22,11 @@ version can change the config or a default.
   and Ctrl++, Ctrl+- and Ctrl+0 no longer reach the shell. `"ctrl+minus" =
   "none"` in `[keys]` gives a key back.
 
+### Fixed
+
+- With the window minimized, a pane whose shell ended left the panes beside it
+  one character wide: they stopped responding, also after restoring it.
+
 ## [0.2.1] - 2026-12-26
 
 It has everything of 0.2.0, which was not published.
