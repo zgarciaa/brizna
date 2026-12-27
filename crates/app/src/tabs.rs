@@ -142,6 +142,28 @@ impl Tab {
         self.panes.iter().find(|p| p.id == id)
     }
 
+    /// Pane `id` has a place in the last layout. A pane without one is
+    /// covered: not drawn, though its frame keeps the rect it had.
+    pub fn is_shown(&self, id: PaneId) -> bool {
+        panes::rect_of(&self.rects, id).is_some()
+    }
+
+    /// The panes with a place in the last layout: what a frame of the tab
+    /// goes over.
+    pub fn shown(&self) -> impl Iterator<Item = &Pane> + Clone {
+        self.panes.iter().filter(|p| self.is_shown(p.id))
+    }
+
+    pub fn shown_mut(&mut self) -> impl Iterator<Item = &mut Pane> {
+        let rects = &self.rects;
+        self.panes.iter_mut().filter(|p| panes::rect_of(rects, p.id).is_some())
+    }
+
+    /// Some pane is covered.
+    pub fn covers(&self) -> bool {
+        self.rects.len() < self.panes.len()
+    }
+
     /// Lays the tree out in `area` and gives each pane its rect; a pane
     /// whose grid changed resizes its terminal and PTY. Returns whether any
     /// rect or grid changed.
