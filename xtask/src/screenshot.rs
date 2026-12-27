@@ -325,6 +325,35 @@ fn palette(s: &mut String) {
     s.push_str("\x1b]0;bench:palette pane\x07");
 }
 
+/// The shell of `screenshot --sample maximized`: two tabs of two panes, one
+/// maximized in each, so the mark shows on the active tab and on the other.
+/// Every pane runs it; the first to create `<APPDATA>/driver` drives.
+pub fn maximized_sample() -> Result<(), String> {
+    let mut out = open_console().map_err(|e| format!("open CONOUT$: {e}"))?;
+    let mut put = |s: &str| out.write_all(s.as_bytes()).and_then(|()| out.flush()).map_err(|e| format!("write: {e}"));
+    let dir = std::path::PathBuf::from(std::env::var_os("APPDATA").ok_or("no APPDATA")?);
+    let driver = std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join("driver")).is_ok();
+    let mut s = String::with_capacity(16 * 1024);
+    sample(&mut s);
+    put(&s)?;
+    if driver {
+        for (i, op) in ["split", "maximize", "tab-new", "split", "maximize", "maximized"].iter().enumerate() {
+            // Its pane is soon covered, then in a hidden tab: a title waits
+            // for a tick, and only the last one of several would be seen.
+            std::thread::sleep(2 * SETTLE);
+            put(&format!("\x1b]0;bench:{op}#{i}\x07"))?;
+        }
+    } else {
+        put("\x1b]0;cargo watch -x test\x07")?;
+    }
+    // Output in the maximized pane and in the covered one, for `alloc-count`.
+    for n in 0u64.. {
+        std::thread::sleep(Duration::from_millis(100));
+        put(&format!("\x1b[1;60Hframe {n}"))?;
+    }
+    Ok(())
+}
+
 /// The shell of `screenshot --sample links`: OSC 8 links (one id on two
 /// rows) and plain URLs (in parentheses, after punctuation, across a soft
 /// wrap), then the title `bench:hover`, which hovers the first link as if
@@ -723,13 +752,17 @@ pub fn screenshot(args: &[String]) -> Result<bool, String> {
                 Some("palette") => {
                     (shot.shell, shot.prefix, shot.ready) = ("palette-sample", "palette-", "bench op=palette ");
                 }
+                Some("maximized") => {
+                    (shot.shell, shot.prefix, shot.ready) =
+                        ("maximized-sample", "maximized-", "bench title=bench:maximized");
+                }
                 Some("links") => (shot.shell, shot.prefix, shot.ready) = ("links-sample", "links-", "bench op=hover "),
                 Some("emoji") => {
                     (shot.shell, shot.prefix, shot.ready) = ("emoji-sample", "emoji-", "bench title=bench:sample ");
                 }
                 _ => {
                     return Err(
-                        "--sample needs themes, glyphs, ui, editor, dock, blocks, readme, search, palette, links or emoji"
+                        "--sample needs themes, glyphs, ui, editor, dock, blocks, readme, search, palette, maximized, links or emoji"
                             .into(),
                     );
                 }

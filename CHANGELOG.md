@@ -5,6 +5,17 @@ is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions
 follow [Semantic Versioning](https://semver.org/): before 1.0, a minor
 version can change the config or a default.
 
+## [Unreleased]
+
+### Added
+
+- Maximize pane (Ctrl+Shift+Z, or the palette): the focused pane fills its tab
+  and goes back to its place with the same key. The tab shows a mark meanwhile.
+
+### Changed
+
+- Ctrl+Shift+Z no longer redoes in the input editor; Ctrl+Y does, as before.
+
 ## [0.2.1] - 2026-12-26
 
 It has everything of 0.2.0, which was not published.

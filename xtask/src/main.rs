@@ -1432,6 +1432,70 @@ fn bench_stats(t: &mut Launched, cmds: &mut Commands) -> Result<Stats, String> {
     })
 }
 
+/// What `bench_maximized` saw.
+struct Maximized {
+    /// Four panes in view, one of them maximized, and restored.
+    tiled: Mem,
+    full: Mem,
+    restored: Mem,
+    /// The covered pane's output, between these two.
+    s0: Stats,
+    s1: Stats,
+    /// The panes' rects and grids, before and after.
+    before: String,
+    after: String,
+    /// The acks say one pane was in view, then all of them.
+    shown_ok: bool,
+}
+
+/// In the driver's tab, alone in its window: three splits, which leave the
+/// driver out of the focus, then the focused pane is maximized over it and
+/// restored, and once more while the driver streams; then they are closed.
+fn bench_maximized(t: &mut Launched, cmds: &mut Commands) -> Result<Maximized, String> {
+    let wait = Duration::from_secs(30);
+    let panes = |t: &mut Launched| -> Result<String, String> {
+        t.wait_line("bench op=panes ", wait)?.ok_or_else(|| "no `bench op=panes` line".into())
+    };
+    let mut before = String::new();
+    for _ in 0..3 {
+        cmds.send(&format!("title split#{}", cmds.next))?;
+        before = panes(t)?;
+        if t.wait_line("bench op=split ", wait)?.is_none() {
+            return Err("no ack for bench:split".into());
+        }
+    }
+    let tiled = sample_stable(t.pid, wait);
+    let on = bench_step(t, cmds, "maximize")?;
+    let full = sample_stable(t.pid, wait);
+    cmds.send(&format!("title maximize#{}", cmds.next))?;
+    let after = panes(t)?;
+    let off = t.wait_line("bench op=maximize ", wait)?.ok_or("no ack for bench:maximize")?;
+    let restored = sample_stable(t.pid, wait);
+    // The output after the samples: its scrollback would count in them.
+    bench_step(t, cmds, "maximize")?;
+    let s0 = bench_stats(t, cmds)?;
+    cmds.send(&format!("stream {STREAM_MS}"))?;
+    bench_sync(t, cmds, "covered", wait)?;
+    let s1 = bench_stats(t, cmds)?;
+    bench_step(t, cmds, "maximize")?;
+    for _ in 0..3 {
+        bench_step(t, cmds, "close")?;
+    }
+    // The focus is the newest pane's after a split and does not move here, so
+    // the lines differ only if a rect or a grid does.
+    let places = |s: &str| s.split_once(" cell=").map_or(String::new(), |(_, p)| p.to_string());
+    Ok(Maximized {
+        tiled,
+        full,
+        restored,
+        s0,
+        s1,
+        before: places(&before),
+        after: places(&after),
+        shown_ok: on == "on=1 shown=1" && off == "on=0 shown=4",
+    })
+}
+
 fn bench_tabs(o: &Opts) -> Result<bool, String> {
     let exe = terminal_exe(o)?;
     let dir = bench_setup("tabs", "bench-shell", &[], "")?;
@@ -1479,6 +1543,7 @@ fn bench_tabs(o: &Opts) -> Result<bool, String> {
     }
     let closed = sample_stable(t.pid, Duration::from_secs(30));
     let threads_closed = named_threads_settle(t.pid, "pty-", threads_idle, Duration::from_secs(10));
+    let max = bench_maximized(&mut t, &mut cmds)?;
     let (kids, log) = t.finish();
 
     let name = exe_name(&exe);
@@ -1493,6 +1558,9 @@ fn bench_tabs(o: &Opts) -> Result<bool, String> {
     }
     print_mem(&format!("{name} after a tab-next round"), after_round, "");
     print_mem(&format!("{name} all closed"), closed, "");
+    print_mem(&format!("{name} 4 panes in a tab"), max.tiled, "");
+    print_mem(&format!("{name} one maximized"), max.full, "");
+    print_mem(&format!("{name} restored"), max.restored, "");
     println!(
         "  children at the peak: {} processes, {:.1} MB private",
         peak_kids.len(),
@@ -1543,8 +1611,31 @@ fn bench_tabs(o: &Opts) -> Result<bool, String> {
         "  pty-* threads: {threads_idle} idle, {threads_peak} at the peak, {threads_closed} after closing: {}",
         verdict(threads_ok)
     );
+    // A covered pane is like a hidden tab's: no frames, a few ticks. The
+    // maximized one is idle.
+    let covered_ms = max.s1.at.duration_since(max.s0.at).as_millis() as u64;
+    let (frames, ticks) = (max.s1.frames - max.s0.frames, max.s1.ticks - max.s0.ticks);
+    let covered_ok = frames == 0 && ticks <= covered_ms / 250 + 1;
+    println!(
+        "  covered pane under output: {frames} frames, {ticks} ticks over {covered_ms} ms: {}",
+        verdict(covered_ok)
+    );
+    // No more memory than with every pane in view, and as before once restored.
+    let over = mb(max.full.private) - mb(max.tiled.private);
+    let back = mb(max.restored.private) - mb(max.tiled.private);
+    let max_mem_ok = over <= ROUND_SLACK_MB && back.abs() <= ROUND_SLACK_MB;
+    println!(
+        "  maximized: {over:+.2} MB, restored: {back:+.2} MB (within {ROUND_SLACK_MB} MB): {}",
+        verdict(max_mem_ok)
+    );
+    let places_ok = max.shown_ok && !max.before.is_empty() && max.before == max.after;
+    println!("  restored panes have their places and grids: {}", verdict(places_ok));
+    if !places_ok {
+        println!("    before {}\n    after  {}", max.before, max.after);
+    }
+    let max_ok = covered_ok && max_mem_ok && places_ok;
     println!("  spawn ms (tab-new, split): {spawn_ms:?}; close ms: {close_ms:?}");
-    Ok(tab_ok && pane_ok && returned && round_ok && frames_ok && ticks_ok && cpu_ok && title_ok && threads_ok)
+    Ok(tab_ok && pane_ok && returned && round_ok && frames_ok && ticks_ok && cpu_ok && title_ok && threads_ok && max_ok)
 }
 
 /// The visible top-level window of process `pid`.
@@ -2890,6 +2981,7 @@ fn main() -> ExitCode {
         Some("blocks-sample") => screenshot::blocks_sample().map(|()| true),
         Some("readme-sample") => screenshot::readme_sample().map(|()| true),
         Some("search-sample") => screenshot::search_sample().map(|()| true),
+        Some("maximized-sample") => screenshot::maximized_sample().map(|()| true),
         Some("palette-sample") => screenshot::palette_sample().map(|()| true),
         Some("links-sample") => screenshot::links_sample().map(|()| true),
         Some("emoji-sample") => screenshot::emoji_sample().map(|()| true),

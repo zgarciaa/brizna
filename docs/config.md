@@ -173,6 +173,7 @@ before the defaults. `"none"` removes a chord.
 | `focus_pane_right` | `ctrl+alt+right` | Focuses the pane to the right. |
 | `focus_pane_up` | `ctrl+alt+up` | Focuses the pane above. |
 | `focus_pane_down` | `ctrl+alt+down` | Focuses the pane below. |
+| `toggle_maximize_pane` | `ctrl+shift+z` | The focused pane fills its tab, or goes back to its place. Moving the focus or splitting also restores it. In the input editor, redo is Ctrl+Y. |
 | `new_window` | `ctrl+shift+n` | Opens a window. |
 | `prev_prompt` | `ctrl+shift+up` | Scrolls to the previous prompt. |
 | `next_prompt` | `ctrl+shift+down` | Scrolls to the next prompt. |

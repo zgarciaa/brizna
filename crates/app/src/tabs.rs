@@ -2,6 +2,7 @@
 //! out (`panes::PaneTree`).
 
 use crate::blocks::{BlockSel, Card, View};
+use crate::chrome::TabLabel;
 use crate::dock::Dock;
 use crate::editor::Editor;
 use crate::history::Walk;
@@ -120,6 +121,8 @@ pub struct Tab {
     /// The last layout, reused: each pane's rect and the dividers.
     pub rects: Vec<(PaneId, Rect)>,
     pub dividers: Vec<Divider>,
+    /// The focused pane takes the whole tab; the tree keeps every place.
+    pub maximized: bool,
     /// The name the user gave it (a rename), shown instead of the
     /// focused pane's title.
     pub name: Option<String>,
@@ -133,6 +136,7 @@ impl Tab {
             tree: PaneTree::new(pane.id),
             rects,
             dividers: Vec::new(),
+            maximized: false,
             name: None,
             panes: vec![pane],
         }
@@ -159,16 +163,24 @@ impl Tab {
         self.panes.iter_mut().filter(|p| panes::rect_of(rects, p.id).is_some())
     }
 
+    pub fn covered_mut(&mut self) -> impl Iterator<Item = &mut Pane> {
+        let rects = &self.rects;
+        self.panes.iter_mut().filter(|p| panes::rect_of(rects, p.id).is_none())
+    }
+
     /// Some pane is covered.
     pub fn covers(&self) -> bool {
         self.rects.len() < self.panes.len()
     }
 
     /// Lays the tree out in `area` and gives each pane its rect; a pane
-    /// whose grid changed resizes its terminal and PTY. Returns whether any
-    /// rect or grid changed.
+    /// whose grid changed resizes its terminal and PTY. With a pane
+    /// maximized only that one has a rect: the covered ones keep the grid
+    /// they had, and their programs see nothing. Returns whether any rect or
+    /// grid changed.
     pub fn lay_out(&mut self, area: Rect, m: &Metrics) -> bool {
-        self.tree.layout(area, m, &mut self.rects, &mut self.dividers);
+        let full = self.maximized.then_some(self.focus);
+        place(&self.tree, full, area, m, &mut self.rects, &mut self.dividers);
         let mut changed = false;
         for &(id, rect) in &self.rects {
             let Some(p) = self.panes.iter_mut().find(|p| p.id == id) else { continue };
@@ -195,6 +207,11 @@ impl Tab {
         &mut self.panes[i]
     }
 
+    /// What the title bar shows for it.
+    pub fn label(&self) -> TabLabel<'_> {
+        TabLabel { title: self.title(), maximized: self.maximized }
+    }
+
     /// Its name if it has one, else the focused pane's title; while that
     /// has none, its cwd's last part, else its program.
     pub fn title(&self) -> &str {
@@ -204,6 +221,22 @@ impl Tab {
         let p = self.focused();
         [&p.title, &p.cwd_name, &p.program].into_iter().find(|s| !s.is_empty()).map_or("", |s| s.as_str())
     }
+}
+
+/// The panes' places in `area`: the tree's, or the whole of it for `full`
+/// (a maximized pane) and none for the rest, with no dividers.
+fn place<L: Copy + PartialEq>(
+    tree: &PaneTree<L>,
+    full: Option<L>,
+    area: Rect,
+    m: &Metrics,
+    rects: &mut Vec<(L, Rect)>,
+    dividers: &mut Vec<Divider>,
+) {
+    let Some(full) = full else { return tree.layout(area, m, rects, dividers) };
+    rects.clear();
+    dividers.clear();
+    rects.push((full, area));
 }
 
 /// A rename's text as the tab's name: trimmed, one line; empty gives the
@@ -246,6 +279,81 @@ mod tests {
         assert_eq!(tab_name("a\r\nb"), Some("a b".into()));
         assert_eq!(tab_name("   "), None);
         assert_eq!(tab_name(""), None);
+    }
+
+    /// Panes 0, 1 right of it, 2 below 1; what `lay_out` does with grids.
+    struct Fake {
+        tree: PaneTree<u32>,
+        rects: Vec<(u32, Rect)>,
+        dividers: Vec<Divider>,
+        grids: [(usize, usize); 3],
+    }
+
+    const M: Metrics = Metrics { cell_w: 10.0, cell_h: 20.0, pad: 12.0, divider: 1.0, hit: 6.0 };
+
+    impl Fake {
+        fn new() -> Self {
+            let mut tree = PaneTree::new(0);
+            assert!(tree.split(0, panes::Dir::Right, 1) && tree.split(1, panes::Dir::Down, 2));
+            Self { tree, rects: Vec::new(), dividers: Vec::new(), grids: [(0, 0); 3] }
+        }
+
+        fn lay(&mut self, full: Option<u32>, area: Rect) {
+            place(&self.tree, full, area, &M, &mut self.rects, &mut self.dividers);
+            for &(id, r) in &self.rects {
+                self.grids[id as usize] = panes::grid(r, &M);
+            }
+        }
+    }
+
+    #[test]
+    fn a_maximized_pane_takes_the_area_and_gives_it_back() {
+        let area = Rect::new(0.0, 36.0, 1000.0, 600.0);
+        let mut t = Fake::new();
+        t.lay(None, area);
+        let (rects, dividers, grids) = (t.rects.clone(), t.dividers.clone(), t.grids);
+        assert_eq!((rects.len(), dividers.len()), (3, 2));
+        // One rect, the whole area, and no dividers; the covered panes keep
+        // their grids.
+        t.lay(Some(1), area);
+        assert_eq!((t.rects.as_slice(), t.dividers.len()), ([(1, area)].as_slice(), 0));
+        assert_eq!((t.grids[0], t.grids[2]), (grids[0], grids[2]));
+        assert_eq!(t.grids[1], panes::grid(area, &M));
+        t.lay(None, area);
+        assert_eq!((t.rects, t.dividers, t.grids), (rects, dividers, grids));
+    }
+
+    #[test]
+    fn a_new_area_reaches_the_covered_panes_on_restore() {
+        let (area, wide) = (Rect::new(0.0, 36.0, 1000.0, 600.0), Rect::new(0.0, 36.0, 1600.0, 900.0));
+        let mut t = Fake::new();
+        t.lay(None, area);
+        let before = t.grids;
+        t.lay(Some(0), area);
+        t.lay(Some(0), wide);
+        assert_eq!(t.grids[0], panes::grid(wide, &M));
+        assert_eq!(t.grids[1..], before[1..]);
+        t.lay(None, wide);
+        let mut fresh = Fake::new();
+        fresh.lay(None, wide);
+        assert_eq!((t.rects, t.grids), (fresh.rects, fresh.grids));
+    }
+
+    #[test]
+    fn closing_the_maximized_pane_gives_its_place_to_the_sibling() {
+        let area = Rect::new(0.0, 36.0, 1000.0, 600.0);
+        let mut t = Fake::new();
+        t.lay(Some(1), area);
+        assert!(t.tree.remove(1).is_some());
+        t.lay(None, area);
+        assert_eq!((t.rects.len(), t.dividers.len()), (2, 1));
+        assert!(panes::rect_of(&t.rects, 1).is_none());
+        // With one pane left, maximized or not is the same.
+        assert!(t.tree.remove(2).is_some());
+        t.lay(None, area);
+        assert_eq!(t.rects, [(0, area)]);
+        t.lay(Some(0), area);
+        assert_eq!(t.rects, [(0, area)]);
     }
 
     #[test]

@@ -36,6 +36,8 @@ pub enum Action {
     SplitDown,
     /// Ctrl+Alt+arrows.
     FocusPane(Toward),
+    /// Ctrl+Shift+Z: the focused pane takes its whole tab, or gives it back.
+    ToggleMaximizePane,
     /// Ctrl+Shift+N: a new window with one tab.
     NewWindow,
     /// Ctrl+Shift+Up: the previous prompt at the pane's top row (not on
@@ -59,7 +61,7 @@ pub enum Action {
 
 /// The config's name of each action but `CancelDrag` (`none` removes a
 /// chord).
-const NAMES: [(&str, Action); 26] = [
+const NAMES: [(&str, Action); 27] = [
     ("new_tab", Action::NewTab),
     ("close_pane", Action::ClosePane),
     ("next_tab", Action::NextTab),
@@ -79,6 +81,7 @@ const NAMES: [(&str, Action); 26] = [
     ("focus_pane_right", Action::FocusPane(Toward::Right)),
     ("focus_pane_up", Action::FocusPane(Toward::Up)),
     ("focus_pane_down", Action::FocusPane(Toward::Down)),
+    ("toggle_maximize_pane", Action::ToggleMaximizePane),
     ("new_window", Action::NewWindow),
     ("prev_prompt", Action::PrevPrompt),
     ("next_prompt", Action::NextPrompt),
@@ -91,7 +94,7 @@ const NAMES: [(&str, Action); 26] = [
 /// The default bindings, in the order their labels are taken (an action's
 /// first chord is the one the palette shows). `DEFAULT_TOML`'s commented
 /// `[keys]` lists the same (a test checks).
-const DEFAULTS: [(&str, Action); 28] = [
+const DEFAULTS: [(&str, Action); 29] = [
     ("ctrl+shift+t", Action::NewTab),
     ("ctrl+shift+w", Action::ClosePane),
     ("ctrl+tab", Action::NextTab),
@@ -111,6 +114,7 @@ const DEFAULTS: [(&str, Action); 28] = [
     ("ctrl+alt+right", Action::FocusPane(Toward::Right)),
     ("ctrl+alt+up", Action::FocusPane(Toward::Up)),
     ("ctrl+alt+down", Action::FocusPane(Toward::Down)),
+    ("ctrl+shift+z", Action::ToggleMaximizePane),
     ("ctrl+shift+n", Action::NewWindow),
     ("ctrl+shift+up", Action::PrevPrompt),
     ("ctrl+shift+down", Action::NextPrompt),
@@ -392,7 +396,7 @@ impl Keymap {
 /// table). A new variant fails to compile in `_every_variant` until it is
 /// added here.
 #[cfg(test)]
-pub const ALL: [Action; 27] = [
+pub const ALL: [Action; 28] = [
     Action::NewTab,
     Action::ClosePane,
     Action::NextTab,
@@ -413,6 +417,7 @@ pub const ALL: [Action; 27] = [
     Action::FocusPane(Toward::Right),
     Action::FocusPane(Toward::Up),
     Action::FocusPane(Toward::Down),
+    Action::ToggleMaximizePane,
     Action::NewWindow,
     Action::PrevPrompt,
     Action::NextPrompt,
@@ -435,6 +440,7 @@ fn _every_variant(a: Action) {
         | Action::SplitRight
         | Action::SplitDown
         | Action::FocusPane(_)
+        | Action::ToggleMaximizePane
         | Action::NewWindow
         | Action::PrevPrompt
         | Action::NextPrompt
@@ -501,6 +507,7 @@ mod tests {
             (arrow(NamedKey::ArrowRight), code(KeyCode::ArrowRight), CTRL_ALT, Action::FocusPane(Toward::Right)),
             (arrow(NamedKey::ArrowUp), code(KeyCode::ArrowUp), CTRL_ALT, Action::FocusPane(Toward::Up)),
             (arrow(NamedKey::ArrowDown), code(KeyCode::ArrowDown), CTRL_ALT, Action::FocusPane(Toward::Down)),
+            (ch("Z"), code(KeyCode::KeyZ), CTRL_SHIFT, Action::ToggleMaximizePane),
             (arrow(NamedKey::ArrowUp), code(KeyCode::ArrowUp), CTRL_SHIFT, Action::PrevPrompt),
             (arrow(NamedKey::ArrowDown), code(KeyCode::ArrowDown), CTRL_SHIFT, Action::NextPrompt),
             (ch("C"), code(KeyCode::KeyC), CTRL_SHIFT, Action::Copy),
@@ -555,6 +562,8 @@ mod tests {
             (ch("v"), code(KeyCode::KeyV), Mods::default()),
             // Ctrl+Shift+digits stay with the shell.
             (ch("!"), code(KeyCode::Digit1), CTRL_SHIFT),
+            // Ctrl+Z undoes in the editor and suspends in a shell.
+            (ch("z"), code(KeyCode::KeyZ), CTRL),
             // Ctrl+N is the next history line in readline.
             (ch("n"), code(KeyCode::KeyN), CTRL),
             // Ctrl+D is EOF, Ctrl+E end of line.
