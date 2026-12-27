@@ -776,7 +776,8 @@ impl D3D11Gpu {
         match self.build(scene, panes.clone()) {
             Ok(()) => {}
             Err(Build::Failed(e)) => return Err(e),
-            // The atlas was full and got cleared: rebuild once with a fresh atlas.
+            // The atlas was full (or held dead glyphs) and got cleared:
+            // rebuild once with a fresh atlas, which can still grow.
             Err(Build::AtlasReset) => match self.build(scene, panes) {
                 Ok(()) => {}
                 Err(Build::Failed(e)) => return Err(e),
@@ -851,6 +852,11 @@ impl Renderer for D3D11Gpu {
     fn release_font(&mut self, id: FontId) {
         if self.text.release(id) {
             self.cache.remove_set(id.index());
+            // Larger text needs a fraction of the instances of a small one:
+            // the next frame makes room for its own.
+            self.instances = Vec::new();
+            self.inst_buf = None;
+            self.inst_cap = 0;
             // A scale change: the color glyphs at the old size are dead
             // space, and the live sets draw theirs again on demand.
             self.drop_color_atlas();
@@ -1394,6 +1400,34 @@ mod tests {
         assert!(!gpu.cache.stale());
         let a3 = a.draw(&mut gpu, &scene_a, std::iter::once(&frame));
         assert!(a1.0 == a3.0, "redrawn after the trim");
+    }
+
+    #[test]
+    fn many_text_sizes_do_not_grow_the_atlas() {
+        let mut gpu = warp();
+        let target = Target::new(&gpu);
+        let mut frame = pane(Rect::new(0.0, 0.0, W as f32, H as f32), 26, 2, BLACK, BLACK);
+        for (i, c) in frame.cells.iter_mut().enumerate() {
+            c.ch = 'A' as u32 + i as u32 % 58;
+        }
+        let mut set = FontId::default();
+        let mut draw = |gpu: &mut D3D11Gpu, px: f32| {
+            gpu.release_font(set);
+            set = gpu.font(px, 1.2, 13.0).unwrap();
+            let scene = Scene { clear: BLACK, font: set, ..Default::default() };
+            target.draw(gpu, &scene, std::iter::once(&frame))
+        };
+        let first = draw(&mut gpu, 20.0);
+        // 52 glyphs of each size: dozens of sizes would fill 512x512 many
+        // times over.
+        for _ in 0..4 {
+            for px in 10..32 {
+                draw(&mut gpu, px as f32);
+            }
+        }
+        assert_eq!(gpu.cache.size(), atlas::INITIAL_SIZE);
+        // The glyphs drawn again after a clear are the same.
+        assert!(draw(&mut gpu, 20.0).0 == first.0);
     }
 
     /// Columns with ink (red > 128) in an image.

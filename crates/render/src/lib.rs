@@ -96,6 +96,10 @@ impl Frame {
         self.cols = cols;
         self.rows = rows;
         self.cells.clear();
+        // Small text leaves room for many times the cells of large one.
+        if self.cells.capacity() > 2 * cols * rows {
+            self.cells = Vec::new();
+        }
         self.cells.resize(cols * rows, FrameCell { bg: self.default_bg, ..Default::default() });
         true
     }
@@ -165,8 +169,8 @@ pub trait Renderer {
     /// `release_font` gives back.
     fn font(&mut self, px: f32, line_height: f32, ui_px: f32) -> Result<FontId>;
     /// Gives back a reference to set `id`; the last one removes the set and
-    /// its cached glyphs (their atlas space comes back at the next atlas
-    /// reset or `trim`) and the color atlas, whose glyphs every live set
+    /// its cached glyphs (their atlas space comes back when there is no room
+    /// left, or at `trim`) and the color atlas, whose glyphs every live set
     /// draws again on demand.
     fn release_font(&mut self, id: FontId);
     /// The font families asked, in order, for a char Hack lacks before the
