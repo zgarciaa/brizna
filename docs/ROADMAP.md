@@ -121,6 +121,14 @@ and each tab's shell are reported separately (every Windows terminal needs them)
   closed without its user; uninstalling keeps the data unless told
   otherwise; idle still < 35 MB and first frame < 150 ms.* Design and results:
   [phase-5/](phase-5/README.md).
+- **Phase 6 — Everyday use** (proposed 2026-12-27, for 0.3.0): a pane that
+  fills its tab for a while, the text size with Ctrl and the wheel, the
+  machine's shells in the palette, a mark on the tab when a long command
+  finishes out of sight, copying links, paths and hashes from the keyboard, and
+  a configurable font family. *Gate: each of the six works from the keyboard or
+  with one line of config; none costs memory at idle or while it is closed; a
+  configured font < 2 MB; idle still < 35 MB and first frame < 150 ms, also
+  with it.* Design: [phase-6/](phase-6/README.md).
 
 ## Performance
 
