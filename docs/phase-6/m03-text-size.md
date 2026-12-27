@@ -101,3 +101,36 @@ still its own, and it gets its set when it changes size with one free.
 - Assumed: that a refit of every pane fits in a frame with full scrollbacks. The
   recount reads headers and copies nothing, but nobody has measured it at this
   rate. If it does not, the hidden tabs refit when the size settles.
+
+## Results
+
+Measured 2026-12-27 on the release build, at 125 %, with the machine idle.
+
+| Check | Result |
+|---|---|
+| Unit tests | **Pass**: a full scrollback there and back with its blocks, output in between, the cap; the stale atlas; steps, limits and notches |
+| Text and scrollback, 17 to 6 to 72 to 17 | every row there: 10,031 of 10,000 (24,490 at 72) |
+| Memory after it, full 10,000-line scrollback | **Over**: +1.24 to +1.38 MB in three runs, against 1 MB |
+| Glyph atlas | 256 KiB before and at the end |
+| Longest frame | 8.2 ms (budget 16), of which the refit is 1.8 ms at most |
+| Bursts of 11, 66 and 30 notches | one change each |
+| Bundled ConPTY | the same figures |
+| Allocations | once settled, 0 in 292 of 296 frames with output; before any change, in 293 of 295 |
+| First frame, 20 launches against 0.2.1 | median 102.5 ms against 104 ms |
+| 100 and 150 % | not run: left for the [gate](m08-gate.md) |
+| By hand | **pending** |
+
+- **The memory.** It is not a leak: the first pass leaves it and more passes add
+  nothing. Bursts leave under 0.1 MB; going size by size leaves the rest. brizna's
+  own live allocations account for under 0.2 MB of it. Minimizing gave back about
+  0.5 MB in one run and 0.4 MB in another, so part is the graphics driver's.
+- What grew with the 6 px grid and stayed (+2.1 MB at first) now shrinks: the
+  instance buffer when a font set goes, and the cells of the panes and of the
+  screens when more than half is spare.
+- **Hidden tabs refit with the visible one.** The bench has one full pane, at 1.2 ms
+  a refit. Several full panes add up, and that sum was not measured.
+- Back at the configured size, up to a screen of rows may stay past
+  `scrollback.lines` until the next row is pushed: they are the ones the shorter
+  screen gave up.
+- A window gives its font set back before taking the new one. With four sets in use
+  it gets the one it leaves, instead of the nearest.

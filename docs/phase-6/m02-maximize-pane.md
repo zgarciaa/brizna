@@ -90,7 +90,7 @@ Measured 2026-12-27 on the release build, inbox ConPTY, at 125 %.
 | Check | Result |
 |---|---|
 | Unit tests (`tabs.rs`) | **Pass**: the rect and the grids, a new area, the maximized pane closing. They run on the layout alone: a `Tab` needs a real PTY |
-| Four panes, one maximized, restored | 11.0, 11.1 and 11.0 MB private; every rect and grid as before |
+| Four panes, one maximized, restored | 11.0, 11.1 and 11.0 MB private (maximized +0.08 to +0.21 MB in four runs, against 0.2); every rect and grid as before |
 | 3.5 s of output in a covered pane | 0 frames, 14 ticks |
 | Per tab, per pane | 0.27 and 0.22 MB |
 | Allocations | 0 per frame once settled, with output in the maximized and the covered pane |
