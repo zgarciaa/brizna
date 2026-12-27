@@ -372,6 +372,9 @@ struct WindowState {
     /// Inner size in logical px when last not maximized: what
     /// `window.toml` keeps when the window closes.
     normal_size: LogicalSize<f64>,
+    /// Inner size in physical px when last not minimized: the panes keep
+    /// it while the window has none (0×0).
+    last_size: PhysicalSize<u32>,
 }
 
 /// A tab's name being edited in place (a double click on it, or the
@@ -475,9 +478,11 @@ impl WindowState {
         }
     }
 
-    /// The area below the title bar, which each tab's panes share.
+    /// The area below the title bar, which each tab's panes share. While
+    /// minimized it is the one before: a pane whose shell ends then gives
+    /// its space to the others, and grids of 1×1 would lose their scrollback.
     fn tab_area(&self) -> Rect {
-        pane_rect(self.window.inner_size(), self.chrome.layout.get().bar)
+        pane_rect(laid_out_size(self.window.inner_size(), self.last_size), self.chrome.layout.get().bar)
     }
 
     /// Lays tab `t` out again (see `Tab::lay_out`); with `bench` a change is
@@ -797,6 +802,11 @@ impl Outbox {
 
 /// Size of the UI text (tab titles), logical px.
 const UI_FONT_PX: f32 = 13.0;
+
+/// The window size to lay panes out for: `now`, or `last` while minimized.
+fn laid_out_size(now: PhysicalSize<u32>, last: PhysicalSize<u32>) -> PhysicalSize<u32> {
+    if now.width == 0 || now.height == 0 { last } else { now }
+}
 
 /// A tab's area: the client area below the title bar.
 fn pane_rect(size: PhysicalSize<u32>, bar: f32) -> Rect {
@@ -1449,6 +1459,7 @@ impl App {
             rename: None,
             tip: None,
             normal_size: open_size,
+            last_size: size,
         });
         let w = self.windows.len() - 1;
         self.draw(w);
@@ -2119,6 +2130,7 @@ impl App {
             return;
         }
         let win = &mut self.windows[w];
+        win.last_size = size;
         if !chrome::is_maximized(win.hwnd) {
             win.normal_size = size.to_logical(win.scale);
         }
@@ -5056,6 +5068,14 @@ mod tests {
         assert_eq!(next_text_size(72.0, Some(5.0), 17.0), 72.0);
         assert_eq!(next_text_size(6.0, Some(-1.0), 17.0), 6.0);
         assert_eq!(next_text_size(40.0, None, 17.5), 17.5);
+    }
+
+    #[test]
+    fn a_minimized_window_lays_out_at_its_last_size() {
+        let last = PhysicalSize::new(1750, 1000);
+        assert_eq!(laid_out_size(PhysicalSize::new(0, 0), last), last);
+        let now = PhysicalSize::new(800, 600);
+        assert_eq!(laid_out_size(now, last), now);
     }
 
     #[test]
