@@ -164,4 +164,14 @@ impl Session {
         self.term.lock().resize(cols, rows);
         let _ = self.pty.resize(cols as u16, rows as u16);
     }
+
+    /// `resize` for a new cell size: the text is the same, so none of the
+    /// scrollback is lost (`Term::resize_text`). The program hears of it only
+    /// if its grid changed (`pty`).
+    pub fn resize_text(&self, cols: usize, rows: usize, configured: bool, pty: bool) {
+        self.term.lock().resize_text(cols, rows, configured);
+        if pty {
+            let _ = self.pty.resize(cols as u16, rows as u16);
+        }
+    }
 }

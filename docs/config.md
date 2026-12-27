@@ -174,6 +174,9 @@ before the defaults. `"none"` removes a chord.
 | `focus_pane_up` | `ctrl+alt+up` | Focuses the pane above. |
 | `focus_pane_down` | `ctrl+alt+down` | Focuses the pane below. |
 | `toggle_maximize_pane` | `ctrl+shift+z` | The focused pane fills its tab, or goes back to its place. Moving the focus or splitting also restores it. In the input editor, redo is Ctrl+Y. |
+| `larger_text` | `ctrl+plus` | Makes the text of the window one pixel larger, up to 72. So does Ctrl and the wheel over a pane. |
+| `smaller_text` | `ctrl+minus` | Makes it one pixel smaller, down to 6. |
+| `reset_text_size` | `ctrl+0` | Goes back to `[font] size`. |
 | `new_window` | `ctrl+shift+n` | Opens a window. |
 | `prev_prompt` | `ctrl+shift+up` | Scrolls to the previous prompt. |
 | `next_prompt` | `ctrl+shift+down` | Scrolls to the next prompt. |
@@ -184,6 +187,12 @@ before the defaults. `"none"` removes a chord.
 
 In a full-screen program such as vim, `search`, `prev_prompt` and
 `next_prompt` do nothing and their keys go to the program.
+
+The text size is the window's, for all its tabs, and lasts until it closes or
+a different `[font] size` is saved. If a program uses one of its keys,
+`"ctrl+minus" = "none"` gives it back. The wheel is not in `[keys]`: with Ctrl
+it changes the size also over a program that reads the mouse, and with
+Ctrl+Shift it scrolls.
 
 ### Chords
 

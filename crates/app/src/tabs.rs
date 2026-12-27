@@ -28,6 +28,9 @@ pub struct Pane {
     /// The grid size the PTY has, also while the frame is released.
     pub cols: usize,
     pub rows: usize,
+    /// The cell the grid was laid out with, physical px: a covered pane may
+    /// be behind its window's text size.
+    pub cell: (f32, f32),
     /// The last OSC 0/2 title, reused across updates.
     pub title: String,
     /// File stem of the shell (`pwsh`), the title until the shell sets one
@@ -71,14 +74,22 @@ pub struct Pane {
 
 impl Pane {
     /// A pane for a new session, drawn into `frame` at a grid of
-    /// `cols`×`rows`.
-    pub fn new(id: PaneId, session: Session, frame: Frame, (cols, rows): (usize, usize), program: String) -> Self {
+    /// `cols`×`rows` with the cell of `m`.
+    pub fn new(
+        id: PaneId,
+        session: Session,
+        frame: Frame,
+        (cols, rows): (usize, usize),
+        m: &Metrics,
+        program: String,
+    ) -> Self {
         Self {
             id,
             session,
             frame,
             cols,
             rows,
+            cell: (m.cell_w, m.cell_h),
             title: String::new(),
             program,
             cwd_name: String::new(),
@@ -176,9 +187,11 @@ impl Tab {
     /// Lays the tree out in `area` and gives each pane its rect; a pane
     /// whose grid changed resizes its terminal and PTY. With a pane
     /// maximized only that one has a rect: the covered ones keep the grid
-    /// they had, and their programs see nothing. Returns whether any rect or
-    /// grid changed.
-    pub fn lay_out(&mut self, area: Rect, m: &Metrics) -> bool {
+    /// they had, and their programs see nothing. A new cell size is a change
+    /// of the text size, `configured` when it is the config's: the panes keep
+    /// their whole scrollback through it. Returns whether any rect or grid
+    /// changed.
+    pub fn lay_out(&mut self, area: Rect, m: &Metrics, configured: bool) -> bool {
         let full = self.maximized.then_some(self.focus);
         place(&self.tree, full, area, m, &mut self.rects, &mut self.dividers);
         let mut changed = false;
@@ -189,11 +202,15 @@ impl Tab {
                 changed = true;
             }
             let (cols, rows) = panes::grid(rect, m);
-            if (cols, rows) != (p.cols, p.rows) {
-                (p.cols, p.rows) = (cols, rows);
+            let refit = (cols, rows) != (p.cols, p.rows);
+            (p.cols, p.rows) = (cols, rows);
+            if p.cell != (m.cell_w, m.cell_h) {
+                p.cell = (m.cell_w, m.cell_h);
+                p.session.resize_text(cols, rows, configured, refit);
+            } else if refit {
                 p.session.resize(cols, rows);
-                changed = true;
             }
+            changed |= refit;
         }
         changed
     }

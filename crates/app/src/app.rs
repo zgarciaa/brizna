@@ -102,6 +102,7 @@ enum BenchOp {
     Close,
     TabNext,
     Maximize,
+    TextSize,
     Stats,
     Cloak,
     Uncloak,
@@ -146,6 +147,7 @@ impl BenchOp {
             "close" => Self::Close,
             "tab-next" => Self::TabNext,
             "maximize" => Self::Maximize,
+            "text-size" => Self::TextSize,
             "stats" => Self::Stats,
             "cloak" => Self::Cloak,
             "uncloak" => Self::Uncloak,
@@ -186,6 +188,7 @@ impl BenchOp {
             Self::Close => "close",
             Self::TabNext => "tab-next",
             Self::Maximize => "maximize",
+            Self::TextSize => "text-size",
             Self::Stats => "stats",
             Self::Cloak => "cloak",
             Self::Uncloak => "uncloak",
@@ -293,6 +296,11 @@ struct WindowState {
     font: FontId,
     cell: CellMetrics,
     ui: UiMetrics,
+    /// The text size of this window, logical px; `None` is the config's.
+    text_size: Option<f32>,
+    /// The size asked for and not applied yet, and by how many steps: the
+    /// next frame applies them all at once (`apply_text_size`).
+    text_next: Option<(f32, u32)>,
     /// The window's UI primitives, refilled every frame.
     scene: Scene,
     /// The title bar's layout and pointer state, shared with its subclass.
@@ -424,6 +432,49 @@ impl WindowState {
         Metrics::new(self.cell.width as f32, self.cell.height as f32, pad, self.scale)
     }
 
+    /// The size of the window's text, logical px.
+    fn text_px(&self, cfg: &Config) -> f32 {
+        self.text_size.unwrap_or(cfg.font.size)
+    }
+
+    /// Asks for text `by` steps larger, or for the configured size (`None`),
+    /// at the next frame.
+    fn step_text_size(&mut self, by: Option<f32>, cfg: &Config) {
+        let (at, steps) = self.text_next.unwrap_or((self.text_px(cfg), 0));
+        self.text_next = Some((next_text_size(at, by, cfg.font.size), steps + 1));
+        self.redraw();
+    }
+
+    /// Applies the text size asked for since the last frame, if it is another
+    /// one: the font set, then every tab's grids. The bar and the interface's
+    /// text do not change.
+    fn apply_text_size(&mut self, gpu: Option<&mut D3D11Gpu>, cfg: &Config, bench: bool) {
+        let Some((size, steps)) = self.text_next.take() else { return };
+        if size == self.text_px(cfg) {
+            return;
+        }
+        let since = Instant::now();
+        self.text_size = (size != cfg.font.size).then_some(size);
+        self.apply_layout(gpu, cfg, true, false);
+        // Hidden tabs too: their shells reflow now, not when shown.
+        for t in 0..self.tabs.len() {
+            self.lay_out_tab(t, cfg, bench);
+        }
+        self.mark_drawn_dirty();
+        if bench {
+            let p = self.pane();
+            eprintln!(
+                "bench op=text-size window={} size={size} steps={steps} cols={} rows={} cell={}x{} us={}",
+                self.num,
+                p.cols,
+                p.rows,
+                self.cell.width,
+                self.cell.height,
+                since.elapsed().as_micros()
+            );
+        }
+    }
+
     /// The area below the title bar, which each tab's panes share.
     fn tab_area(&self) -> Rect {
         pane_rect(self.window.inner_size(), self.chrome.layout.get().bar)
@@ -433,7 +484,7 @@ impl WindowState {
     /// logged as `bench op=panes`.
     fn lay_out_tab(&mut self, t: usize, cfg: &Config, bench: bool) -> bool {
         let (area, m) = (self.tab_area(), self.metrics(cfg));
-        let changed = self.tabs[t].lay_out(area, &m);
+        let changed = self.tabs[t].lay_out(area, &m, self.text_size.is_none());
         if bench && changed {
             log_panes(t, &self.tabs[t], &m);
         }
@@ -524,28 +575,32 @@ impl WindowState {
         }
     }
 
-    /// Takes the font set for the current scale from `gpu` (and its
-    /// metrics). The caller gives back the old one, if any.
+    /// Takes the font set for the window's text size and scale from `gpu`
+    /// (and its metrics). The caller gives back the old one, if any.
     fn take_font(&mut self, gpu: &mut D3D11Gpu, cfg: &Config) -> Result<(), RenderError> {
         let s = self.scale as f32;
-        self.font = gpu.font(cfg.font.size * s, cfg.font.line_height, UI_FONT_PX * s)?;
+        self.font = gpu.font(self.text_px(cfg) * s, cfg.font.line_height, UI_FONT_PX * s)?;
         (self.cell, self.ui) = (gpu.cell_metrics(self.font), gpu.ui_metrics(self.font));
         Ok(())
     }
 
     /// Applies the configured padding to every pane and, if `font`, takes
-    /// the font set for the current scale and gives the old one back.
+    /// the font set for the current size and scale and gives the old one
+    /// back.
     fn apply_layout(&mut self, gpu: Option<&mut D3D11Gpu>, cfg: &Config, font: bool, bench: bool) {
         let pad = (cfg.window.padding as f64 * self.scale).round() as f32;
         for p in self.tabs.iter_mut().flat_map(|t| t.panes.iter_mut()) {
             p.frame.padding = [pad, pad];
         }
         let Some(gpu) = gpu.filter(|_| font) else { return };
-        let old = self.font;
-        match self.take_font(gpu, cfg) {
-            Ok(()) => gpu.release_font(old),
-            Err(e) => eprintln!("font: {e}"),
+        // Before the new one is taken: with every set in use, the one this
+        // window leaves is the one it gets.
+        gpu.release_font(self.font);
+        if let Err(e) = self.take_font(gpu, cfg) {
+            eprintln!("font: {e}");
         }
+        // The caret's cell is somewhere else now.
+        self.ime_caret = None;
         if bench {
             eprintln!(
                 "bench op=font window={} set={} cell={}x{} scale={}",
@@ -871,6 +926,8 @@ struct Mouse {
     scrollbar_hover: Option<PaneId>,
     /// Scroll not applied yet, in lines (fractions from touchpads).
     wheel: f64,
+    /// The same with Ctrl, in notches: the text size's.
+    size_wheel: f64,
     /// A press on the tab strip that acts on its release over the same
     /// element: a ✕ or the new-tab button (left), a tab (middle).
     bar_press: Option<(MouseButton, TabHit)>,
@@ -946,8 +1003,26 @@ fn cursor_icon(divider: Option<Dir>) -> CursorIcon {
     }
 }
 
+/// The text size after a step of `by` px from `at`, within the config's
+/// limits; `None` is the configured one.
+fn next_text_size(at: f32, by: Option<f32>, configured: f32) -> f32 {
+    by.map_or(configured, |by| (at + by).clamp(brizna_config::FONT_SIZE.0, brizna_config::FONT_SIZE.1))
+}
+
 /// Lines one wheel notch scrolls locally; a report is one notch.
 const LINES_PER_NOTCH: f64 = 3.0;
+
+/// Adds a wheel event's `notches` to `left` and takes the whole ones out. A
+/// turn the other way starts from zero.
+fn take_notches(left: &mut f64, notches: f64) -> f64 {
+    if *left * notches < 0.0 {
+        *left = 0.0;
+    }
+    *left += notches;
+    let whole = left.trunc();
+    *left -= whole;
+    whole
+}
 
 pub struct App {
     cfg: Config,
@@ -1324,7 +1399,7 @@ impl App {
         }
         window.set_title(&program);
         let frame = Frame { padding: [pad, pad], rect, ..Default::default() };
-        let pane = Pane::new(id, session, frame, (cols, rows), program);
+        let pane = Pane::new(id, session, frame, (cols, rows), &m, program);
         let num = self.next_window;
         self.next_window += 1;
         self.windows.push(WindowState {
@@ -1336,6 +1411,8 @@ impl App {
             font,
             cell,
             ui,
+            text_size: None,
+            text_next: None,
             scene: Scene::default(),
             chrome,
             ui_sample: false,
@@ -1492,6 +1569,7 @@ impl App {
         let since = self.bench.then(Instant::now);
         let drawn = {
             brizna_trace::span!("frame");
+            self.windows[w].apply_text_size(self.gpu.as_mut(), &self.cfg, self.bench);
             self.build_frame(w);
             self.draw_scene(w)
         };
@@ -2121,6 +2199,7 @@ impl App {
             return;
         }
         let font = new.font != old.font;
+        let size = new.font.size != old.font.size;
         let padding = new.window.padding != old.window.padding;
         let scrollback = new.scrollback.lines != old.scrollback.lines;
         let theme = new.theme != old.theme;
@@ -2137,6 +2216,12 @@ impl App {
             }
         }
         self.cfg = new;
+        if size {
+            // A size saved in the config wins over the windows' own.
+            for win in &mut self.windows {
+                (win.text_size, win.text_next) = (None, None);
+            }
+        }
         if theme {
             // A theme saved in the config wins over the palette's.
             self.theme_override = None;
@@ -2232,7 +2317,7 @@ impl App {
         };
         let frame = Frame { padding: [m.pad, m.pad], rect, ..Default::default() };
         let win = &mut self.windows[w];
-        win.tabs.push(Tab::new(Pane::new(id, session, frame, (cols, rows), program)));
+        win.tabs.push(Tab::new(Pane::new(id, session, frame, (cols, rows), &m, program)));
         if self.bench {
             log_panes(win.tabs.len() - 1, &win.tabs[win.tabs.len() - 1], &m);
         }
@@ -2294,7 +2379,7 @@ impl App {
             }
         };
         let frame = Frame { padding: [m.pad, m.pad], rect, ..Default::default() };
-        win.tabs[t].panes.push(Pane::new(id, session, frame, (cols, rows), program));
+        win.tabs[t].panes.push(Pane::new(id, session, frame, (cols, rows), &m, program));
         if bench {
             log_panes(t, &win.tabs[t], &m);
             eprintln!("bench op=split panes={} spawn_ms={spawn_ms} dir={dir_name}", total + 1);
@@ -2527,6 +2612,9 @@ impl App {
                 let on = !win.tabs[active].maximized;
                 self.windows[w].set_maximized(active, on, &self.cfg, self.bench);
             }
+            KeyAction::LargerText => self.windows[w].step_text_size(Some(1.0), &self.cfg),
+            KeyAction::SmallerText => self.windows[w].step_text_size(Some(-1.0), &self.cfg),
+            KeyAction::ResetTextSize => self.windows[w].step_text_size(None, &self.cfg),
             // A direction needs every pane's place: a maximized one goes back
             // to its own first.
             KeyAction::FocusPane(toward) => {
@@ -3106,6 +3194,21 @@ impl App {
                 let win = &self.windows[w];
                 let tab = &win.tabs[win.active];
                 eprintln!("bench op=maximize on={} shown={}", u8::from(tab.maximized), tab.shown().count());
+                return;
+            }
+            // `<n>...`: that many wheel notches each, one after another before
+            // any frame; `reset` is Ctrl+0. Logged by the frame that applies
+            // them; acked here with the size when there is nothing to apply.
+            BenchOp::TextSize => {
+                let win = &mut self.windows[w];
+                for a in args.split_whitespace() {
+                    win.step_text_size(a.parse::<f32>().ok(), &self.cfg);
+                }
+                let at = win.text_px(&self.cfg);
+                if win.text_next.is_none_or(|(size, _)| size == at) {
+                    let (n, p) = (win.num, win.pane());
+                    eprintln!("bench op=text-size window={n} size={at} steps=0 cols={} rows={}", p.cols, p.rows);
+                }
                 return;
             }
             BenchOp::Stats => {
@@ -4625,6 +4728,19 @@ impl App {
         }
         // The pane under the pointer, focused or not; none over a divider.
         let Some(id) = win.pointer_pane() else { return };
+        // With Ctrl the wheel changes the text size, whatever runs in the
+        // pane; with Shift too it scrolls.
+        if win.modifiers.control_key() && !win.modifiers.shift_key() && !win.modifiers.alt_key() {
+            let notches = match delta {
+                MouseScrollDelta::LineDelta(_, y) => y as f64,
+                MouseScrollDelta::PixelDelta(p) => p.y / (win.cell.height as f64 * LINES_PER_NOTCH),
+            };
+            let steps = take_notches(&mut win.mouse.size_wheel, notches);
+            if steps != 0.0 {
+                win.step_text_size(Some(steps as f32), &self.cfg);
+            }
+            return;
+        }
         win.mouse.wheel += match delta {
             MouseScrollDelta::LineDelta(_, y) => y as f64 * LINES_PER_NOTCH,
             MouseScrollDelta::PixelDelta(p) => p.y / win.cell.height as f64,
@@ -4931,6 +5047,28 @@ pub fn run(start: Instant, cwd: Option<std::path::PathBuf>) -> Result<(), String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_size_steps_within_the_limits() {
+        assert_eq!(next_text_size(17.0, Some(1.0), 17.0), 18.0);
+        assert_eq!(next_text_size(17.5, Some(-2.0), 17.5), 15.5);
+        assert_eq!(next_text_size(71.5, Some(1.0), 17.0), 72.0);
+        assert_eq!(next_text_size(72.0, Some(5.0), 17.0), 72.0);
+        assert_eq!(next_text_size(6.0, Some(-1.0), 17.0), 6.0);
+        assert_eq!(next_text_size(40.0, None, 17.5), 17.5);
+    }
+
+    #[test]
+    fn wheel_notches_add_up() {
+        let mut left = 0.0;
+        // A touchpad: fractions of a notch.
+        let took: Vec<f64> = [0.25; 9].iter().map(|&n| take_notches(&mut left, n)).collect();
+        assert_eq!(took, [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        // The other way: what was left does not count against it.
+        assert_eq!(take_notches(&mut left, -1.0), -1.0);
+        assert_eq!(left, 0.0);
+        assert_eq!(take_notches(&mut left, 3.0), 3.0);
+    }
 
     #[test]
     fn bench_key_bytes_encode_a_press_and_release() {

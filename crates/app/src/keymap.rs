@@ -38,6 +38,11 @@ pub enum Action {
     FocusPane(Toward),
     /// Ctrl+Shift+Z: the focused pane takes its whole tab, or gives it back.
     ToggleMaximizePane,
+    /// Ctrl++ and Ctrl+-: the window's text a step larger or smaller.
+    LargerText,
+    SmallerText,
+    /// Ctrl+0: back to the configured size.
+    ResetTextSize,
     /// Ctrl+Shift+N: a new window with one tab.
     NewWindow,
     /// Ctrl+Shift+Up: the previous prompt at the pane's top row (not on
@@ -61,7 +66,7 @@ pub enum Action {
 
 /// The config's name of each action but `CancelDrag` (`none` removes a
 /// chord).
-const NAMES: [(&str, Action); 27] = [
+const NAMES: [(&str, Action); 30] = [
     ("new_tab", Action::NewTab),
     ("close_pane", Action::ClosePane),
     ("next_tab", Action::NextTab),
@@ -82,6 +87,9 @@ const NAMES: [(&str, Action); 27] = [
     ("focus_pane_up", Action::FocusPane(Toward::Up)),
     ("focus_pane_down", Action::FocusPane(Toward::Down)),
     ("toggle_maximize_pane", Action::ToggleMaximizePane),
+    ("larger_text", Action::LargerText),
+    ("smaller_text", Action::SmallerText),
+    ("reset_text_size", Action::ResetTextSize),
     ("new_window", Action::NewWindow),
     ("prev_prompt", Action::PrevPrompt),
     ("next_prompt", Action::NextPrompt),
@@ -94,7 +102,7 @@ const NAMES: [(&str, Action); 27] = [
 /// The default bindings, in the order their labels are taken (an action's
 /// first chord is the one the palette shows). `DEFAULT_TOML`'s commented
 /// `[keys]` lists the same (a test checks).
-const DEFAULTS: [(&str, Action); 29] = [
+const DEFAULTS: [(&str, Action); 32] = [
     ("ctrl+shift+t", Action::NewTab),
     ("ctrl+shift+w", Action::ClosePane),
     ("ctrl+tab", Action::NextTab),
@@ -115,6 +123,9 @@ const DEFAULTS: [(&str, Action); 29] = [
     ("ctrl+alt+up", Action::FocusPane(Toward::Up)),
     ("ctrl+alt+down", Action::FocusPane(Toward::Down)),
     ("ctrl+shift+z", Action::ToggleMaximizePane),
+    ("ctrl+plus", Action::LargerText),
+    ("ctrl+minus", Action::SmallerText),
+    ("ctrl+0", Action::ResetTextSize),
     ("ctrl+shift+n", Action::NewWindow),
     ("ctrl+shift+up", Action::PrevPrompt),
     ("ctrl+shift+down", Action::NextPrompt),
@@ -396,7 +407,7 @@ impl Keymap {
 /// table). A new variant fails to compile in `_every_variant` until it is
 /// added here.
 #[cfg(test)]
-pub const ALL: [Action; 28] = [
+pub const ALL: [Action; 31] = [
     Action::NewTab,
     Action::ClosePane,
     Action::NextTab,
@@ -418,6 +429,9 @@ pub const ALL: [Action; 28] = [
     Action::FocusPane(Toward::Up),
     Action::FocusPane(Toward::Down),
     Action::ToggleMaximizePane,
+    Action::LargerText,
+    Action::SmallerText,
+    Action::ResetTextSize,
     Action::NewWindow,
     Action::PrevPrompt,
     Action::NextPrompt,
@@ -441,6 +455,9 @@ fn _every_variant(a: Action) {
         | Action::SplitDown
         | Action::FocusPane(_)
         | Action::ToggleMaximizePane
+        | Action::LargerText
+        | Action::SmallerText
+        | Action::ResetTextSize
         | Action::NewWindow
         | Action::PrevPrompt
         | Action::NextPrompt
@@ -508,6 +525,15 @@ mod tests {
             (arrow(NamedKey::ArrowUp), code(KeyCode::ArrowUp), CTRL_ALT, Action::FocusPane(Toward::Up)),
             (arrow(NamedKey::ArrowDown), code(KeyCode::ArrowDown), CTRL_ALT, Action::FocusPane(Toward::Down)),
             (ch("Z"), code(KeyCode::KeyZ), CTRL_SHIFT, Action::ToggleMaximizePane),
+            // US: + is Shift+=; Spanish and the numpad need no Shift.
+            (ch("+"), code(KeyCode::Equal), CTRL_SHIFT, Action::LargerText),
+            (ch("+"), code(KeyCode::BracketRight), CTRL, Action::LargerText),
+            (ch("+"), code(KeyCode::NumpadAdd), CTRL, Action::LargerText),
+            (ch("-"), code(KeyCode::Minus), CTRL, Action::SmallerText),
+            (ch("-"), code(KeyCode::NumpadSubtract), CTRL, Action::SmallerText),
+            (ch("0"), code(KeyCode::Digit0), CTRL, Action::ResetTextSize),
+            // AZERTY: the 0 key types à without Shift.
+            (ch("à"), code(KeyCode::Digit0), CTRL, Action::ResetTextSize),
             (arrow(NamedKey::ArrowUp), code(KeyCode::ArrowUp), CTRL_SHIFT, Action::PrevPrompt),
             (arrow(NamedKey::ArrowDown), code(KeyCode::ArrowDown), CTRL_SHIFT, Action::NextPrompt),
             (ch("C"), code(KeyCode::KeyC), CTRL_SHIFT, Action::Copy),

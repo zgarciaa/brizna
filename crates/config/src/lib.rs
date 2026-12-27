@@ -160,6 +160,9 @@ pub enum ThemeChoice {
     System,
 }
 
+/// The smallest and largest `font.size`, logical px.
+pub const FONT_SIZE: (f32, f32) = (6.0, 72.0);
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct FontConfig {
@@ -390,6 +393,9 @@ padding = 1
 # "ctrl+alt+up" = "focus_pane_up"
 # "ctrl+alt+down" = "focus_pane_down"
 # "ctrl+shift+z" = "toggle_maximize_pane"
+# "ctrl+plus" = "larger_text"
+# "ctrl+minus" = "smaller_text"
+# "ctrl+0" = "reset_text_size"
 # "ctrl+shift+n" = "new_window"
 # "ctrl+shift+up" = "prev_prompt"
 # "ctrl+shift+down" = "next_prompt"
@@ -503,7 +509,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
     for b in &mut cfg.keys.0 {
         b.line = text.get(..b.line).map_or(0, |t| t.matches('\n').count() + 1);
     }
-    cfg.font.size = cfg.font.size.clamp(6.0, 72.0);
+    cfg.font.size = cfg.font.size.clamp(FONT_SIZE.0, FONT_SIZE.1);
     cfg.font.line_height = cfg.font.line_height.clamp(1.0, 2.5);
     cfg.window.padding = cfg.window.padding.clamp(0.0, 64.0);
     Ok(cfg)
