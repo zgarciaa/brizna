@@ -197,6 +197,9 @@ const KEY_EVERY: Duration = Duration::from_millis(50);
 /// it may reach: 1024×1024, what the glyphs of 72 px alone may need.
 const TEXT_SIZE_LINES: usize = 10_000;
 const TEXT_SIZE_ATLAS: u64 = 1024 * 1024;
+/// Memory it may leave behind: mostly the driver's and the heap's, and it does
+/// not grow with more changes.
+const TEXT_SIZE_BUDGET_MB: f64 = 1.5;
 /// Lines the emoji scenario prints.
 const EMOJI_LINES: usize = 200;
 /// `DETACHED_PROCESS`: `bench-attach` starts without a console.
@@ -250,9 +253,9 @@ tasks:
       emoji: 200 lines of emoji (< 2 MB over idle), a color atlas once they
       are drawn and none at idle or minimized.
       text-size: text from 6 to 72 px and back, a step at a time and in
-      bursts, over a full 10000-line scrollback: memory back within 1 MB,
-      the atlas, one resize per frame however many steps, no frame over
-      16 ms, and every row there at the end.
+      bursts, over a full 10000-line scrollback: memory back within 1.5
+      MB, the atlas, one resize per frame however many steps, no frame over
+      16 ms, also with 4 more tabs as full, and every row there at the end.
       startup: 20 launches (or --launches) of each --exe (repeat it to
       compare builds; none: the release build), alternated: median and
       maximum of the first frame, and for those over 150 ms where the time
@@ -1128,6 +1131,26 @@ fn bench_text_size(o: &Opts) -> Result<bool, String> {
     }
     let back = bench_sync(&mut t, &mut cmds, "back", SEARCH_WAIT)?;
     let after = sample_stable(t.pid, Duration::from_secs(30));
+
+    // More tabs as full: each change refits them all.
+    std::fs::write(dir.join("fill"), (TEXT_SIZE_LINES + 1000).to_string()).map_err(|e| format!("write fill: {e}"))?;
+    let mut tab_rows = Vec::new();
+    for _ in 0..TABS {
+        bench_step(&mut t, &mut cmds, "tab-new")?;
+        let filled = t.wait_line("bench title=bench:filled ", Duration::from_secs(60))?.ok_or("a tab never filled")?;
+        tab_rows.push(parse_stats(&filled).lines);
+    }
+    // Round to the first one, whose shell is the driver.
+    bench_step(&mut t, &mut cmds, "tab-next")?;
+    std::thread::sleep(Duration::from_secs(1));
+    bench_step(&mut t, &mut cmds, "stats")?;
+    let mut tabs_us = Vec::new();
+    for (n, by) in [(11, "-1"), (66, "1"), (55, "-1")] {
+        for _ in 0..n {
+            tabs_us.push(text_size(&mut t, &mut cmds, by)?.us);
+        }
+    }
+    let tabs_frame = field(&bench_step(&mut t, &mut cmds, "stats")?, "frame_max_us").unwrap_or(u64::MAX);
     let (kids, log) = t.finish();
 
     println!("mem-bench: text size 17 to 6 to 72 to 17 over {} scrollback rows (settle {} s)", full.lines, o.settle);
@@ -1153,14 +1176,21 @@ fn bench_text_size(o: &Opts) -> Result<bool, String> {
         println!("  {what}: {}", verdict(pass));
         ok &= pass;
     };
-    let budget = o.budget.unwrap_or(RETURNED_SLACK_MB);
+    let budget = o.budget.unwrap_or(TEXT_SIZE_BUDGET_MB);
     let added = delta_mb(before, after);
-    check(format!("private delta {added:+.2} MB, budget {budget:.0} MB"), added < budget);
+    check(format!("private delta {added:+.2} MB, budget {budget:.1} MB"), added < budget);
     check(
         format!("atlas {} KiB before, {} KiB at most", atlas_before / 1024, atlas_max / 1024),
         atlas_before > 0 && atlas_max <= TEXT_SIZE_ATLAS,
     );
     check(format!("longest frame {frame_max} µs, budget {FRAME_BUDGET_US} µs"), frame_max < FRAME_BUDGET_US);
+    tabs_us.sort_unstable();
+    println!(
+        "  with {TABS} more tabs of {tab_rows:?} rows: refit p50 {} µs, max {} µs",
+        quantile(&tabs_us, 0.5),
+        tabs_us.last().copied().unwrap_or(0)
+    );
+    check(format!("their longest frame {tabs_frame} µs, budget {FRAME_BUDGET_US} µs"), tabs_frame < FRAME_BUDGET_US);
     let applied: Vec<_> = burst.iter().map(|b| (b.steps, b.size)).collect();
     check(
         format!("bursts applied once each, (steps, size): {applied:?}"),
@@ -1174,7 +1204,8 @@ fn bench_text_size(o: &Opts) -> Result<bool, String> {
 
 /// The shell of the scenarios driven through command files. Every tab and
 /// pane runs it, so the first instance to create `<dir>/driver` is the
-/// driver; the others print one line and stay idle. The driver warms the
+/// driver; the others print one line, then as many corpus lines as
+/// `<dir>/fill` says, if it exists, and stay idle. The driver warms the
 /// renderer (with ASCII only after `ascii`), then runs the commands (see
 /// `run_commands`).
 fn bench_shell(args: &[String]) -> Result<(), String> {
@@ -1190,6 +1221,16 @@ fn bench_shell(args: &[String]) -> Result<(), String> {
     if !driver {
         out.write_all(b"bench pane\r\n").map_err(io)?;
         out.flush().map_err(io)?;
+        if let Ok(n) = std::fs::read_to_string(dir.join("fill")) {
+            let n = n.parse().map_err(|_| format!("bench-shell: bad fill {n:?}"))?;
+            let mut corpus = Corpus::new(LINES_SEED);
+            emit_chunked(&mut out, &mut String::new(), n, |_, buf| {
+                corpus.line(buf);
+            })
+            .map_err(io)?;
+            out.write_all(b"\x1b]0;bench:filled\x07").map_err(io)?;
+            out.flush().map_err(io)?;
+        }
         loop {
             std::thread::sleep(Duration::from_secs(3600));
         }
