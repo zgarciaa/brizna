@@ -65,6 +65,10 @@ const CLOSE_SLOT_PX: f32 = 16.0;
 const CLOSE_GAP_PX: f32 = 6.0;
 /// Side of the ✕ itself.
 const CLOSE_ICON_PX: f32 = 8.0;
+/// The mark of a tab with a maximized pane, before its title, and the gap
+/// between the two, logical px.
+const MAXIMIZED_ICON_PX: f32 = 10.0;
+const MAXIMIZED_GAP_PX: f32 = 6.0;
 /// The new-tab button, a square centered vertically.
 const NEW_TAB_PX: f32 = 28.0;
 /// Corner radius of the new-tab button's hover fill.
@@ -748,7 +752,15 @@ pub fn button(scene: &mut Scene, b: Rect, icon: Icon, fill: Option<u32>, bg: u32
     }
 }
 
-/// What the bar shows besides the layout and the tab titles.
+/// What a tab shows in the bar.
+#[derive(Clone, Copy, Debug)]
+pub struct TabLabel<'a> {
+    pub title: &'a str,
+    /// A pane fills the tab: a mark before the title says so.
+    pub maximized: bool,
+}
+
+/// What the bar shows besides the layout and the tabs' labels.
 pub struct Bar {
     pub focused: bool,
     pub maximized: bool,
@@ -774,10 +786,17 @@ pub fn title_area(l: &ChromeLayout, i: usize) -> Rect {
     Rect::new(tx, r.y, (c.x - tx).max(0.0), r.h)
 }
 
+/// How far the mark of a maximized pane moves a title to its right.
+fn mark_w(maximized: bool, scale: f64) -> f32 {
+    let s = |v: f32| (v * scale as f32).round();
+    if maximized { s(MAXIMIZED_ICON_PX) + s(MAXIMIZED_GAP_PX) } else { 0.0 }
+}
+
 /// Tab `i`'s title does not fit its tab and is cut with an ellipsis.
-pub fn title_cut(l: &ChromeLayout, um: UiMetrics, i: usize, title: &str) -> bool {
-    let room = (title_area(l, i).w / um.advance.max(1) as f32).floor().max(0.0) as usize;
-    brizna_render::text::fit(title, room).1
+pub fn title_cut(l: &ChromeLayout, um: UiMetrics, scale: f64, i: usize, tab: TabLabel) -> bool {
+    let w = title_area(l, i).w - mark_w(tab.maximized, scale);
+    let room = (w / um.advance.max(1) as f32).floor().max(0.0) as usize;
+    brizna_render::text::fit(tab.title, room).1
 }
 
 /// The rename field of tab `i`: its box over the title area, and where
@@ -821,6 +840,21 @@ pub fn tooltip(scene: &mut Scene, l: &ChromeLayout, theme: &Theme, um: UiMetrics
     scene.over.push(p);
 }
 
+/// The mark of a maximized pane: a window's outline with its title bar, on
+/// whole pixels, its left edge at `x` and centered on `cy`.
+fn maximized_mark(scene: &mut Scene, x: f32, cy: f32, color: u32, scale: f64) {
+    let s = |v: f32| (v * scale as f32).round();
+    let line = (scale as f32).round().max(1.0);
+    let k = s(MAXIMIZED_ICON_PX);
+    let y = (cy - k / 2.0).round();
+    let rect = Rect::new(x, y, k, k);
+    scene.over.push(Prim::Rounded { rect, radius: line, fill: 0, border: color, border_width: line });
+    let ly = y + s(3.0) - line / 2.0;
+    // Its round ends stay inside the outline.
+    let e = line / 2.0;
+    scene.over.push(Prim::Segment { a: [x + e, ly], b: [x + k - e, ly], width: line, color });
+}
+
 /// One tab with its pill's left edge at `x`: its fill (`tab_active` for the
 /// active one, `tab_hover` under the pointer), its title and, on the active
 /// and the hovered tab, its ✕. A dragged tab (`on_top`) draws its pill in
@@ -835,7 +869,7 @@ fn tab(
     bar: &Bar,
     i: usize,
     x: f32,
-    title: &str,
+    content: TabLabel,
     on_top: bool,
 ) {
     let r = l.pill(x);
@@ -875,7 +909,11 @@ fn tab(
             border_width: line,
         });
     } else {
-        label(scene, um, Rect::new(tx, r.y, (c.x - tx).max(0.0), r.h), 0.0, title, color.0, false);
+        if content.maximized {
+            maximized_mark(scene, tx, r.y + r.h / 2.0, color.0, scale);
+        }
+        let tx = tx + mark_w(content.maximized, scale);
+        label(scene, um, Rect::new(tx, r.y, (c.x - tx).max(0.0), r.h), 0.0, content.title, color.0, false);
     }
     if active || hovered {
         if hovered && bar.tab_hover.close {
@@ -894,9 +932,9 @@ fn tab(
 /// The tab strip, clipped to its visible part so that a tab is cut cleanly
 /// at either end: the tabs in their slots (shifted around a dragged one,
 /// which comes last, over its neighbours), then the new-tab button.
-fn strip<'a, I>(scene: &mut Scene, l: &ChromeLayout, theme: &Theme, um: UiMetrics, scale: f64, bar: &Bar, titles: I)
+fn strip<'a, I>(scene: &mut Scene, l: &ChromeLayout, theme: &Theme, um: UiMetrics, scale: f64, bar: &Bar, tabs: I)
 where
-    I: Iterator<Item = &'a str> + Clone,
+    I: Iterator<Item = TabLabel<'a>> + Clone,
 {
     let s = |v: f32| (v * scale as f32).round();
     let line = (scale as f32).round().max(1.0);
@@ -905,18 +943,18 @@ where
     scene.under.push(clip.clone());
     scene.over.push(clip);
     let drag = bar.drag.filter(|&(d, _)| d < l.tabs).map(|(d, x)| (d, x, l.drag_slot(x)));
-    for (i, title) in titles.clone().enumerate() {
+    for (i, label) in tabs.clone().enumerate() {
         let x = match drag {
             Some((d, _, _)) if d == i => continue,
             Some((d, _, to)) => l.slot_x(shifted_slot(i, d, to)),
             None => l.slot_x(i),
         };
-        tab(scene, l, theme, um, scale, bar, i, x, title, false);
+        tab(scene, l, theme, um, scale, bar, i, x, label, false);
     }
     if let Some((d, x, _)) = drag
-        && let Some(title) = titles.clone().nth(d)
+        && let Some(label) = tabs.clone().nth(d)
     {
-        tab(scene, l, theme, um, scale, bar, d, x, title, true);
+        tab(scene, l, theme, um, scale, bar, d, x, label, true);
     }
     scene.under.push(Prim::Clip(None));
     scene.over.push(Prim::Clip(None));
@@ -940,14 +978,14 @@ where
 
 /// Draws the bar into `scene`: its background and the tab pills under the
 /// panes, the titles, the icons and the caption buttons over them.
-pub fn build<'a, I>(scene: &mut Scene, l: &ChromeLayout, theme: &Theme, um: UiMetrics, scale: f64, bar: &Bar, titles: I)
+pub fn build<'a, I>(scene: &mut Scene, l: &ChromeLayout, theme: &Theme, um: UiMetrics, scale: f64, bar: &Bar, tabs: I)
 where
-    I: Iterator<Item = &'a str> + Clone,
+    I: Iterator<Item = TabLabel<'a>> + Clone,
 {
     let titlebar = theme.titlebar;
     scene.under.push(Prim::Rect { rect: Rect::new(0.0, 0.0, l.width, l.bar), color: titlebar.0 });
     let text = if bar.focused { theme.tab_text } else { theme.tab_text_inactive };
-    strip(scene, l, theme, um, scale, bar, titles);
+    strip(scene, l, theme, um, scale, bar, tabs);
     for b in Button::ALL {
         let lit = bar.hover == Some(b) || bar.pressed == Some(b);
         let (fill, color) = match b {

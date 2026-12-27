@@ -389,6 +389,7 @@ padding = 1
 # "ctrl+alt+right" = "focus_pane_right"
 # "ctrl+alt+up" = "focus_pane_up"
 # "ctrl+alt+down" = "focus_pane_down"
+# "ctrl+shift+z" = "toggle_maximize_pane"
 # "ctrl+shift+n" = "new_window"
 # "ctrl+shift+up" = "prev_prompt"
 # "ctrl+shift+down" = "next_prompt"

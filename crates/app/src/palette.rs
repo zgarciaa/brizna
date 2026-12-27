@@ -62,6 +62,7 @@ pub const ITEMS: &[Item] = &[
     key("Split pane right", Action::SplitRight),
     key("Split pane down", Action::SplitDown),
     key("Close pane", Action::ClosePane),
+    key("Maximize or restore pane", Action::ToggleMaximizePane),
     key("New window", Action::NewWindow),
     key("Search the scrollback", Action::Search),
     cmd("Copy last command", PaletteAction::CopyLastCommand),

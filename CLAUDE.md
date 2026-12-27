@@ -54,7 +54,7 @@ cargo test --workspace          # unit tests (term, pty, theme, config, ...)
 cargo test --release -p brizna-term --test parse_speed -- --ignored --nocapture   # Term::advance MiB/s on the corpus, no PTY
 cargo xtask mem-bench           # release build + RAM measurement vs budget
 cargo xtask mem-bench --scenario scrollback   # 100k-line scrollback budget
-cargo xtask mem-bench --scenario tabs         # per-tab / per-pane cost, returned on close
+cargo xtask mem-bench --scenario tabs         # per-tab / per-pane cost, returned on close; a maximized pane over one with output
 cargo xtask mem-bench --scenario minimized    # memory while minimized, no frames while minimized or cloaked
 cargo xtask mem-bench --scenario windows      # per-window cost (and GPU memory), returned on close
 cargo xtask mem-bench --scenario fallback     # first use of the font fallback (< 2 MB), none of it at idle
@@ -88,6 +88,7 @@ cargo xtask screenshot --sample blocks [--padding 0]   # block cards: success, f
 cargo xtask screenshot --sample readme   # the README's pictures (docs/images, converted to PNG): cards and a suggestion in the editor
 cargo xtask screenshot --sample search   # the search bar and its matches (colored, wide, across a wrap)
 cargo xtask screenshot --sample palette  # the command palette filtered by "pane"
+cargo xtask screenshot --sample maximized  # a maximized pane's mark, on the active tab and on another
 cargo xtask screenshot --sample links    # a hovered OSC 8 link over two rows, plain URLs
 cargo xtask screenshot --sample emoji    # color emoji: default, U+FE0F / U+FE0E, styles, a search match, a selection, a tab title
 cargo test -p brizna-app -- --ignored live_   # shell integration + editor bytes on real pwsh, PowerShell 5.1, WSL bash and zsh (vim, htop), oh-my-posh ≥ 14; BRIZNA_LIVE_CONPTY=bundled for the bundled ConPTY

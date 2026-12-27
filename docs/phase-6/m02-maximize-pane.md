@@ -1,6 +1,6 @@
 # Phase 6, milestone 2 — Maximize pane
 
-[Phase 6](README.md) · Proposed 2026-12-27 · For 0.3.0
+[Phase 6](README.md) · Implemented 2026-12-27; the checks by hand are pending · For 0.3.0
 
 ## Goal
 
@@ -58,8 +58,9 @@ This goes in a commit of its own, before the action:
 ### What the user sees
 
 A small outline of a window before the title of the tab, as long as a pane is
-maximized in it. Without it the other panes look lost. It is drawn with
-`Prim::Segment`, as the caption icons are, and the title moves to its right.
+maximized in it. Without it the other panes look lost. It is drawn as
+the maximize icon of the caption is (a `Prim::Rounded` with no fill), with a line
+for its title bar, and the title moves to its right.
 
 ## Tests
 
@@ -81,3 +82,27 @@ maximized in it. Without it the other panes look lost. It is drawn with
   `release` already frees what a pane that is not drawn does not need.
 - Assumed: that no other code reads `frame.rect` of a covered pane. The list of
   loops above comes from a search, and the review of the commit repeats it.
+
+## Results
+
+Measured 2026-12-27 on the release build, inbox ConPTY, at 125 %.
+
+| Check | Result |
+|---|---|
+| Unit tests (`tabs.rs`) | **Pass**: the rect and the grids, a new area, the maximized pane closing. They run on the layout alone: a `Tab` needs a real PTY |
+| Four panes, one maximized, restored | 11.0, 11.1 and 11.0 MB private; every rect and grid as before |
+| 3.5 s of output in a covered pane | 0 frames, 14 ticks |
+| Per tab, per pane | 0.27 and 0.22 MB |
+| Allocations | 0 per frame once settled, with output in the maximized and the covered pane |
+| `screenshot --sample maximized` | the mark on both tabs, in both themes, at 125 % |
+| Bundled ConPTY; 100 and 150 % | not run: left for the [gate](m08-gate.md) |
+| By hand | **pending** |
+
+- The review of `frame.rect` found one reader that was not in the list: a press
+  looks for the search bar under it (`search_click`), which would have found a
+  covered pane's.
+- When a covered pane closes and leaves one, the tab stops being maximized: the
+  mark would announce panes that no longer exist.
+- **Ctrl+Shift+Z was the input editor's second key for redo.** The app's keys come
+  first, so in the editor and the search bar redo is now only Ctrl+Y.
+  `docs/config.md` and the changelog say so.

@@ -101,6 +101,7 @@ enum BenchOp {
     Split,
     Close,
     TabNext,
+    Maximize,
     Stats,
     Cloak,
     Uncloak,
@@ -144,6 +145,7 @@ impl BenchOp {
             "split" => Self::Split,
             "close" => Self::Close,
             "tab-next" => Self::TabNext,
+            "maximize" => Self::Maximize,
             "stats" => Self::Stats,
             "cloak" => Self::Cloak,
             "uncloak" => Self::Uncloak,
@@ -183,6 +185,7 @@ impl BenchOp {
             Self::Split => "split",
             Self::Close => "close",
             Self::TabNext => "tab-next",
+            Self::Maximize => "maximize",
             Self::Stats => "stats",
             Self::Cloak => "cloak",
             Self::Uncloak => "uncloak",
@@ -435,6 +438,35 @@ impl WindowState {
             log_panes(t, &self.tabs[t], &m);
         }
         changed
+    }
+
+    /// Gives tab `t`'s focused pane the whole tab, or every pane its place
+    /// back; nothing in a tab with one pane. Returns whether it changed.
+    fn set_maximized(&mut self, t: usize, on: bool, cfg: &Config, bench: bool) -> bool {
+        let tab = &mut self.tabs[t];
+        if tab.maximized == on || tab.panes.len() < 2 {
+            return false;
+        }
+        tab.maximized = on;
+        self.lay_out_tab(t, cfg, bench);
+        for p in self.tabs[t].covered_mut() {
+            p.release();
+        }
+        if t == self.active {
+            // What the pointer held or hovered moved away.
+            self.mouse.end_pane_drag();
+            self.mouse.scrollbar_hover = None;
+            let icon = cursor_icon(self.divider_under().map(|d| d.dir));
+            self.set_cursor_icon(icon, bench);
+            // A covered pane may have had a wakeup whose redraw will not
+            // happen: the first tick picks it up.
+            if on && self.tick_at.is_none() {
+                self.tick_at = Some(Instant::now());
+            }
+            self.mark_drawn_dirty();
+            self.redraw();
+        }
+        true
     }
 
     /// The active tab's pane `id`, else its focused pane.
@@ -1624,7 +1656,7 @@ impl App {
             drag: win.mouse.tab_drag.filter(|d| d.active).map(|d| (d.index, layout.drag_x(pointer_x, d.grab_dx))),
             renaming: win.rename.as_ref().map(|r| r.tab),
         };
-        chrome::build(&mut win.scene, &layout, theme, win.ui, win.scale, &bar, win.tabs.iter().map(Tab::title));
+        chrome::build(&mut win.scene, &layout, theme, win.ui, win.scale, &bar, win.tabs.iter().map(Tab::label));
         if let Some(r) = win.rename.as_deref_mut() {
             let (field, x, y) = chrome::rename_field(&layout, win.ui, win.scale, r.tab);
             let room = ((field.x + field.w - x) / win.ui.advance.max(1) as f32).floor().max(1.0) as usize;
@@ -1703,7 +1735,7 @@ impl App {
         // A tab's tooltip, over the panes.
         if let Some(tip) = win.tip.filter(|t| t.shown && win.rename.is_none() && !palette_open)
             && let Some(tab) = win.tabs.get(tip.tab)
-            && chrome::title_cut(&layout, win.ui, tip.tab, tab.title())
+            && chrome::title_cut(&layout, win.ui, win.scale, tip.tab, tab.label())
         {
             chrome::tooltip(&mut win.scene, &layout, theme, win.ui, win.scale, tip.tab, tab.title());
         }
@@ -2217,8 +2249,9 @@ impl App {
     }
 
     /// Splits the active tab's focused pane of window `w`: a new shell to
-    /// its right or below it, which takes the focus. Refused (logged) when
-    /// the pane cannot give both sides their minimum.
+    /// its right or below it, which takes the focus. A maximized pane goes
+    /// back to its place first. Refused (logged) when the pane cannot give
+    /// both sides their minimum.
     fn split(&mut self, w: usize, dir: Dir) -> Option<PaneId> {
         let id = self.new_pane_id();
         let start = self.start_dir(w);
@@ -2226,6 +2259,7 @@ impl App {
         let total = self.pane_count();
         let win = &mut self.windows[w];
         let t = win.active;
+        win.set_maximized(t, false, &self.cfg, bench);
         let m = win.metrics(&self.cfg);
         let old = win.tabs[t].focus;
         let dir_name = if dir == Dir::Right { "right" } else { "down" };
@@ -2345,7 +2379,8 @@ impl App {
 
     /// Closes pane `id`, in whatever window it is: the sibling subtree takes
     /// its space, and the focus, if it had it, goes to the nearest pane of
-    /// that subtree. A tab's last pane closes the tab.
+    /// that subtree. A maximized pane that closes gives the others their
+    /// places back. A tab's last pane closes the tab.
     fn close_pane(&mut self, id: PaneId) {
         let Some((w, t, p)) = self.find_pane(id) else { return };
         let win = &mut self.windows[w];
@@ -2354,7 +2389,15 @@ impl App {
             return;
         }
         win.bench_opened.retain(|&o| o != Opened::Pane(id));
+        let (area, metrics) = (win.tab_area(), win.metrics(&self.cfg));
         let tab = &mut win.tabs[t];
+        let restored = tab.maximized && (tab.focus == id || tab.panes.len() == 2);
+        if restored {
+            tab.maximized = false;
+            // The places the panes had, for the one nearest; nothing is
+            // resized yet.
+            tab.tree.layout(area, &metrics, &mut tab.rects, &mut tab.dividers);
+        }
         let c = panes::rect_of(&tab.rects, id).unwrap_or_default();
         let holder = tab.tree.remove(id);
         let pane = tab.panes.remove(p);
@@ -2398,6 +2441,9 @@ impl App {
             if self.bench {
                 eprintln!("bench op=pane-focus tab={t} pane={}", next.0);
             }
+        }
+        if restored && t == win.active {
+            win.mark_drawn_dirty();
         }
         // Closes the pseudoconsole; the pane's threads exit on their own.
         let t0 = Instant::now();
@@ -2477,8 +2523,15 @@ impl App {
             KeyAction::SplitDown => {
                 self.split(w, Dir::Down);
             }
+            KeyAction::ToggleMaximizePane => {
+                let on = !win.tabs[active].maximized;
+                self.windows[w].set_maximized(active, on, &self.cfg, self.bench);
+            }
+            // A direction needs every pane's place: a maximized one goes back
+            // to its own first.
             KeyAction::FocusPane(toward) => {
-                let tab = &win.tabs[active];
+                self.windows[w].set_maximized(active, false, &self.cfg, self.bench);
+                let tab = &self.windows[w].tabs[active];
                 if let Some(id) = panes::neighbor(&tab.rects, tab.focus, toward) {
                     self.focus_pane(w, id);
                 }
@@ -3047,6 +3100,14 @@ impl App {
                 }
             }
             BenchOp::TabNext => self.key_action(w, KeyAction::NextTab),
+            // Ctrl+Shift+Z; acked with whether a pane is maximized now.
+            BenchOp::Maximize => {
+                self.key_action(w, KeyAction::ToggleMaximizePane);
+                let win = &self.windows[w];
+                let tab = &win.tabs[win.active];
+                eprintln!("bench op=maximize on={} shown={}", u8::from(tab.maximized), tab.shown().count());
+                return;
+            }
             BenchOp::Stats => {
                 eprintln!(
                     "bench op=stats frames={} ticks={} ui_cpu_ms={} windows={} frame_max_us={}",
