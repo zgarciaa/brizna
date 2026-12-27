@@ -1,7 +1,7 @@
 # Phase 5, milestone 7 — winget
 
 [Phase 5](README.md) · Proposed 2026-12-21 · Manifest written and tried
-2026-12-25; sending it [waits for 0.2.1](#left-for-the-owner)
+2026-12-25; sending it [is next](#left-for-the-owner)
 
 ## Goal
 
@@ -87,12 +87,13 @@ hash changed.
 
 ### Left for the owner
 
-1. Publish the 0.2.1 draft. Its installer's URL and SHA-256 are already in the
-   manifest: if the file changes, so must they.
-2. Send the pull request to `microsoft/winget-pkgs`, with the steps in
+0.2.1 was published on 2026-12-27, and its public installer has the manifest's
+SHA-256.
+
+1. Send the pull request to `microsoft/winget-pkgs`, with the steps in
    [CONTRIBUTING.md](../../CONTRIBUTING.md#winget), and accept Microsoft's
    contributor agreement there.
-3. Once it is merged: install, list and uninstall from winget on a real
+2. Once it is merged: install, list and uninstall from winget on a real
    machine, and add winget to the README's *Install*, with the note about
    `winget upgrade` typed inside brizna.
 

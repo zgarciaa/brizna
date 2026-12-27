@@ -88,8 +88,8 @@ tests, and what is checked and what is assumed.
 | 3 | [Installer](m03-installer.md) | — | Done 2026-12-22 |
 | 4 | [Installer check and release](m04-installer-check.md) | 3 | Done 2026-12-22 |
 | 5 | [Open brizna here](m05-open-here.md) (can be put off) | 3, 4 | Done 2026-12-22 |
-| 6 | [Gate round and 0.2.0](m06-gate.md) | 2, 3, 4, and 5 if it is in | Round done 2026-12-25, for 0.2.0; [0.2.1 replaces it](m06-gate.md#021-replaces-020); [one item and the release](m06-gate.md#left-for-the-owner) are the owner's |
-| 7 | [winget](m07-winget.md) | 6, with 0.2.1 published | Manifest written and tried 2026-12-25; [sending it](m07-winget.md#left-for-the-owner) waits for the release |
+| 6 | [Gate round and 0.2.0](m06-gate.md) | 2, 3, 4, and 5 if it is in | Round done 2026-12-25, for 0.2.0; [0.2.1 replaces it](m06-gate.md#021-replaces-020); published 2026-12-27; [one measurement](m06-gate.md#left-for-the-owner) is pending |
+| 7 | [winget](m07-winget.md) | 6, with 0.2.1 published | Manifest written and tried 2026-12-25; [sending it](m07-winget.md#left-for-the-owner) is next |
 | 8 | [Code signing](m08-signing.md) | 6, and an answer from outside | Proposed |
 
 2 and 3 can go in either order. The phase closes with 7. Milestone 8 depends
