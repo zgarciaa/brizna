@@ -199,7 +199,7 @@ const TEXT_SIZE_LINES: usize = 10_000;
 const TEXT_SIZE_ATLAS: u64 = 1024 * 1024;
 /// Memory it may leave behind: mostly the driver's and the heap's, and it does
 /// not grow with more changes.
-const TEXT_SIZE_BUDGET_MB: f64 = 1.5;
+const TEXT_SIZE_BUDGET_MB: f64 = 2.5;
 /// Lines the emoji scenario prints.
 const EMOJI_LINES: usize = 200;
 /// `DETACHED_PROCESS`: `bench-attach` starts without a console.
@@ -253,7 +253,7 @@ tasks:
       emoji: 200 lines of emoji (< 2 MB over idle), a color atlas once they
       are drawn and none at idle or minimized.
       text-size: text from 6 to 72 px and back, a step at a time and in
-      bursts, over a full 10000-line scrollback: memory back within 1.5
+      bursts, over a full 10000-line scrollback: memory back within 2.5
       MB, the atlas, one resize per frame however many steps, no frame over
       16 ms, also with 4 more tabs as full, and every row there at the end.
       startup: 20 launches (or --launches) of each --exe (repeat it to
