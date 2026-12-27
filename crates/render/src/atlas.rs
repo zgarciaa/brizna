@@ -90,7 +90,8 @@ pub enum Alloc {
     At(u16, u16),
     /// No room: grow the texture to the given size and retry.
     Grow(u32),
-    /// Already at its largest: clear everything and start over.
+    /// Already at its largest, or part of it is a removed set's: clear
+    /// everything and start over.
     Full,
 }
 
@@ -144,7 +145,8 @@ impl GlyphCache {
     }
 
     /// Drops the glyphs of a set that is gone (its ASCII table too). Their
-    /// atlas space comes back at the next `clear` or `reset`.
+    /// atlas space comes back at the next `clear` or `reset`, at the latest
+    /// when there is no room.
     pub fn remove_set(&mut self, set: u8) {
         if let Some(t) = self.ascii.get_mut(set as usize) {
             *t = None;
@@ -164,10 +166,17 @@ impl GlyphCache {
 
     /// Reserves `w`×`h` px (plus 1 px of padding to avoid bleeding) in the
     /// RGBA atlas for a color glyph, else in the R8 one. A closed RGBA
-    /// atlas is `Full` (`open_rgba` first).
+    /// atlas is `Full` (`open_rgba` first), and so is an R8 one with no room
+    /// while a removed set's glyphs hold some: a text size changed notch by
+    /// notch clears it instead of growing it. Only the live ones come back,
+    /// and they grow it if they do not fit.
     pub fn allocate(&mut self, w: u32, h: u32, color: bool) -> Alloc {
+        let stale = self.stale && !color;
         match self.space(color) {
-            Some(s) => s.allocate(w, h),
+            Some(s) => match s.allocate(w, h) {
+                Alloc::Grow(_) if stale => Alloc::Full,
+                a => a,
+            },
             None => Alloc::Full,
         }
     }
@@ -286,6 +295,34 @@ mod tests {
         }
         assert!(grew);
         assert_eq!(c.size(), MAX_SIZE);
+    }
+
+    /// Fills the R8 atlas with 60×60 glyphs until it asks for something.
+    fn fill(c: &mut GlyphCache) -> Alloc {
+        loop {
+            match c.allocate(60, 60, false) {
+                Alloc::At(..) => {}
+                a => return a,
+            }
+        }
+    }
+
+    #[test]
+    fn a_removed_sets_space_is_cleared_before_growing() {
+        let mut c = GlyphCache::new();
+        c.insert('a' as u32, 0, 0, E);
+        c.insert('a' as u32, 0, 1, E);
+        c.remove_set(0);
+        assert!(matches!(fill(&mut c), Alloc::Full));
+        c.clear();
+        assert_eq!((c.size(), c.stale()), (INITIAL_SIZE, false));
+        assert!(matches!(c.allocate(60, 60, false), Alloc::At(..)));
+        // Live glyphs only: it grows.
+        assert!(matches!(fill(&mut c), Alloc::Grow(n) if n == INITIAL_SIZE * 2));
+        // The RGBA atlas closes with the set, so its space is all live.
+        c.open_rgba();
+        c.remove_set(1);
+        assert!(matches!(c.allocate(RGBA_INITIAL_SIZE, 10, true), Alloc::Grow(_)));
     }
 
     #[test]
