@@ -29,9 +29,9 @@ milestones it cites, not the whole phase.
 
 | Path | Package | Purpose |
 |---|---|---|
-| `crates/app` | `brizna-app` (bin `brizna`) | event loop, windows, input → PTY, wiring, manifest, the command line (`--cwd`, `args.rs`), shell integration injection (`shell.rs`), input editor (`editor.rs`, `dock.rs`), command history (`history.rs`), inline suggestions (`suggest.rs`) and syntax highlighting (`highlight.rs`) in the editor, block cards and prompt jumps (`blocks.rs`), scrollback search bar (`search.rs`), command palette (`palette.rs`), the shells it offers (`shells.rs`), marks of the notices (`notices.rs`), links under the pointer (`links.rs`) |
+| `crates/app` | `brizna-app` (bin `brizna`) | event loop, windows, input → PTY, wiring, manifest, the command line (`--cwd`, `args.rs`), shell integration injection (`shell.rs`), input editor (`editor.rs`, `dock.rs`), command history (`history.rs`), inline suggestions (`suggest.rs`) and syntax highlighting (`highlight.rs`) in the editor, block cards and prompt jumps (`blocks.rs`), scrollback search bar (`search.rs`), command palette (`palette.rs`), the shells it offers (`shells.rs`), marks of the notices (`notices.rs`), links under the pointer (`links.rs`), quick select's labels (`quick.rs`) |
 | `crates/pty` | `brizna-pty` | ConPTY spawn/read/write/resize/exit notification, the inbox ConPTY or Windows Terminal's `conpty.dll` + `OpenConsole.exe` beside the exe |
-| `crates/term` | `brizna-term` | `Cell` (u64), `StyleTable`, grid, scrollback, VT (`vte::Perform`), OSC 133 `BlockList`, cwd, the view's row table: bottom anchor and block padding (`term/view.rs`), scrollback search (`search.rs`, `term/search.rs`), what may give a notice (`term/notices.rs`), OSC 8 links (`link.rs`) and plain URLs (`url.rs`, `term/links.rs`) |
+| `crates/term` | `brizna-term` | `Cell` (u64), `StyleTable`, grid, scrollback, VT (`vte::Perform`), OSC 133 `BlockList`, cwd, the view's row table: bottom anchor and block padding (`term/view.rs`), scrollback search (`search.rs`, `term/search.rs`), what may give a notice (`term/notices.rs`), OSC 8 links (`link.rs`) and plain URLs (`url.rs`, `term/links.rs`), what quick select labels (`hints.rs`, `term/hints.rs`) |
 | `crates/render` | `brizna-render` | `Renderer` trait, D3D11 backend (shared `Gpu`, per-window `Surface`, font sets per scale), `Scene`, glyph atlases (R8 masks, RGBA color emoji, `emoji.rs`), HLSL (`fxc` in `build.rs`) |
 | `crates/theme` | `brizna-theme` | color tokens, dark and light themes, 256-color palette |
 | `crates/config` | `brizna-config` | TOML config at `%APPDATA%\brizna\config.toml`; `data_path`, where everything brizna writes goes (portable mode: `data\` beside the exe) |
@@ -61,6 +61,7 @@ cargo xtask mem-bench --scenario fallback     # first use of the font fallback (
 cargo xtask mem-bench --scenario blocks       # per-block cost of OSC 133 blocks (< 64 B), returned on clear; prompt jumps
 cargo xtask mem-bench --scenario search       # scrollback search and palette: memory open/closed, speed, frames
 cargo xtask mem-bench --scenario links        # 100k lines with an OSC 8 link each (< 15 MB)
+cargo xtask mem-bench --scenario quick-select # labels over a full screen of paths: time to open, memory open/closed, no frames under output
 cargo xtask mem-bench --scenario history      # 10k history entries: load time and memory, lazy, suggestion lookup, dropped when minimized
 cargo xtask mem-bench --scenario throughput   # 100 MiB flood: MB/s, longest frame, pings answered within a frame, memory after clear
 cargo xtask mem-bench --scenario latency      # key-to-present at a pwsh prompt: the editor (budgeted) and the shell's echo (needs pwsh 7)
@@ -92,6 +93,7 @@ cargo xtask screenshot --sample palette  # the command palette filtered by "pane
 cargo xtask screenshot --sample maximized  # a maximized pane's mark, on the active tab and on another
 cargo xtask screenshot --sample marks    # the notices' marks on tabs, one hovered, in a window without the focus
 cargo xtask screenshot --sample links    # a hovered OSC 8 link over two rows, plain URLs
+cargo xtask screenshot --sample quick-select  # labels over a git log, a compiler error, rg, links and a wrapped path
 cargo xtask screenshot --sample emoji    # color emoji: default, U+FE0F / U+FE0E, styles, a search match, a selection, a tab title
 cargo test -p brizna-app -- --ignored live_   # shell integration + editor bytes on real pwsh, PowerShell 5.1, WSL bash and zsh (vim, htop), oh-my-posh ≥ 14; BRIZNA_LIVE_CONPTY=bundled for the bundled ConPTY
 cargo test -p brizna-pty -- --ignored live_ --nocapture   # after fetch-conpty: the bundled ConPTY's host, and what each ConPTY does to SGR 58, OSC 8, OSC 9, OSC 777, BEL, OSC 133/7, kitty, DECCOLM
