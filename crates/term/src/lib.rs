@@ -7,6 +7,7 @@ pub mod corpus;
 pub mod grapheme;
 pub mod grid;
 mod hash;
+mod hints;
 pub mod link;
 mod osc52;
 mod reflow;
@@ -25,6 +26,7 @@ pub use search::Match;
 pub use style::{Attrs, Color, Style, StyleId, StyleTable};
 pub use tables::Tables;
 pub use term::{
-    CursorStyle, Cwd, CwdKind, Finished, LinkHit, LinkSpan, MATCH_CAP, Modes, MouseMode, Notices, PromptInfo,
-    SearchHit, SearchStatus, SearchStep, SelectionKind, SelectionView, Side, Term, ViewLayout, WORD_SEPARATORS,
+    CursorStyle, Cwd, CwdKind, Finished, Hint, Hints, LinkHit, LinkSpan, MATCH_CAP, Modes, MouseMode, Notices,
+    PromptInfo, SearchHit, SearchStatus, SearchStep, SelectionKind, SelectionView, Side, Term, ViewLayout,
+    WORD_SEPARATORS,
 };

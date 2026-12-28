@@ -61,7 +61,7 @@ pub fn next(text: &str, from: usize) -> Option<Range<usize>> {
 
 /// The length of `url` without trailing `.,;:!?'` and without closing
 /// `)` or `]` it does not open.
-fn trim(url: &str) -> usize {
+pub(crate) fn trim(url: &str) -> usize {
     let mut s = url;
     loop {
         let Some(last) = s.chars().next_back() else { return 0 };

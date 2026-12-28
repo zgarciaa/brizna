@@ -5,12 +5,23 @@
 //! so asking again allocates nothing once they have grown.
 
 use super::{State, Term};
+use crate::reflow::content_len;
 use crate::url;
 use std::ops::Range;
 
 /// Most rows a logical line is followed, each way from the cell's row,
 /// when looking for a plain URL.
-const MAX_ROWS: u64 = 32;
+pub(super) const MAX_ROWS: u64 = 32;
+
+/// A cell of a logical line: where its text starts in the line's, and the
+/// cell itself.
+#[derive(Clone, Copy)]
+pub(super) struct LineCell {
+    byte: u32,
+    line: u64,
+    col: u16,
+    width: u8,
+}
 
 /// Cells of a link on one view row.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,10 +40,9 @@ pub struct LinkHit {
     pub explicit: bool,
     /// Scratch: the OSC 8 link's key.
     key: String,
-    /// Scratch: the logical line's text, and for each of its cells the
-    /// first byte, line, column and width.
+    /// Scratch: the logical line's text and its cells.
     text: String,
-    cells: Vec<(u32, u64, u16, u8)>,
+    cells: Vec<LineCell>,
 }
 
 impl LinkHit {
@@ -106,61 +116,64 @@ impl State {
     }
 
     fn plain_url(&mut self, line: u64, col: usize, hit: &mut LinkHit) -> bool {
-        // The logical line, from the row its first row is.
+        self.logical_line(line, line + MAX_ROWS, &mut hit.text, &mut hit.cells);
+        // A wide char's right half is the char.
+        let under =
+            |c: &&LineCell| c.line == line && (c.col as usize..c.col as usize + c.width as usize).contains(&col);
+        let Some(at) = hit.cells.iter().find(under).map(|c| c.byte as usize) else { return false };
+        let Some(r) = url::find_at(&hit.text, at) else { return false };
+        hit.uri.push_str(&hit.text[r.clone()]);
+        self.push_spans(&hit.cells, &r, &mut hit.spans);
+        true
+    }
+
+    /// Reads the logical line that `line` is in, from its first row (at most
+    /// `MAX_ROWS` up) to its last (at most `last`): its text and its cells.
+    /// Returns the line after the last one read.
+    pub(super) fn logical_line(&mut self, line: u64, last: u64, text: &mut String, out: &mut Vec<LineCell>) -> u64 {
         let first = self.first_line();
-        let mut start = line;
-        while start > first && line - start < MAX_ROWS && self.line(start - 1).is_some_and(|(_, _, w)| w) {
-            start -= 1;
+        let mut l = line;
+        while l > first && line - l < MAX_ROWS && self.line(l - 1).is_some_and(|(_, _, w)| w) {
+            l -= 1;
         }
-        hit.text.clear();
-        hit.cells.clear();
-        let mut target = None;
-        let mut l = start;
+        text.clear();
+        out.clear();
         while let Some((cells, t, wrapped)) = self.line(l) {
-            for (i, &c) in cells.iter().enumerate() {
-                if l == line && i == col {
-                    // A wide char's right half is the char.
-                    target = if c.is_spacer() { hit.cells.len().checked_sub(1) } else { Some(hit.cells.len()) };
-                }
+            for (i, &c) in cells[..content_len(cells, wrapped)].iter().enumerate() {
                 if c.is_spacer() {
                     continue;
                 }
-                hit.cells.push((hit.text.len() as u32, l, i as u16, 1 + c.is_wide() as u8));
-                t.push_text(c, &mut hit.text);
-            }
-            if !wrapped || l >= line + MAX_ROWS {
-                break;
+                out.push(LineCell { byte: text.len() as u32, line: l, col: i as u16, width: 1 + c.is_wide() as u8 });
+                t.push_text(c, text);
             }
             l += 1;
+            if !wrapped || l > last {
+                break;
+            }
         }
-        let Some(at) = target.map(|k| hit.cells[k].0 as usize) else { return false };
-        let Some(r) = url::find_at(&hit.text, at) else { return false };
-        hit.uri.push_str(&hit.text[r.clone()]);
-        // The URL's cells, run by run on each view row.
-        let view_row = |l| self.view_row_in(l);
-        let mut push = |run: Option<(u64, usize, usize)>| {
-            if let Some((l, a, e)) = run
-                && let Some(row) = view_row(l)
+        l
+    }
+
+    /// Appends the view's cells of the bytes `range` of a logical line, run
+    /// by run on each row.
+    pub(super) fn push_spans(&self, cells: &[LineCell], range: &Range<usize>, out: &mut Vec<LinkSpan>) {
+        let from = cells.partition_point(|c| (c.byte as usize) < range.start);
+        let mut run: Option<(u64, Range<usize>)> = None;
+        let mut push = |run: Option<(u64, Range<usize>)>| {
+            if let Some((l, cols)) = run
+                && let Some(row) = self.view_row_in(l)
             {
-                hit.spans.push(LinkSpan { row, cols: a..e });
+                out.push(LinkSpan { row, cols });
             }
         };
-        let mut run = None;
-        for &(b, l, c, w) in &hit.cells {
-            if !r.contains(&(b as usize)) {
-                continue;
+        for c in cells[from..].iter().take_while(|c| (c.byte as usize) < range.end) {
+            let (a, e) = (c.col as usize, c.col as usize + c.width as usize);
+            match &mut run {
+                Some((l, cols)) if *l == c.line && cols.end == a => cols.end = e,
+                _ => push(run.replace((c.line, a..e))),
             }
-            let (c, w) = (c as usize, w as usize);
-            run = match run {
-                Some((rl, a, e)) if rl == l && e == c => Some((rl, a, c + w)),
-                _ => {
-                    push(run);
-                    Some((l, c, c + w))
-                }
-            };
         }
         push(run);
-        true
     }
 }
 
