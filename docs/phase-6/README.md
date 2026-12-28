@@ -76,7 +76,7 @@ tests, and what is checked and what is assumed.
 | 3 | [Text size](m03-text-size.md) | — | Implemented 2026-12-27; by hand pending |
 | 4 | [Shells](m04-shells.md) | — | Implemented 2026-12-27; by hand pending |
 | 5 | [Notices](m05-notices.md) | 2 | Implemented 2026-12-27; by hand pending |
-| 6 | [Quick select](m06-quick-select.md) | 2 | Implemented 2026-12-27; by hand pending |
+| 6 | [Quick select](m06-quick-select.md) | 2 | Implemented 2026-12-27; 100 and 150 % pending |
 | 7 | [Font family](m07-font-family.md) (can be put off) | — | Proposed |
 | 8 | [Gate round and 0.3.0](m08-gate.md) | 2 to 6, and 7 if it is in | Proposed |
 
