@@ -5,8 +5,8 @@
 //! config fails here until it is documented.
 
 use brizna_config::Config;
-use serde::de::value::{Error, MapDeserializer, SeqDeserializer, StrDeserializer};
-use serde::de::{DeserializeSeed, Deserializer, Error as _, IntoDeserializer, MapAccess, Visitor};
+use serde::de::value::{Error, MapDeserializer, StrDeserializer};
+use serde::de::{DeserializeSeed, Deserializer, Error as _, IntoDeserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, forward_to_deserialize_any};
 use std::collections::BTreeMap;
 
@@ -64,6 +64,18 @@ impl<'de> MapAccess<'de> for Fields<'_> {
     }
 }
 
+/// A list of one element, at the path of the list: strings make the list a
+/// key, tables make each of their fields one (`shells.name`).
+struct OneElement<'a>(Option<Probe<'a>>);
+
+impl<'de> SeqAccess<'de> for OneElement<'_> {
+    type Error = Error;
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, Error> {
+        self.0.take().map(|p| seed.deserialize(p)).transpose()
+    }
+}
+
 impl<'de> Deserializer<'de> for Probe<'_> {
     type Error = Error;
 
@@ -112,9 +124,8 @@ impl<'de> Deserializer<'de> for Probe<'_> {
         visitor.visit_str("x")
     }
 
-    fn deserialize_seq<V: Visitor<'de>>(mut self, visitor: V) -> Result<V::Value, Error> {
-        self.leaf(&[]);
-        visitor.visit_seq(SeqDeserializer::<_, Error>::new(std::iter::empty::<()>()))
+    fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        visitor.visit_seq(OneElement(Some(self)))
     }
 
     fn deserialize_map<V: Visitor<'de>>(mut self, visitor: V) -> Result<V::Value, Error> {
@@ -135,20 +146,27 @@ impl<'de> Deserializer<'de> for Probe<'_> {
 /// A row of a key table in `docs/config.md`.
 struct Row {
     path: String,
-    /// The default as TOML; `None` when it says `unset`.
+    /// The default as TOML; `None` when it says `unset` or `required`.
     default: Option<String>,
+    required: bool,
+    /// In a list of tables: ``## `[[section]]` ``.
+    list: bool,
     text: String,
 }
 
 /// The rows of every key table: under `## Top-level keys` and each
-/// ``## `[section]` ``, except `[keys]`, whose tables list actions and key
-/// names (`keymap.rs` in `brizna-app` checks them).
+/// ``## `[section]` `` or ``## `[[section]]` ``, except `[keys]`, whose
+/// tables list actions and key names (`keymap.rs` in `brizna-app` checks
+/// them).
 fn rows() -> Vec<Row> {
     let mut rows = Vec::new();
     let mut section = String::new();
+    let mut list = false;
     for line in doc().lines() {
         if let Some(h) = line.strip_prefix("## ") {
-            section = h.strip_prefix("`[").and_then(|s| s.strip_suffix("]`")).unwrap_or("").to_string();
+            let name = h.strip_prefix("`[").and_then(|s| s.strip_suffix("]`")).unwrap_or("");
+            list = name.starts_with('[');
+            section = name.trim_matches(['[', ']']).to_string();
             continue;
         }
         if section == "keys" || !line.starts_with("| `") {
@@ -159,7 +177,9 @@ fn rows() -> Vec<Row> {
         let key = cells[0].trim_matches('`');
         rows.push(Row {
             path: if section.is_empty() { key.to_string() } else { format!("{section}.{key}") },
-            default: (cells[2] != "unset").then(|| cells[2].trim_matches('`').to_string()),
+            default: (!matches!(cells[2], "unset" | "required")).then(|| cells[2].trim_matches('`').to_string()),
+            required: cells[2] == "required",
+            list,
             text: line.to_string(),
         });
     }
@@ -178,6 +198,8 @@ fn every_key_is_documented() {
     // The probe sees nested keys, options and enums.
     assert!(keys.contains_key("font.size") && keys["shell.program"].optional);
     assert_eq!(keys["theme"].values, ["dark", "light", "system"]);
+    // Lists: of strings, a key; of tables, their fields.
+    assert!(keys.contains_key("shell.args") && keys.contains_key("shells.name") && !keys.contains_key("shells"));
 
     assert!(keys.remove("keys").is_some() && doc().contains("\n## `[keys]`\n"), "the [keys] section");
     let rows = rows();
@@ -187,7 +209,8 @@ fn every_key_is_documented() {
         for v in key.values {
             assert!(found[0].text.contains(&format!("`\"{v}\"`")), "docs/config.md: `{path}` does not list \"{v}\"");
         }
-        assert_eq!(found[0].default.is_none(), key.optional, "docs/config.md: the default of `{path}`");
+        let unset = found[0].default.is_none() && !found[0].required;
+        assert_eq!(unset, key.optional, "docs/config.md: the default of `{path}`");
     }
     for r in &rows {
         assert!(keys.contains_key(&r.path), "docs/config.md documents `{}`, which is no key", r.path);
@@ -197,8 +220,33 @@ fn every_key_is_documented() {
 #[test]
 fn the_documented_defaults_are_the_defaults() {
     // Dotted keys, so the order of the sections does not matter.
-    let toml: String = rows().iter().filter_map(|r| Some(format!("{} = {}\n", r.path, r.default.as_ref()?))).collect();
+    let rows = rows();
+    let toml: String = rows
+        .iter()
+        .filter(|r| !r.list)
+        .filter_map(|r| Some(format!("{} = {}\n", r.path, r.default.as_ref()?)))
+        .collect();
     assert_eq!(brizna_config::parse(&toml).unwrap(), Config::default(), "{toml}");
+
+    // A list of tables is empty by default; an entry needs the required keys
+    // (strings), and the defaults it leaves out are the documented ones.
+    let (required, others): (Vec<&Row>, Vec<&Row>) = rows.iter().filter(|r| r.list).partition(|r| r.required);
+    let entry = |skip: Option<&str>, defaults: bool| {
+        let key = |r: &Row| r.path.split_once('.').unwrap().1.to_string();
+        let mut t = "[[shells]]\n".to_string();
+        for r in required.iter().filter(|r| Some(r.path.as_str()) != skip) {
+            t += &format!("{} = \"x\"\n", key(r));
+        }
+        for r in others.iter().filter(|_| defaults) {
+            t += &r.default.as_ref().map_or(String::new(), |d| format!("{} = {d}\n", key(r)));
+        }
+        brizna_config::parse(&t)
+    };
+    assert!(!required.is_empty() && required.iter().chain(&others).all(|r| r.path.starts_with("shells.")));
+    assert_eq!(entry(None, false).unwrap(), entry(None, true).unwrap());
+    for r in &required {
+        assert!(entry(Some(&r.path), true).is_err(), "`{}` is not required", r.path);
+    }
 }
 
 #[test]

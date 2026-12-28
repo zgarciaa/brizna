@@ -111,6 +111,36 @@ Delete `window.toml` to go back to them.
 
 With `"bundled"` and the files missing, brizna uses the one in Windows.
 
+## `[[shells]]`
+
+The command palette opens a tab with any shell of the machine: *New tab:* and
+its name. brizna looks for them each time the palette opens: PowerShell 7,
+Windows PowerShell, the Command Prompt and each WSL distribution. Each
+`[[shells]]` adds one more, or replaces the one with the same name:
+
+```toml
+[[shells]]
+name = "Work"
+program = "wsl.exe"
+args = ["-d", "Ubuntu", "--cd", "~/work"]
+
+[[shells]]
+name = "PowerShell"        # instead of the one brizna finds
+program = "pwsh.exe"
+args = ["-NoLogo", "-NoProfile"]
+```
+
+| Key | Type | Default | Applies | What it does |
+|---|---|---|---|---|
+| `name` | string | required | live | Its name in the palette. |
+| `program` | string | required | live | The program it runs. |
+| `args` | list of strings | `[]` | live | Arguments for `program`. |
+| `cwd` | string | unset | live | The Windows folder its tabs start in. Unset: the focused pane's, as any new tab. |
+
+A split gets the shell of the pane it divides. New tabs and windows opened any
+other way keep the one in `[shell]`, whose `integration` and `conpty` count for
+all of them.
+
 ## `[scrollback]`
 
 | Key | Type | Default | Applies | What it does |
