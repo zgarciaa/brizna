@@ -80,7 +80,7 @@ fn watch(dir: &Path, proxy: &EventLoopProxy<UserEvent>) -> windows::core::Result
         // `len == 0`: more changes than fit in the buffer; reload anyway.
         if len == 0 || names_config(&buf, len as usize) {
             std::thread::sleep(DEBOUNCE);
-            if proxy.send_event(UserEvent::ConfigChanged(brizna_config::reload())).is_err() {
+            if proxy.send_event(UserEvent::ConfigChanged(Box::new(brizna_config::reload()))).is_err() {
                 return Ok(()); // The event loop is gone.
             }
         }

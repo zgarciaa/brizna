@@ -14,9 +14,14 @@ version can change the config or a default.
 - Text size: Ctrl and the wheel, or Ctrl++ and Ctrl+-, make the text of a
   window larger or smaller, and Ctrl+0 resets it. It lasts until the window
   closes, and larger text loses none of the scrollback.
+- Shells in the palette: *New tab: PowerShell*, *Command Prompt*, *Ubuntu* and
+  so on, one for each shell and WSL distribution brizna finds. `[[shells]]` in
+  the config adds others.
 
 ### Changed
 
+- A split runs the shell of the pane it divides, instead of the one in
+  `[shell]`.
 - Ctrl+Shift+Z no longer redoes in the input editor; Ctrl+Y does, as before.
 - Ctrl and the wheel no longer scroll nor reach a program that reads the mouse,
   and Ctrl++, Ctrl+- and Ctrl+0 no longer reach the shell. `"ctrl+minus" =

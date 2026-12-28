@@ -26,6 +26,7 @@ mod scrollbar;
 mod search;
 mod session;
 mod shell;
+mod shells;
 mod snapshot;
 mod suggest;
 mod system_theme;

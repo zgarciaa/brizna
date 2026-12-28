@@ -7,6 +7,7 @@
 
 use crate::app::UserEvent;
 use crate::shell::{self, ShellKind, StartDir};
+use crate::shells::Shell;
 use crate::tabs::PaneId;
 use brizna_config::{Config, ConptyChoice};
 use brizna_pty::{Conpty, Pty, PtyConfig};
@@ -36,10 +37,15 @@ pub struct Session {
     pty: Pty,
 }
 
-fn shell_candidates(cfg: &Config) -> Vec<(String, Vec<String>)> {
-    match &cfg.shell.program {
-        Some(p) => vec![(p.clone(), cfg.shell.args.clone())],
-        None => vec![("pwsh.exe".into(), vec!["-NoLogo".into()]), ("powershell.exe".into(), vec!["-NoLogo".into()])],
+/// `shell`, or without one the config's: its program, else the default ones
+/// in the order to try them.
+fn shell_candidates(cfg: &Config, shell: Option<&Shell>) -> Vec<(String, Vec<String>)> {
+    match (shell, &cfg.shell.program) {
+        (Some(s), _) => vec![(s.program.clone(), s.args.clone())],
+        (None, Some(p)) => vec![(p.clone(), cfg.shell.args.clone())],
+        (None, None) => {
+            vec![("pwsh.exe".into(), vec!["-NoLogo".into()]), ("powershell.exe".into(), vec!["-NoLogo".into()])]
+        }
     }
 }
 
@@ -52,12 +58,13 @@ fn conpty(choice: ConptyChoice) -> Conpty {
 }
 
 impl Session {
-    /// Starts the configured shell (or the first default one that starts)
-    /// for pane `id`, in `start` if given (the focused pane's cwd), with the
-    /// shell integration if the config asks for it. Returns the session and
-    /// the shell's file stem.
+    /// Starts `shell`, or else the configured one (or the first default one
+    /// that starts), for pane `id`, in `start` if given (the focused pane's
+    /// cwd), with the shell integration if the config asks for it. Returns
+    /// the session and the shell's file stem.
     pub fn spawn(
         cfg: &Config,
+        shell: Option<&Shell>,
         cols: usize,
         rows: usize,
         id: PaneId,
@@ -67,7 +74,7 @@ impl Session {
         let cwd = cfg.shell.cwd.clone().or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from));
         let mut last_err = None;
         let mut spawned = None;
-        for (program, args) in shell_candidates(cfg) {
+        for (program, args) in shell_candidates(cfg, shell) {
             let stem = Path::new(&program).file_stem().map_or_else(|| program.clone(), |s| s.to_string_lossy().into());
             let kind = ShellKind::of(&stem);
             let l = shell::launch(kind, &args, cfg.shell.integration, start, cwd.clone());
@@ -173,5 +180,25 @@ impl Session {
         if pty {
             let _ = self.pty.resize(cols as u16, rows as u16);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shell_of_its_own_goes_over_the_config() {
+        let names = |cfg: &Config, shell: Option<&Shell>| {
+            shell_candidates(cfg, shell).into_iter().map(|(p, a)| format!("{p} {}", a.join(" "))).collect::<Vec<_>>()
+        };
+        let mut cfg = Config::default();
+        let own = Shell { program: "wsl.exe".into(), args: vec!["-d".into(), "Ubuntu".into()], ..Default::default() };
+        assert_eq!(names(&cfg, None), ["pwsh.exe -NoLogo", "powershell.exe -NoLogo"]);
+        assert_eq!(names(&cfg, Some(&own)), ["wsl.exe -d Ubuntu"]);
+        cfg.shell.program = Some("nu.exe".into());
+        cfg.shell.args = vec!["-l".into()];
+        assert_eq!(names(&cfg, None), ["nu.exe -l"]);
+        assert_eq!(names(&cfg, Some(&own)), ["wsl.exe -d Ubuntu"]);
     }
 }

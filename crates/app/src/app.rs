@@ -29,6 +29,7 @@ use crate::scrollbar::{self, ScrollInfo};
 use crate::search::{self, SearchBar};
 use crate::session::Session;
 use crate::shell::{self, ShellKind, StartDir};
+use crate::shells::{self, Shell};
 use crate::suggest;
 use crate::system_theme;
 use crate::tabs::{self, Pane, PaneId, Tab};
@@ -75,7 +76,7 @@ pub enum UserEvent {
     /// This pane's shell exited with this code.
     ChildExited(PaneId, u32),
     /// `config.toml` changed: the reparsed config, or why it is invalid.
-    ConfigChanged(Result<Config, String>),
+    ConfigChanged(Box<Result<Config, String>>),
     /// The Windows app mode may have changed (`theme = "system"`). Every
     /// window's subclass sends it; repeats cost nothing.
     SystemTheme,
@@ -1278,12 +1279,14 @@ impl App {
         id
     }
 
-    /// Where a new tab, split or window opened from window `w` starts: its
-    /// focused pane's cwd, if the shell reported one (a Windows path that
-    /// still exists, or a WSL path).
-    fn start_dir(&self, w: usize) -> Option<StartDir> {
+    /// Where a new tab, split or window opened from window `w` with `shell`
+    /// (`None`: the config's) starts: its focused pane's cwd, if the shell
+    /// there reported one (a Windows path that still exists, or a WSL path
+    /// that `shell` has too).
+    fn start_dir(&self, w: usize, shell: Option<&Shell>) -> Option<StartDir> {
+        let pane = self.windows.get(w)?.pane();
         let (kind, path) = {
-            let term = self.windows.get(w)?.pane().session.term.lock();
+            let term = pane.session.term.lock();
             let cwd = term.cwd()?;
             (cwd.kind(), cwd.path().to_string())
         };
@@ -1292,7 +1295,9 @@ impl App {
                 let p = std::path::PathBuf::from(path);
                 p.is_dir().then_some(StartDir::Windows(p))
             }
-            CwdKind::Posix => Some(StartDir::Posix(path)),
+            CwdKind::Posix => {
+                shells::shares_folder(&self.cfg, pane.shell.as_deref(), shell, &path).then_some(StartDir::Posix(path))
+            }
         }
     }
 
@@ -1373,7 +1378,7 @@ impl App {
         let (surface, session) = if let Some(gpu) = self.gpu.as_ref() {
             (
                 gpu.create_surface(hwnd, size.width, size.height),
-                Session::spawn(cfg, cols, rows, id, proxy, start.as_ref()),
+                Session::spawn(cfg, None, cols, rows, id, proxy, start.as_ref()),
             )
         } else {
             // The device has been under way since `run`; the shell spawn
@@ -1381,7 +1386,7 @@ impl App {
             let pref = gpu_pref(cfg.gpu);
             let init = self.gpu_init.take();
             let (renderer, session) = std::thread::scope(|s| {
-                let shell = s.spawn(move || Session::spawn(cfg, cols, rows, id, proxy, start.as_ref()));
+                let shell = s.spawn(move || Session::spawn(cfg, None, cols, rows, id, proxy, start.as_ref()));
                 let renderer = GpuInit::join(init, pref)
                     .and_then(|gpu| gpu.create_surface(hwnd, size.width, size.height).map(|surface| (gpu, surface)));
                 mark("renderer ready");
@@ -1409,7 +1414,7 @@ impl App {
         }
         window.set_title(&program);
         let frame = Frame { padding: [pad, pad], rect, ..Default::default() };
-        let pane = Pane::new(id, session, frame, (cols, rows), &m, program);
+        let pane = Pane::new(id, session, None, frame, (cols, rows), &m, program);
         let num = self.next_window;
         self.next_window += 1;
         self.windows.push(WindowState {
@@ -2306,21 +2311,24 @@ impl App {
         }
     }
 
-    /// Opens a tab in window `w` with a new shell filling the tab area and
-    /// makes it active.
-    fn open_tab(&mut self, w: usize) -> Option<PaneId> {
+    /// Opens a tab in window `w` with a new `shell` (`None`: the config's)
+    /// filling the tab area and makes it active. It starts in the shell's own
+    /// folder if it has one, else in the focused pane's.
+    fn open_tab(&mut self, w: usize, shell: Option<Rc<Shell>>) -> Option<PaneId> {
         let id = self.new_pane_id();
-        let start = self.start_dir(w);
+        let own = shell.as_ref().and_then(|s| s.cwd.clone()).map(StartDir::Windows);
+        let start = own.or_else(|| self.start_dir(w, shell.as_deref()));
         let win = &self.windows[w];
         let (rect, m) = (win.tab_area(), win.metrics(&self.cfg));
         let (cols, rows) = panes::grid(rect, &m);
         let t0 = Instant::now();
-        let spawned = Session::spawn(&self.cfg, cols, rows, id, self.proxy.clone(), start.as_ref());
+        let spawned = Session::spawn(&self.cfg, shell.as_deref(), cols, rows, id, self.proxy.clone(), start.as_ref());
         let spawn_ms = t0.elapsed().as_millis();
         let (session, program) = match spawned {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("new tab: start shell: {e}");
+                let name = shell.as_ref().map_or("shell", |s| &s.name);
+                eprintln!("new tab: start {name}: {e}");
                 if self.bench {
                     eprintln!("bench op=tab-new panes={} spawn_ms={spawn_ms} failed", self.pane_count());
                 }
@@ -2329,7 +2337,7 @@ impl App {
         };
         let frame = Frame { padding: [m.pad, m.pad], rect, ..Default::default() };
         let win = &mut self.windows[w];
-        win.tabs.push(Tab::new(Pane::new(id, session, frame, (cols, rows), &m, program)));
+        win.tabs.push(Tab::new(Pane::new(id, session, shell, frame, (cols, rows), &m, program)));
         if self.bench {
             log_panes(win.tabs.len() - 1, &win.tabs[win.tabs.len() - 1], &m);
         }
@@ -2345,13 +2353,14 @@ impl App {
         Some(id)
     }
 
-    /// Splits the active tab's focused pane of window `w`: a new shell to
-    /// its right or below it, which takes the focus. A maximized pane goes
-    /// back to its place first. Refused (logged) when the pane cannot give
-    /// both sides their minimum.
+    /// Splits the active tab's focused pane of window `w`: another shell like
+    /// its own to its right or below it, which takes the focus. A maximized
+    /// pane goes back to its place first. Refused (logged) when the pane
+    /// cannot give both sides their minimum.
     fn split(&mut self, w: usize, dir: Dir) -> Option<PaneId> {
         let id = self.new_pane_id();
-        let start = self.start_dir(w);
+        let shell = self.windows[w].pane().shell.clone();
+        let start = self.start_dir(w, shell.as_deref());
         let bench = self.bench;
         let total = self.pane_count();
         let win = &mut self.windows[w];
@@ -2376,7 +2385,7 @@ impl App {
         let rect = panes::rect_of(&win.tabs[t].rects, id).unwrap_or_default();
         let (cols, rows) = panes::grid(rect, &m);
         let t0 = Instant::now();
-        let spawned = Session::spawn(&self.cfg, cols, rows, id, self.proxy.clone(), start.as_ref());
+        let spawned = Session::spawn(&self.cfg, shell.as_deref(), cols, rows, id, self.proxy.clone(), start.as_ref());
         let spawn_ms = t0.elapsed().as_millis();
         let (session, program) = match spawned {
             Ok(s) => s,
@@ -2391,7 +2400,7 @@ impl App {
             }
         };
         let frame = Frame { padding: [m.pad, m.pad], rect, ..Default::default() };
-        win.tabs[t].panes.push(Pane::new(id, session, frame, (cols, rows), &m, program));
+        win.tabs[t].panes.push(Pane::new(id, session, shell, frame, (cols, rows), &m, program));
         if bench {
             log_panes(t, &win.tabs[t], &m);
             eprintln!("bench op=split panes={} spawn_ms={spawn_ms} dir={dir_name}", total + 1);
@@ -2603,7 +2612,7 @@ impl App {
         let (n, active) = (win.tabs.len(), win.active);
         match a {
             KeyAction::NewTab => {
-                self.open_tab(w);
+                self.open_tab(w, None);
             }
             KeyAction::ClosePane => {
                 let id = win.pane().id;
@@ -2637,7 +2646,7 @@ impl App {
                 }
             }
             KeyAction::NewWindow => {
-                let start = self.start_dir(w);
+                let start = self.start_dir(w, None);
                 self.open_requests.push((false, start));
             }
             KeyAction::PrevPrompt | KeyAction::NextPrompt => {
@@ -2718,35 +2727,44 @@ impl App {
         self.theme_override.unwrap_or(self.cfg.theme)
     }
 
-    /// Ctrl+Shift+P in window `w`: the palette opens with an empty query.
+    /// Ctrl+Shift+P in window `w`: the palette opens with an empty query and
+    /// the shells there are now.
     fn open_palette(&mut self, w: usize) {
         let win = &mut self.windows[w];
         if win.palette.is_none() {
-            win.palette = Some(Palette::new());
-            palette::reserve(&mut win.scene);
+            let p = Palette::new(shells::list(&self.cfg));
+            palette::reserve(&mut win.scene, &p);
+            win.palette = Some(p);
         }
         win.window.request_redraw();
     }
 
-    /// Esc, a click outside or a run: the palette closes and its state is
-    /// freed.
-    fn close_palette(&mut self, w: usize) {
+    /// Esc, a click outside or a run: the palette closes and, unless the
+    /// caller wants something of it, its state is freed.
+    fn close_palette(&mut self, w: usize) -> Option<Box<Palette>> {
         let win = &mut self.windows[w];
-        if win.palette.take().is_some() {
+        let p = win.palette.take();
+        if p.is_some() {
             win.window.request_redraw();
         }
+        p
     }
 
     /// Runs the palette's selected item in window `w` after closing it.
     fn run_palette(&mut self, w: usize) {
         let Some(action) = self.windows[w].palette.as_ref().and_then(|p| p.chosen()) else { return };
-        self.close_palette(w);
-        self.palette_action(w, action);
+        let Some(p) = self.close_palette(w) else { return };
+        self.palette_action(w, action, &p);
     }
 
-    /// What a palette item does, in window `w`.
-    fn palette_action(&mut self, w: usize, action: PaletteAction) {
+    /// What an item of `palette` does, in window `w`.
+    fn palette_action(&mut self, w: usize, action: PaletteAction, palette: &Palette) {
         match action {
+            PaletteAction::Shell(i) => {
+                if let Some(s) = palette.shell(i) {
+                    self.open_tab(w, Some(Rc::clone(s)));
+                }
+            }
             PaletteAction::Key(a) => self.key_action(w, a),
             PaletteAction::Theme(choice) => {
                 self.theme_override = Some(choice);
@@ -3170,7 +3188,7 @@ impl App {
                 return;
             }
             BenchOp::TabNew => {
-                if let Some(id) = self.open_tab(w) {
+                if let Some(id) = self.open_tab(w, None) {
                     self.windows[w].bench_opened.push(Opened::Tab(id));
                 }
                 return;
@@ -3446,7 +3464,9 @@ impl App {
             // The palette with this filter; acked with the matches and the
             // heap it holds.
             BenchOp::Palette => {
+                let t0 = Instant::now();
                 self.open_palette(w);
+                let us = t0.elapsed().as_micros();
                 let win = &mut self.windows[w];
                 let (matches, heap) = win.palette.as_deref_mut().map_or((0, 0), |p| {
                     p.editor.reset();
@@ -3454,7 +3474,7 @@ impl App {
                     p.refilter();
                     (p.len(), p.heap_bytes())
                 });
-                eprintln!("bench op=palette window={} matches={matches} heap={heap}", win.num);
+                eprintln!("bench op=palette window={} matches={matches} heap={heap} open_us={us}", win.num);
                 return;
             }
             BenchOp::PaletteClose => {
@@ -4386,7 +4406,7 @@ impl App {
                         self.remove_tab(w, i);
                     }
                     (MouseButton::Left, TabHit::NewTab, Some(TabHit::NewTab)) => {
-                        self.open_tab(w);
+                        self.open_tab(w, None);
                     }
                     (MouseButton::Middle, TabHit::Tab(i), Some(TabHit::Tab(j) | TabHit::Close(j))) if i == j => {
                         self.freeze_tabs(w);
@@ -4954,7 +4974,11 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.close_pane(id);
             }
-            UserEvent::ConfigChanged(Ok(cfg)) => self.apply_config(cfg),
+            UserEvent::ConfigChanged(new) => match *new {
+                Ok(cfg) => self.apply_config(cfg),
+                // Keep the running config until the file is valid again.
+                Err(e) => self.report_config(format!("config error (keeping the previous config): {e}")),
+            },
             UserEvent::SystemTheme => {
                 if self.bench {
                     eprintln!("bench op=system-theme light={}", system_theme::apps_use_light());
@@ -4981,10 +5005,6 @@ impl ApplicationHandler<UserEvent> for App {
                     eprintln!("bench op=chrome hover={} pressed={}", ChromeButton::name(h), ChromeButton::name(p));
                 }
                 win.redraw();
-            }
-            // Keep the running config until the file is valid again.
-            UserEvent::ConfigChanged(Err(e)) => {
-                self.report_config(format!("config error (keeping the previous config): {e}"));
             }
         }
     }
