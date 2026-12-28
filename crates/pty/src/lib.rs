@@ -620,6 +620,11 @@ mod tests {
         ("osc8-id", "\x1b]8;id=probe7;https://example.com/\x1b\\F\x1b]8;;\x1b\\"),
         ("osc133", "\x1b]133;A\x07G\x1b]133;D;0\x07"),
         ("osc7", "\x1b]7;file://host/C:/probe\x07H"),
+        ("osc9-bel", "\x1b]9;probe one\x07J"),
+        ("osc9-st", "\x1b]9;probe two\x1b\\K"),
+        ("osc777", "\x1b]777;notify;probe;text\x07L"),
+        ("osc9-progress", "\x1b]9;4;1;50\x07M"),
+        ("bell", "N\x07O"),
         ("kitty-push", "\x1b[>1uI\x1b[<u"),
         ("deccolm", "\x1b[?40h\x1b[?3hJ\x1b[?3l"),
     ];
@@ -670,9 +675,9 @@ mod tests {
     }
 
     /// Where label `label`'s line starts in `out`: the label, then `{` or,
-    /// when conhost moved a sequence ahead of the text, an escape.
+    /// when conhost moved a sequence ahead of the text, an escape or a BEL.
     fn label_at(out: &str, label: &str) -> Option<usize> {
-        out.match_indices(label).map(|(i, _)| i).find(|&i| out[i + label.len()..].starts_with(['{', '\x1b']))
+        out.match_indices(label).map(|(i, _)| i).find(|&i| out[i + label.len()..].starts_with(['{', '\x1b', '\x07']))
     }
 
     /// The whole output of the probes through `conpty`, and each probe's
@@ -697,7 +702,8 @@ mod tests {
 
     /// Needs `cargo xtask fetch-conpty` first; run with `--nocapture`.
     /// Prints what each ConPTY makes of the probes, and checks that both
-    /// pass the shell integration's OSC 133 and OSC 7 through untouched.
+    /// pass the shell integration's OSC 133 and OSC 7 through untouched, and
+    /// what gives a notice: OSC 9, OSC 777 and BEL.
     /// The inbox one paints a frame at a time and may move a sequence it
     /// passes through ahead of the text written before it.
     #[test]
@@ -714,6 +720,16 @@ mod tests {
             for seq in ["\x1b]133;A\x07", "\x1b]133;D;0\x07", "\x1b]7;file://host/C:/probe\x07"] {
                 assert!(out.contains(seq), "no {} in {}", visible(seq), visible(out));
             }
+            // Either end of an OSC will do.
+            for osc in ["\x1b]9;probe one", "\x1b]9;probe two", "\x1b]777;notify;probe;text", "\x1b]9;4;1;50"] {
+                let ends = ["\x07", "\x1b\\"].iter().any(|e| out.contains(&format!("{osc}{e}")));
+                assert!(ends, "no {} in {}", visible(osc), visible(out));
+            }
+        }
+        // A BEL that is not the end of an OSC.
+        let bel = PROBES.iter().position(|(l, _)| *l == "bell").unwrap();
+        for lines in [&inbox, &bundled] {
+            assert!(lines[bel].contains('\x07') && !lines[bel].contains("\x1b]"), "{}", visible(&lines[bel]));
         }
     }
 }
