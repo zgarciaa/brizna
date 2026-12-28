@@ -86,6 +86,8 @@ pub struct Config {
     pub window: WindowConfig,
     pub cursor: CursorConfig,
     pub shell: ShellConfig,
+    /// More shells for the command palette. Read when it opens.
+    pub shells: Vec<ShellEntry>,
     pub scrollback: ScrollbackConfig,
     pub editor: EditorConfig,
     pub blocks: BlocksConfig,
@@ -219,6 +221,20 @@ pub struct ShellConfig {
     pub conpty: ConptyChoice,
 }
 
+/// A `[[shells]]` entry: a shell the command palette opens a tab with. One
+/// with the name of a shell brizna finds takes its place.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ShellEntry {
+    pub name: String,
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Where its tabs start. `None` -> the focused pane's folder.
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
+}
+
 /// Which ConPTY a shell runs in.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -346,6 +362,14 @@ integration = true
 # "auto" (Windows Terminal's conpty.dll and OpenConsole.exe when both sit
 # next to brizna.exe, else the one in Windows), "inbox" or "bundled".
 conpty = "auto"
+
+# More shells for "New tab: ..." in the command palette, which already has
+# the ones brizna finds. The name of one of those takes its place.
+# [[shells]]
+# name = "Work"
+# program = "wsl.exe"
+# args = ["-d", "Ubuntu", "--cd", "~/work"]
+# cwd = 'C:\src'
 
 [scrollback]
 lines = 10000
@@ -671,10 +695,36 @@ mod tests {
     fn the_default_file_is_the_defaults() {
         assert_eq!(parse(DEFAULT_TOML).unwrap(), Config::default());
         // Uncommenting the optional keys gives a valid file too.
-        let open = DEFAULT_TOML.replace("# program", "program").replace("# cwd", "cwd");
+        let open = ["[[shells]]", "name =", "program =", "args =", "cwd ="]
+            .iter()
+            .fold(DEFAULT_TOML.to_string(), |t, key| t.replace(&format!("\n# {key}"), &format!("\n{key}")));
         let c = parse(&open).unwrap();
         assert_eq!(c.shell.program.as_deref(), Some("pwsh.exe"));
         assert!(c.shell.cwd.is_some());
+        assert_eq!((c.shells.len(), c.shells[0].name.as_str()), (1, "Work"));
+    }
+
+    #[test]
+    fn shells() {
+        assert!(parse("").unwrap().shells.is_empty());
+        let c = parse(
+            "[[shells]]\nname = \"Work\"\nprogram = \"wsl.exe\"\nargs = [\"-d\", \"Ubuntu\"]\ncwd = 'C:\\src'\n\
+             [[shells]]\nname = \"Nu\"\nprogram = \"nu.exe\"\n",
+        )
+        .unwrap();
+        let entry = |name: &str, program: &str, args: &[&str], cwd: Option<&str>| ShellEntry {
+            name: name.into(),
+            program: program.into(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+            cwd: cwd.map(PathBuf::from),
+        };
+        let want = [entry("Work", "wsl.exe", &["-d", "Ubuntu"], Some(r"C:\src")), entry("Nu", "nu.exe", &[], None)];
+        assert_eq!(c.shells, want);
+        // Both are needed, and only these keys.
+        assert!(parse("[[shells]]\nname = \"Work\"\n").is_err());
+        assert!(parse("[[shells]]\nprogram = \"nu.exe\"\n").is_err());
+        assert!(parse("[[shells]]\nname = \"a\"\nprogram = \"b\"\nconpty = \"inbox\"\n").is_err());
+        assert!(parse("[shells]\nname = \"a\"\nprogram = \"b\"\n").is_err());
     }
 
     #[test]
