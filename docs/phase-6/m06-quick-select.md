@@ -1,6 +1,6 @@
 # Phase 6, milestone 6 — Quick select
 
-[Phase 6](README.md) · Implemented 2026-12-27; the checks by hand are pending · For 0.3.0
+[Phase 6](README.md) · Implemented 2026-12-27; 100 and 150 % are pending · For 0.3.0
 
 ## Goal
 
@@ -102,9 +102,11 @@ Measured 2026-12-27 on the release build, at 125 %.
 | 3 s of output while open | 0 frames, 14 ticks; frames again once closed |
 | `alloc-count` | 0 per frame while open (31 frames); only the ones that open it allocate |
 | Captures (`--sample quick-select`), both themes, and restored from minimized | `git log`, a compiler's error, `rg`, links, a quoted path, a wrap with wide characters |
-| At a pwsh prompt, in a script: Esc, a letter, a letter that pastes | **Pass**: nothing copied, copied, copied and in the editor. Esc and the first letter as keys of the window; the paste through a `bench:` title, so Shift itself is for the round by hand |
+| At a pwsh prompt, in a script: Esc, a letter, a letter that pastes | **Pass**: nothing copied, copied, copied and in the editor. Esc and the first letter as keys of the window; the paste through a `bench:` title |
+| Real keys (`SendInput`) in the window, Latin American layout, 125 % | **Pass**: at a pwsh prompt a key that is no label (ñ) copies nothing, a letter held down copies and does not reach the prompt, Shift+letter pastes without Enter; in `less` q closes the labels and not `less`, and letters copy; in vim's insert mode Shift+letter pastes |
+| Real output at 125 %: `git log`, `git grep` in color, an error of `rustc` | **Pass**: hashes, `path:line` and `path:line:col` labelled |
 | `mem-bench --scenario tabs`, five times | **Pass** but for the maximized pane: +0.04, +0.07, +0.09, +0.23 and +0.23 MB against 0.2. Milestone 2 had seen up to +0.21; not compared with a build of `main` |
-| By hand, 100 and 150 % | **pending** |
+| 100 and 150 % | **pending**: a `WM_DPICHANGED` sent from another process has no effect, so it takes a change of the display's scale |
 
 - **The memory does not all come back the first time.** The heap grows by one
   step of about 0.3 MB in the first 16 rounds, and stays flat through 144. The
