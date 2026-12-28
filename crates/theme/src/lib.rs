@@ -448,6 +448,12 @@ mod tests {
             // An unfocused window's active tab, and a hovered inactive tab.
             at_least(t, "tab_text_inactive on tab_active", t.tab_text_inactive, t.tab_active, 3.0);
             at_least(t, "tab_text_inactive on tab_hover", t.tab_text_inactive, t.tab_hover, 3.0);
+            // The marks of the notices, graphics on a tab of any kind.
+            for (mark, name) in [(t.accent, "accent"), (t.success, "success"), (t.error, "error")] {
+                for (bg, on) in [(t.titlebar, "titlebar"), (t.tab_active, "tab_active"), (t.tab_hover, "tab_hover")] {
+                    at_least(t, &format!("{name} mark on {on}"), mark, bg, 3.0);
+                }
+            }
             at_least(t, "divider", t.divider, t.background, 1.5);
             at_least(t, "scrollbar", t.scrollbar.over(t.background), t.background, 1.5);
             // The close icon turns white on the red hover, in both themes.
