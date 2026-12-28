@@ -29,9 +29,9 @@ milestones it cites, not the whole phase.
 
 | Path | Package | Purpose |
 |---|---|---|
-| `crates/app` | `brizna-app` (bin `brizna`) | event loop, windows, input → PTY, wiring, manifest, the command line (`--cwd`, `args.rs`), shell integration injection (`shell.rs`), input editor (`editor.rs`, `dock.rs`), command history (`history.rs`), inline suggestions (`suggest.rs`) and syntax highlighting (`highlight.rs`) in the editor, block cards and prompt jumps (`blocks.rs`), scrollback search bar (`search.rs`), command palette (`palette.rs`), the shells it offers (`shells.rs`), links under the pointer (`links.rs`) |
+| `crates/app` | `brizna-app` (bin `brizna`) | event loop, windows, input → PTY, wiring, manifest, the command line (`--cwd`, `args.rs`), shell integration injection (`shell.rs`), input editor (`editor.rs`, `dock.rs`), command history (`history.rs`), inline suggestions (`suggest.rs`) and syntax highlighting (`highlight.rs`) in the editor, block cards and prompt jumps (`blocks.rs`), scrollback search bar (`search.rs`), command palette (`palette.rs`), the shells it offers (`shells.rs`), marks of the notices (`notices.rs`), links under the pointer (`links.rs`) |
 | `crates/pty` | `brizna-pty` | ConPTY spawn/read/write/resize/exit notification, the inbox ConPTY or Windows Terminal's `conpty.dll` + `OpenConsole.exe` beside the exe |
-| `crates/term` | `brizna-term` | `Cell` (u64), `StyleTable`, grid, scrollback, VT (`vte::Perform`), OSC 133 `BlockList`, cwd, the view's row table: bottom anchor and block padding (`term/view.rs`), scrollback search (`search.rs`, `term/search.rs`), OSC 8 links (`link.rs`) and plain URLs (`url.rs`, `term/links.rs`) |
+| `crates/term` | `brizna-term` | `Cell` (u64), `StyleTable`, grid, scrollback, VT (`vte::Perform`), OSC 133 `BlockList`, cwd, the view's row table: bottom anchor and block padding (`term/view.rs`), scrollback search (`search.rs`, `term/search.rs`), what may give a notice (`term/notices.rs`), OSC 8 links (`link.rs`) and plain URLs (`url.rs`, `term/links.rs`) |
 | `crates/render` | `brizna-render` | `Renderer` trait, D3D11 backend (shared `Gpu`, per-window `Surface`, font sets per scale), `Scene`, glyph atlases (R8 masks, RGBA color emoji, `emoji.rs`), HLSL (`fxc` in `build.rs`) |
 | `crates/theme` | `brizna-theme` | color tokens, dark and light themes, 256-color palette |
 | `crates/config` | `brizna-config` | TOML config at `%APPDATA%\brizna\config.toml`; `data_path`, where everything brizna writes goes (portable mode: `data\` beside the exe) |
@@ -90,10 +90,11 @@ cargo xtask screenshot --sample readme   # the README's pictures (docs/images, c
 cargo xtask screenshot --sample search   # the search bar and its matches (colored, wide, across a wrap)
 cargo xtask screenshot --sample palette  # the command palette filtered by "pane"
 cargo xtask screenshot --sample maximized  # a maximized pane's mark, on the active tab and on another
+cargo xtask screenshot --sample marks    # the notices' marks on tabs, one hovered, in a window without the focus
 cargo xtask screenshot --sample links    # a hovered OSC 8 link over two rows, plain URLs
 cargo xtask screenshot --sample emoji    # color emoji: default, U+FE0F / U+FE0E, styles, a search match, a selection, a tab title
 cargo test -p brizna-app -- --ignored live_   # shell integration + editor bytes on real pwsh, PowerShell 5.1, WSL bash and zsh (vim, htop), oh-my-posh ≥ 14; BRIZNA_LIVE_CONPTY=bundled for the bundled ConPTY
-cargo test -p brizna-pty -- --ignored live_ --nocapture   # after fetch-conpty: the bundled ConPTY's host, and what each ConPTY does to SGR 58, OSC 8, OSC 133/7, kitty, DECCOLM
+cargo test -p brizna-pty -- --ignored live_ --nocapture   # after fetch-conpty: the bundled ConPTY's host, and what each ConPTY does to SGR 58, OSC 8, OSC 9, OSC 777, BEL, OSC 133/7, kitty, DECCOLM
 cargo xtask screenshot --sample glyphs --fallback "<Nerd Font family>"   # the fallback block with an installed Nerd Font
 cargo xtask chrome-check        # title bar: hit tests, hover, buttons, maximize (moves the mouse)
 cargo xtask window-check        # the window checklist on a second window (moves the mouse)

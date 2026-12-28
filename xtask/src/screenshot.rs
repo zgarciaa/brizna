@@ -354,6 +354,59 @@ pub fn maximized_sample() -> Result<(), String> {
     Ok(())
 }
 
+/// The shell of `screenshot --sample marks`: six tabs in a window without the
+/// focus. The first asks for attention, then a command finishes, one fails and
+/// another fails in the hovered tab, one gives nothing, and the active one asks
+/// for attention. Every pane runs it and takes the next free role.
+pub fn marks_sample() -> Result<(), String> {
+    const TITLES: [&str; 6] = ["claude", "cargo build", "cargo test", "npm run lint", "pwsh", "Ubuntu"];
+    let mut out = open_console().map_err(|e| format!("open CONOUT$: {e}"))?;
+    let mut put = |s: &str| out.write_all(s.as_bytes()).and_then(|()| out.flush()).map_err(|e| format!("write: {e}"));
+    let dir = std::path::PathBuf::from(std::env::var_os("APPDATA").ok_or("no APPDATA")?);
+    let create = |name: &str| std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join(name)).is_ok();
+    let role = (0..TITLES.len()).find(|i| create(&format!("role.{i}"))).ok_or("more panes than roles")?;
+    let mut s = String::with_capacity(16 * 1024);
+    sample(&mut s);
+    // `sample` ends with the title other samples wait for.
+    put(&s)?;
+    put(&format!("\x1b]0;{}\x07", TITLES[role]))?;
+    if role == 0 {
+        // Its tab is hidden after the first: a title waits for a tick.
+        for i in 1..TITLES.len() {
+            std::thread::sleep(2 * SETTLE);
+            put(&format!("\x1b]0;bench:tab-new#{i}\x07"))?;
+        }
+        std::thread::sleep(2 * SETTLE);
+        put("\x1b]0;bench:unfocus#6\x07")?;
+        std::thread::sleep(SETTLE);
+        create("go");
+        // The commands below run for a bit over `after`, 1 s.
+        std::thread::sleep(Duration::from_millis(1500));
+        put("\x1b]0;bench:tab-hover#7 3\x07\x07")?;
+        std::thread::sleep(2 * SETTLE);
+        put("\x1b]0;bench:marks\x07")?;
+    } else {
+        while !dir.join("go").exists() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        match role {
+            1..=3 => {
+                put("\x1b]133;A\x07$ \x1b]133;B\x07\x1b]133;C\x07")?;
+                std::thread::sleep(Duration::from_millis(1100));
+                put(if role == 1 { "\x1b]133;D;0\x07" } else { "\x1b]133;D;1\x07" })?;
+            }
+            5 => put("\x07")?,
+            _ => {}
+        }
+    }
+    // Output in every pane, for `alloc-count`.
+    for n in 0u64.. {
+        std::thread::sleep(Duration::from_millis(100));
+        put(&format!("\x1b[1;60Hframe {n}"))?;
+    }
+    Ok(())
+}
+
 /// The shell of `screenshot --sample links`: OSC 8 links (one id on two
 /// rows) and plain URLs (in parentheses, after punctuation, across a soft
 /// wrap), then the title `bench:hover`, which hovers the first link as if
@@ -685,7 +738,10 @@ pub(crate) fn write_config(dir: &Path, theme: &str, shot: &Shot) -> Result<(), S
     let me = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
     let line_height = shot.line_height.map(|l| format!("line_height = {l}\n")).unwrap_or_default();
     let font = format!("[font]\n{line_height}fallback = ['{}']\n\n", shot.fallback);
-    let blocks = shot.padding.map(|p| format!("[blocks]\npadding = {p}\n\n")).unwrap_or_default();
+    let mut blocks = shot.padding.map(|p| format!("[blocks]\npadding = {p}\n\n")).unwrap_or_default();
+    if shot.shell == "marks-sample" {
+        blocks += "[notices]\nafter = 1\n\n";
+    }
     // `theme` is a top-level key, so it goes before any table.
     let config = format!(
         "theme = '{theme}'\n\n{font}{blocks}[window]\nwidth = 1400\nheight = 800\n\n[shell]\nprogram = '{}'\nargs = ['{}']\n",
@@ -756,13 +812,16 @@ pub fn screenshot(args: &[String]) -> Result<bool, String> {
                     (shot.shell, shot.prefix, shot.ready) =
                         ("maximized-sample", "maximized-", "bench title=bench:maximized");
                 }
+                Some("marks") => {
+                    (shot.shell, shot.prefix, shot.ready) = ("marks-sample", "marks-", "bench title=bench:marks");
+                }
                 Some("links") => (shot.shell, shot.prefix, shot.ready) = ("links-sample", "links-", "bench op=hover "),
                 Some("emoji") => {
                     (shot.shell, shot.prefix, shot.ready) = ("emoji-sample", "emoji-", "bench title=bench:sample ");
                 }
                 _ => {
                     return Err(
-                        "--sample needs themes, glyphs, ui, editor, dock, blocks, readme, search, palette, maximized, links or emoji"
+                        "--sample needs themes, glyphs, ui, editor, dock, blocks, readme, search, palette, maximized, marks, links or emoji"
                             .into(),
                     );
                 }
@@ -800,7 +859,7 @@ pub fn screenshot(args: &[String]) -> Result<bool, String> {
 
     let mut t = Launched::spawn(&exe, &[("APPDATA", &dir)])?;
     // The title can come before the first frame's log line.
-    if t.wait_line(shot.ready, Duration::from_secs(10))?.is_none() {
+    if t.wait_line(shot.ready, Duration::from_secs(20))?.is_none() {
         return Err("the sample did not set its title".into());
     }
     // The window shows with its first frame, which may come after the title.
