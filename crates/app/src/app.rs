@@ -26,6 +26,7 @@ use crate::mouse::{self, Action, Button};
 use crate::notices::{self, Mark};
 use crate::palette::{self, Palette, PaletteAction};
 use crate::panes::{self, Dir, Metrics, NodeIdx};
+use crate::quick::{QuickSelect, Typed};
 use crate::scrollbar::{self, ScrollInfo};
 use crate::search::{self, SearchBar};
 use crate::session::Session;
@@ -129,6 +130,9 @@ enum BenchOp {
     SearchClose,
     Palette,
     PaletteClose,
+    QuickSelect,
+    QuickKey,
+    QuickClose,
     Hover,
     Ping,
     Key,
@@ -176,6 +180,9 @@ impl BenchOp {
             "search-close" => Self::SearchClose,
             "palette" => Self::Palette,
             "palette-close" => Self::PaletteClose,
+            "quick-select" => Self::QuickSelect,
+            "quick-key" => Self::QuickKey,
+            "quick-close" => Self::QuickClose,
             "hover" => Self::Hover,
             "ping" => Self::Ping,
             "key" => Self::Key,
@@ -219,6 +226,9 @@ impl BenchOp {
             Self::SearchClose => "search-close",
             Self::Palette => "palette",
             Self::PaletteClose => "palette-close",
+            Self::QuickSelect => "quick-select",
+            Self::QuickKey => "quick-key",
+            Self::QuickClose => "quick-close",
             Self::Hover => "hover",
             Self::Ping => "ping",
             Self::Key => "key",
@@ -373,8 +383,11 @@ struct WindowState {
     closing: bool,
     /// The command palette, while it is open.
     palette: Option<Box<Palette>>,
-    /// The palette took a press of this button: its release goes nowhere.
+    /// The palette or quick select took a press of this button: its release
+    /// goes nowhere.
     palette_press: Option<MouseButton>,
+    /// Quick select in the active tab's focused pane, from its key on.
+    quick: Option<Box<QuickSelect>>,
     /// A tab's name being edited in place.
     rename: Option<Box<Rename>>,
     /// The tab under the pointer and when its tooltip shows.
@@ -419,13 +432,34 @@ impl WindowState {
     }
 
     /// Pane `p` of tab `t` is drawn: it has a place in the active tab of a
-    /// visible window.
+    /// visible window, and does not stand still under quick select.
     fn drawn(&self, t: usize, p: usize) -> bool {
+        self.in_view(t, p) && !self.stands_still(self.tabs[t].panes[p].id)
+    }
+
+    /// Pane `p` of tab `t` is on screen, whether its frames follow its
+    /// terminal or not.
+    fn in_view(&self, t: usize, p: usize) -> bool {
         self.visible() && t == self.active && self.tabs[t].is_shown(self.tabs[t].panes[p].id)
     }
 
+    /// Pane `id` keeps the frame quick select labelled.
+    fn stands_still(&self, id: PaneId) -> bool {
+        self.quick.as_ref().is_some_and(|q| q.is_open() && q.pane == id)
+    }
+
+    /// Closes quick select, if it is open or asked for: its pane follows its
+    /// terminal again.
+    fn close_quick(&mut self) {
+        let Some(q) = self.quick.take() else { return };
+        if let Some((t, p)) = self.find(q.pane) {
+            self.tabs[t].panes[p].session.term.lock().mark_all_dirty();
+        }
+        self.redraw();
+    }
+
     /// Pane `p` of tab `t` gave the notice `new`, or was looked at: its mark
-    /// is kept while it is out of view (`drawn`, in a window with the focus),
+    /// is kept while it is out of view (`in_view`, in a window with the focus),
     /// and the taskbar button flashes if the window does not have it. Returns
     /// whether the mark changed.
     fn notice(&mut self, t: usize, p: usize, new: Option<Mark>, bench: bool) -> bool {
@@ -433,7 +467,7 @@ impl WindowState {
             self.flashing = true;
             notices::flash(self.hwnd);
         }
-        let in_view = self.focused && self.drawn(t, p);
+        let in_view = self.focused && self.in_view(t, p);
         let pane = &mut self.tabs[t].panes[p];
         let changed = notices::settle(&mut pane.mark, new, in_view);
         if bench && changed {
@@ -518,6 +552,9 @@ impl WindowState {
     fn lay_out_tab(&mut self, t: usize, cfg: &Config, bench: bool) -> bool {
         let (area, m) = (self.tab_area(), self.metrics(cfg));
         let changed = self.tabs[t].lay_out(area, &m, self.text_size.is_none());
+        if changed && t == self.active {
+            self.close_quick();
+        }
         if bench && changed {
             log_panes(t, &self.tabs[t], &m);
         }
@@ -595,7 +632,10 @@ impl WindowState {
         l
     }
 
-    fn mark_drawn_dirty(&self) {
+    /// The active tab's panes are drawn whole at the next frame, which ends
+    /// quick select.
+    fn mark_drawn_dirty(&mut self) {
+        self.close_quick();
         for p in self.tabs[self.active].shown() {
             p.session.term.lock().mark_all_dirty();
         }
@@ -1103,6 +1143,9 @@ pub struct App {
     /// to the shell (in win32-input-mode it would reach the tab or window
     /// the key switched to).
     swallow: Option<PhysicalKey>,
+    /// The key that chose in quick select or closed it, until its release: its
+    /// repeats go nowhere either.
+    quick_held: Option<PhysicalKey>,
     double_click: Duration,
     /// Windows to open at the next `about_to_wait`, which has the event
     /// loop: `true` for `bench:window-new`.
@@ -1492,6 +1535,7 @@ impl App {
             closing: false,
             palette: None,
             palette_press: None,
+            quick: None,
             rename: None,
             tip: None,
             normal_size: open_size,
@@ -1646,10 +1690,10 @@ impl App {
         let link_at = link_target(win);
         let mut link_pane = None;
         for p in 0..win.tabs[t].panes.len() {
-            let tab = &mut win.tabs[t];
-            if !tab.is_shown(tab.panes[p].id) {
+            if !win.tabs[t].is_shown(win.tabs[t].panes[p].id) || win.stands_still(win.tabs[t].panes[p].id) {
                 continue;
             }
+            let tab = &mut win.tabs[t];
             let focused = tab.focus == tab.panes[p].id;
             let pane = &mut tab.panes[p];
             pane.session.wakeup_pending.store(false, Ordering::Release);
@@ -1727,6 +1771,23 @@ impl App {
                 {
                     link_pane = Some(pane.id);
                 }
+                if let Some(q) = win.quick.as_deref_mut().filter(|q| q.pane == pane.id) {
+                    let since = self.bench.then(Instant::now);
+                    let open = q.freeze(&mut term, &mut pane.frame, &pane.dock, pane.sticky, self.theme);
+                    if let Some(since) = since {
+                        eprintln!(
+                            "bench op=quick-select pane={} labels={} heap={} scan_us={} open_us={}",
+                            pane.id.0,
+                            q.len(),
+                            q.heap_bytes(),
+                            since.elapsed().as_micros(),
+                            q.since.elapsed().as_micros()
+                        );
+                    }
+                    if !open {
+                        win.quick = None;
+                    }
+                }
                 term.clear_damage();
                 if focused && let Some(k) = win.bench_key.as_mut() {
                     k.drawn = term.cursor();
@@ -1734,6 +1795,10 @@ impl App {
                 Outbox::take(&mut term, self.bench, pane.session.title_at.as_deref())
             };
             outbox.apply(win, t, p, &self.cfg.notices, self.bench);
+        }
+        // Quick select's letters are keys, not text to compose.
+        if win.quick.is_some() {
+            ime_caret = None;
         }
         // The IME composes only into the editor; the window it opens
         // follows the caret.
@@ -1821,7 +1886,12 @@ impl App {
         }
         // The hovered link's underline, under the dims.
         if let Some(p) = win.link.pane.and_then(|id| tab.get(id)) {
-            links::underline(&mut win.scene, &win.link.hit, &p.frame, win.cell, theme.accent.0);
+            links::underline(&mut win.scene, &win.link.hit.spans, &p.frame, win.cell, theme.accent.0);
+        }
+        if let Some(q) = win.quick.as_deref()
+            && let Some(p) = tab.get(q.pane)
+        {
+            q.underline(&mut win.scene, p, win.cell, theme);
         }
         // The splits: dividers (the dragged one in the accent) and a dim
         // over every pane but the focused one; with the palette open, over
@@ -1949,7 +2019,7 @@ impl App {
         match recreated {
             Ok(gpu) => {
                 self.gpu = Some(gpu);
-                for win in &self.windows {
+                for win in &mut self.windows {
                     win.mark_drawn_dirty();
                     win.redraw();
                 }
@@ -2067,6 +2137,7 @@ impl App {
         if win.visibility == Visibility::Minimized {
             return;
         }
+        win.close_quick();
         win.visibility = Visibility::Minimized;
         win.probe_at = None;
         // A wakeup whose redraw will not happen left the flag set: the
@@ -2323,7 +2394,7 @@ impl App {
         if self.bench {
             eprintln!("bench op=theme name={}", theme.name);
         }
-        for win in &self.windows {
+        for win in &mut self.windows {
             win.window.set_theme(Some(winit_theme(theme)));
             set_border(&win.window, theme);
             win.mark_drawn_dirty();
@@ -2446,10 +2517,11 @@ impl App {
     fn focus_pane(&mut self, w: usize, id: PaneId) {
         let win = &mut self.windows[w];
         let Some((t, _)) = win.find(id) else { return };
-        let tab = &mut win.tabs[t];
-        if tab.focus == id {
+        if win.tabs[t].focus == id {
             return;
         }
+        win.close_quick();
+        let tab = &mut win.tabs[t];
         let old = std::mem::replace(&mut tab.focus, id);
         if t == win.active {
             let tab = &win.tabs[t];
@@ -2524,6 +2596,9 @@ impl App {
         if win.tabs[t].panes.len() == 1 {
             self.remove_tab(w, t);
             return;
+        }
+        if t == win.active {
+            win.close_quick();
         }
         win.bench_opened.retain(|&o| o != Opened::Pane(id));
         let (area, metrics) = (win.tab_area(), win.metrics(&self.cfg));
@@ -2686,6 +2761,7 @@ impl App {
             KeyAction::Search => {
                 self.open_search(w);
             }
+            KeyAction::QuickSelect => self.open_quick(w),
             KeyAction::Palette => {
                 if self.windows[w].palette.is_some() {
                     self.close_palette(w);
@@ -2740,16 +2816,23 @@ impl App {
     /// while it is open, else into the editor or to the shell (`paste`).
     fn paste_key(&mut self, w: usize) {
         let hwnd = self.windows[w].hwnd;
-        let win = &mut self.windows[w];
-        let pane = win.tabs[win.active].focused_mut();
-        if let Some(bar) = pane.search.as_deref_mut() {
+        if self.windows[w].pane().search.is_some() {
             if let Some(text) = clipboard::get_text(hwnd) {
-                bar.editor.insert(&search::one_line(&text));
+                self.paste_search(w, &text);
             }
-            self.refresh_search(w);
             return;
         }
         self.paste(w);
+    }
+
+    /// Pastes `text` into the focused pane's search bar, in one line; `false`
+    /// if it is not open.
+    fn paste_search(&mut self, w: usize, text: &str) -> bool {
+        let win = &mut self.windows[w];
+        let Some(bar) = win.tabs[win.active].focused_mut().search.as_deref_mut() else { return false };
+        bar.editor.insert(&search::one_line(text));
+        self.refresh_search(w);
+        true
     }
 
     /// The theme the app shows: the palette's for this run, else the
@@ -2762,6 +2845,7 @@ impl App {
     /// the shells there are now.
     fn open_palette(&mut self, w: usize) {
         let win = &mut self.windows[w];
+        win.close_quick();
         if win.palette.is_none() {
             let p = Palette::new(shells::list(&self.cfg));
             palette::reserve(&mut win.scene, &p);
@@ -2901,9 +2985,10 @@ impl App {
         true
     }
 
-    /// A button in window `w` while its palette is open: a left press on a
-    /// row runs it, a press outside the panel closes it, and the press and
-    /// its release go nowhere else. `false` without a palette.
+    /// A button in window `w` while its palette or quick select is open: a
+    /// left press on a row of the palette runs it, any other press outside its
+    /// panel closes what is open, and the press and its release go nowhere
+    /// else. `false` without either.
     fn palette_button(&mut self, w: usize, state: ElementState, button: MouseButton) -> bool {
         let win = &mut self.windows[w];
         if state == ElementState::Released {
@@ -2912,6 +2997,12 @@ impl App {
                 return true;
             }
             return false;
+        }
+        // A press anywhere closes quick select, and does nothing else.
+        if win.quick.is_some() {
+            win.palette_press = Some(button);
+            win.close_quick();
+            return true;
         }
         let Some(p) = win.palette.as_deref_mut() else { return false };
         let (x, y) = (win.mouse.pos.x as f32, win.mouse.pos.y as f32);
@@ -2925,6 +3016,77 @@ impl App {
             self.run_palette(w);
         }
         true
+    }
+
+    /// Ctrl+Shift+Space in window `w`: the next frame puts the labels on its
+    /// focused pane, or drops it with nothing to label.
+    fn open_quick(&mut self, w: usize) {
+        let win = &mut self.windows[w];
+        if win.quick.is_none() {
+            win.quick = Some(Box::new(QuickSelect::new(win.pane().id)));
+            win.redraw();
+        }
+    }
+
+    /// A key for window `w`'s quick select, once its labels show: it takes
+    /// every key, and the ones that are not a label close it.
+    fn quick_key(&mut self, w: usize, event: &KeyEvent, mods: Mods) -> bool {
+        let win = &mut self.windows[w];
+        let Some(q) = win.quick.as_deref() else { return false };
+        let key = &event.logical_key;
+        // The repeats are those of the keys that opened it.
+        if event.state != ElementState::Pressed || event.repeat || is_modifier(key) {
+            return q.is_open();
+        }
+        if !q.is_open() {
+            // Typed before there was anything to see: not for the labels.
+            win.quick = None;
+            return false;
+        }
+        let letter = match key {
+            Key::Character(s) if !mods.ctrl && !mods.alt && s.len() == 1 => {
+                Some(s.as_bytes()[0]).filter(u8::is_ascii_alphabetic)
+            }
+            _ => None,
+        };
+        // Held, it must not go on into the shell once this closes.
+        self.quick_held = Some(event.physical_key);
+        match letter {
+            Some(c) => {
+                self.quick_letter(w, c, mods.shift);
+            }
+            None => self.windows[w].close_quick(),
+        }
+        true
+    }
+
+    /// The letter `c` in window `w`'s quick select: at the end of a label,
+    /// its text is copied, and with `paste` goes where Ctrl+V would. Returns
+    /// the bytes copied.
+    fn quick_letter(&mut self, w: usize, c: u8, paste: bool) -> usize {
+        let theme = self.theme;
+        let win = &mut self.windows[w];
+        let Some(q) = win.quick.as_deref_mut().filter(|q| q.is_open()) else { return 0 };
+        let pane = win.tabs[win.active].focused_mut();
+        let text = match q.letter(c, &mut pane.frame, theme) {
+            Typed::Chosen(text) => text,
+            Typed::Started => {
+                win.redraw();
+                return 0;
+            }
+            Typed::Nothing => {
+                win.close_quick();
+                return 0;
+            }
+        };
+        win.close_quick();
+        if let Err(e) = clipboard::set_text(win.hwnd, &text) {
+            eprintln!("copy: {e}");
+        }
+        if paste && !self.paste_search(w, &text) {
+            self.paste_text(w, &text);
+        }
+        text.len()
     }
 
     /// Ctrl+Shift+F in window `w`: opens the focused pane's search bar
@@ -3527,6 +3689,28 @@ impl App {
                 eprintln!("bench op=palette-close window={} open={}", win.num, u8::from(win.palette.is_some()));
                 return;
             }
+            // Quick select in the focused pane, acked by the frame that opens
+            // it; nothing if it is open.
+            BenchOp::QuickSelect => {
+                self.open_quick(w);
+                return;
+            }
+            // `<letter> [paste]`: that letter in it, acked with the bytes
+            // copied.
+            BenchOp::QuickKey => {
+                let mut args = args.split_whitespace();
+                let c = args.next().map_or(b' ', |a| a.as_bytes()[0]);
+                let bytes = self.quick_letter(w, c, args.next().is_some());
+                let open = self.windows[w].quick.is_some();
+                eprintln!("bench op=quick-key bytes={bytes} open={}", u8::from(open));
+                return;
+            }
+            // Esc in it.
+            BenchOp::QuickClose => {
+                self.windows[w].close_quick();
+                eprintln!("bench op=quick-close window={}", self.windows[w].num);
+                return;
+            }
             BenchOp::WindowNew => {
                 self.open_requests.push((true, None));
                 return;
@@ -3846,6 +4030,7 @@ impl App {
         if self.windows[w].palette.is_some() {
             return;
         }
+        self.windows[w].close_quick();
         let text = shell::dropped_path(path, self.windows[w].pane().session.kind);
         self.paste_text(w, &text);
         self.windows[w].window.focus_window();
@@ -4020,6 +4205,16 @@ impl App {
         let key = &event.logical_key;
         let pressed = event.state == ElementState::Pressed;
         let mods = Mods::from(self.windows[w].modifiers);
+        // The key that ended quick select, still held.
+        if self.quick_held == Some(event.physical_key) {
+            if event.repeat {
+                return;
+            }
+            self.quick_held = None;
+            if !pressed {
+                return;
+            }
+        }
         // The app's own keys, before any encoding (win32-input-mode too).
         if !pressed && self.swallow == Some(event.physical_key) {
             self.swallow = None;
@@ -4031,6 +4226,10 @@ impl App {
         }
         // The palette, while it is open, takes every key.
         if self.palette_key(w, event, mods) {
+            return;
+        }
+        // Quick select too.
+        if self.quick_key(w, event, mods) {
             return;
         }
         let dragging = self.windows[w].mouse.tab_drag.is_some_and(|d| d.active);
@@ -4794,6 +4993,7 @@ impl App {
             }
             return;
         }
+        win.close_quick();
         // Over the bar the wheel scrolls the strip (nothing when it fits).
         // Its gaps and drag area are non-client, so the last client position
         // may be stale: ask where the cursor is.
@@ -5104,6 +5304,7 @@ pub fn run(start: Instant, cwd: Option<std::path::PathBuf>) -> Result<(), String
         key_buf: Vec::with_capacity(32),
         last_key,
         swallow: None,
+        quick_held: None,
         double_click: Duration::from_millis(unsafe { GetDoubleClickTime() } as u64),
         open_requests: Vec::new(),
         first_dir: cwd.map(StartDir::Chosen),

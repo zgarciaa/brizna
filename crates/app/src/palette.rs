@@ -71,6 +71,7 @@ pub const ITEMS: &[Item] = &[
     key("Maximize or restore pane", Action::ToggleMaximizePane),
     key("New window", Action::NewWindow),
     key("Search the scrollback", Action::Search),
+    key("Quick select a link, path or hash", Action::QuickSelect),
     cmd("Copy last command", PaletteAction::CopyLastCommand),
     cmd("Copy last output", PaletteAction::CopyLastOutput),
     key("Copy selection", Action::Copy),

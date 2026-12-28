@@ -149,6 +149,9 @@ pub struct Theme {
     pub search_match: Rgba,
     /// Translucent, over the cells of the current match.
     pub search_current: Rgba,
+    /// Quick select's labels and the underline of what they copy.
+    pub label: Rgba,
+    pub label_text: Rgba,
 }
 
 impl Theme {
@@ -220,6 +223,8 @@ pub const DARK: Theme = Theme {
     error: Rgba::hex(0xef6b73),
     search_match: Rgba::hex(0xe5c76b).with_alpha(0x38),
     search_current: Rgba::hex(0xf0a050).with_alpha(0x70),
+    label: Rgba::hex(0xc792ea),
+    label_text: DARK_BG,
 };
 
 const LIGHT_BG: Rgba = Rgba::hex(0xf7f8fa);
@@ -274,6 +279,8 @@ pub const LIGHT: Theme = Theme {
     error: Rgba::hex(0xc4313b),
     search_match: Rgba::hex(0xf2c94c).with_alpha(0x80),
     search_current: Rgba::hex(0xf08c28).with_alpha(0xa0),
+    label: Rgba::hex(0x8e44ad),
+    label_text: LIGHT_BG,
 };
 
 #[cfg(test)]
@@ -414,6 +421,17 @@ mod tests {
                 at_least(t, &format!("foreground on search_current over {name}"), t.foreground, c, 4.5);
                 at_least(t, &format!("search_match against {name}"), m, under, 1.2);
                 at_least(t, &format!("search_current against search_match over {name}"), c, m, 1.2);
+            }
+        }
+    }
+
+    #[test]
+    fn label_contrast() {
+        for t in [&DARK, &LIGHT] {
+            at_least(t, "label_text on label", t.label_text, t.label, 4.5);
+            // The label and its underline are graphics over output.
+            for (under, name) in [(t.background, "background"), (t.block, "block"), (t.block_header, "block_header")] {
+                at_least(t, &format!("label on {name}"), t.label, under, 3.0);
             }
         }
     }
