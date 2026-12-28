@@ -23,6 +23,7 @@ mod mouse;
 mod notices;
 mod palette;
 mod panes;
+mod quick;
 mod scrollbar;
 mod search;
 mod session;

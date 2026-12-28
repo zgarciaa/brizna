@@ -7,7 +7,7 @@
 
 use crate::tabs::PaneId;
 use brizna_render::{CellMetrics, Frame, Prim, Rect, Scene};
-use brizna_term::LinkHit;
+use brizna_term::{LinkHit, LinkSpan};
 
 /// The link the pointer is over, in one window.
 #[derive(Default)]
@@ -31,14 +31,20 @@ impl Hover {
     }
 }
 
-/// Pushes the underline of `hit`'s cells in `frame` (its pane) into
+/// Pushes the underline of the cells `spans` in `frame` (its pane) into
 /// `scene`: at the font's underline position, at least 1 px thick.
-pub fn underline(scene: &mut Scene, hit: &LinkHit, frame: &Frame, cell: CellMetrics, color: u32) {
+pub fn underline<'a>(
+    scene: &mut Scene,
+    spans: impl IntoIterator<Item = &'a LinkSpan>,
+    frame: &Frame,
+    cell: CellMetrics,
+    color: u32,
+) {
     let (cw, ch) = (cell.width as f32, cell.height as f32);
     let x0 = frame.rect.x + frame.padding[0];
     let y0 = frame.rect.y + frame.padding[1];
     let h = cell.underline_thickness.max(1) as f32;
-    for s in &hit.spans {
+    for s in spans {
         let cols = s.cols.start.min(frame.cols)..s.cols.end.min(frame.cols);
         if s.row >= frame.rows || cols.is_empty() {
             continue;

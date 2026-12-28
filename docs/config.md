@@ -227,6 +227,7 @@ before the defaults. `"none"` removes a chord.
 | `prev_prompt` | `ctrl+shift+up` | Scrolls to the previous prompt. |
 | `next_prompt` | `ctrl+shift+down` | Scrolls to the next prompt. |
 | `search` | `ctrl+shift+f` | Opens the scrollback search. |
+| `quick_select` | `ctrl+shift+space` | Puts a letter on every link, path and hash in the pane. The letter copies the text, and with Shift it also pastes it. Any other key closes it. |
 | `palette` | `ctrl+shift+p` | Opens the command palette. |
 | `copy` | `ctrl+shift+c`, `ctrl+c` | Copies the selection. With nothing selected, a chord without Shift goes on to the shell, so Ctrl+C still interrupts. |
 | `paste` | `ctrl+v`, `ctrl+shift+v` | Pastes the clipboard. |

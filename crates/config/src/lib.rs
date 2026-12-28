@@ -448,6 +448,7 @@ bell = true
 # "ctrl+shift+up" = "prev_prompt"
 # "ctrl+shift+down" = "next_prompt"
 # "ctrl+shift+f" = "search"
+# "ctrl+shift+space" = "quick_select"
 # "ctrl+shift+p" = "palette"
 # "ctrl+shift+c" = "copy"
 # "ctrl+c" = "copy"

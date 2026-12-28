@@ -92,6 +92,12 @@ impl Dock {
     pub fn top(&self) -> Option<usize> {
         self.shown.map(|s| s.top)
     }
+
+    /// The last frame hid grid row `row`: under the dock, or a row of the
+    /// live prompt.
+    pub fn hides(&self, row: usize) -> bool {
+        self.shown.is_some_and(|s| row >= s.top || s.hidden.is_some_and(|(a, b)| (a..b).contains(&row)))
+    }
 }
 
 /// The prompt the editor edits at, if it is active: the shell is at a

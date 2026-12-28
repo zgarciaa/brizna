@@ -21,6 +21,9 @@ version can change the config or a default.
   it, or a program asks for attention, while you are not looking; the taskbar
   button flashes if the window does not have the focus. `[notices]` in the
   config changes or turns them off.
+- Quick select (Ctrl+Shift+Space, or the palette): a letter on every link, path
+  and hash in the pane. Typing it copies the text, and with Shift it also pastes
+  it at the prompt.
 
 ### Changed
 

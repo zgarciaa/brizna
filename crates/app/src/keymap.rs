@@ -53,6 +53,8 @@ pub enum Action {
     /// Ctrl+Shift+F: the scrollback search bar (not on the alternate
     /// screen: there the key goes to the app).
     Search,
+    /// Ctrl+Shift+Space: a label on every link, path and hash of the pane.
+    QuickSelect,
     /// Ctrl+Shift+P: the command palette (closes it when open).
     Palette,
     /// Ctrl+Shift+C, and Ctrl+C: the selection (the search bar's query,
@@ -66,7 +68,7 @@ pub enum Action {
 
 /// The config's name of each action but `CancelDrag` (`none` removes a
 /// chord).
-const NAMES: [(&str, Action); 30] = [
+const NAMES: [(&str, Action); 31] = [
     ("new_tab", Action::NewTab),
     ("close_pane", Action::ClosePane),
     ("next_tab", Action::NextTab),
@@ -94,6 +96,7 @@ const NAMES: [(&str, Action); 30] = [
     ("prev_prompt", Action::PrevPrompt),
     ("next_prompt", Action::NextPrompt),
     ("search", Action::Search),
+    ("quick_select", Action::QuickSelect),
     ("palette", Action::Palette),
     ("copy", Action::Copy),
     ("paste", Action::Paste),
@@ -102,7 +105,7 @@ const NAMES: [(&str, Action); 30] = [
 /// The default bindings, in the order their labels are taken (an action's
 /// first chord is the one the palette shows). `DEFAULT_TOML`'s commented
 /// `[keys]` lists the same (a test checks).
-const DEFAULTS: [(&str, Action); 32] = [
+const DEFAULTS: [(&str, Action); 33] = [
     ("ctrl+shift+t", Action::NewTab),
     ("ctrl+shift+w", Action::ClosePane),
     ("ctrl+tab", Action::NextTab),
@@ -130,6 +133,7 @@ const DEFAULTS: [(&str, Action); 32] = [
     ("ctrl+shift+up", Action::PrevPrompt),
     ("ctrl+shift+down", Action::NextPrompt),
     ("ctrl+shift+f", Action::Search),
+    ("ctrl+shift+space", Action::QuickSelect),
     ("ctrl+shift+p", Action::Palette),
     ("ctrl+shift+c", Action::Copy),
     ("ctrl+c", Action::Copy),
@@ -407,7 +411,7 @@ impl Keymap {
 /// table). A new variant fails to compile in `_every_variant` until it is
 /// added here.
 #[cfg(test)]
-pub const ALL: [Action; 31] = [
+pub const ALL: [Action; 32] = [
     Action::NewTab,
     Action::ClosePane,
     Action::NextTab,
@@ -436,6 +440,7 @@ pub const ALL: [Action; 31] = [
     Action::PrevPrompt,
     Action::NextPrompt,
     Action::Search,
+    Action::QuickSelect,
     Action::Palette,
     Action::Copy,
     Action::Paste,
@@ -462,6 +467,7 @@ fn _every_variant(a: Action) {
         | Action::PrevPrompt
         | Action::NextPrompt
         | Action::Search
+        | Action::QuickSelect
         | Action::Palette
         | Action::Copy
         | Action::Paste => {}
