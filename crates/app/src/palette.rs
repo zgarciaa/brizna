@@ -2,25 +2,29 @@
 //! top with a query over the actions brizna has, filtered by a fuzzy match
 //! as you type, each with its keys from the keymap.
 //!
-//! The items are a static table; the scorer is a subsequence match over
+//! The items are a static table and, after its first one ("New tab"), one
+//! for each shell the open palette got (`shells.rs`). The scorer is a
+//! subsequence match over
 //! the folded label (the scrollback search's folding), scored by runs of
 //! consecutive chars, matches at word starts and at the label's start, and
-//! shorter labels. The table has a few dozen items, so every keystroke
+//! shorter labels. There are a few dozen items, so every keystroke
 //! rescores all of them, in microseconds.
 //!
 //! The palette's state is created on open and dropped on close. A frame
 //! draws into the window's reused `Scene` and allocates nothing; a
-//! keystroke reuses the match list, reserved for the whole table.
+//! keystroke reuses the match list, reserved for every item.
 
 use crate::editor::Editor;
 use crate::keymap::{Action, Keymap};
 use crate::panes::Toward;
 use crate::search::{self, Field};
+use crate::shells::Shell;
 use brizna_config::ThemeChoice;
 use brizna_render::{Prim, Rect, Scene, UiMetrics};
 use brizna_term::search::fold;
 use brizna_theme::Theme;
 use std::cmp::Reverse;
+use std::rc::Rc;
 
 /// What an item does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +43,8 @@ pub enum PaletteAction {
     /// when missing.
     OpenConfig,
     OpenConfigFolder,
+    /// A tab with this shell of the open palette (`Palette::shell`).
+    Shell(u16),
 }
 
 pub struct Item {
@@ -98,6 +104,14 @@ pub const ITEMS: &[Item] = &[
     cmd("Open the config folder", PaletteAction::OpenConfigFolder),
 ];
 
+/// Where the shells go in the list: after `ITEMS[0]`, "New tab".
+const SHELLS_AT: usize = 1;
+
+/// A shell's label: a name too long for the scorer is cut.
+fn shell_label(name: &str) -> String {
+    "New tab: ".chars().chain(name.chars().filter(|c| !c.is_control())).take(MAX_CHARS).collect()
+}
+
 /// The keys an item shows at its right, from the effective keymap.
 pub fn keys(a: PaletteAction, keymap: &Keymap) -> Option<&str> {
     match a {
@@ -109,7 +123,8 @@ pub fn keys(a: PaletteAction, keymap: &Keymap) -> Option<&str> {
 // The scorer.
 
 /// Labels and queries longer than this (in chars) never match: the labels
-/// are all shorter (a test checks), and the score table stays on the stack.
+/// are all within it (a test checks the table's, `shell_label` cuts the
+/// shells'), and the score table stays on the stack.
 const MAX_CHARS: usize = 64;
 /// Each matched char.
 const MATCH: i32 = 16;
@@ -228,7 +243,9 @@ pub struct Palette {
     query_len: usize,
     /// The query's revision the matches are for.
     filtered: Option<u64>,
-    /// `(item index, score)`, best first; reserved for the whole table.
+    /// The shells it offers, with their labels.
+    shells: Vec<(String, Rc<Shell>)>,
+    /// `(item index, score)`, best first; reserved for every item (`item`).
     matches: Vec<(u16, i16)>,
     /// The selected match.
     selected: usize,
@@ -245,14 +262,16 @@ pub struct Palette {
 }
 
 impl Palette {
-    /// An empty query listing every item.
-    pub fn new() -> Box<Self> {
+    /// An empty query listing every item, `shells` among them.
+    pub fn new(shells: Vec<Rc<Shell>>) -> Box<Self> {
+        let shells: Vec<_> = shells.into_iter().map(|s| (shell_label(&s.name), s)).collect();
         let mut p = Box::new(Self {
             editor: Editor::default(),
             query: ['\0'; MAX_CHARS],
             query_len: 0,
             filtered: None,
-            matches: Vec::with_capacity(ITEMS.len()),
+            matches: Vec::with_capacity(ITEMS.len() + shells.len()),
+            shells,
             selected: 0,
             top: 0,
             scroll: 0,
@@ -263,6 +282,22 @@ impl Palette {
         });
         p.refilter();
         p
+    }
+
+    /// The label and the action of item `i`: the table's, with the shells
+    /// at `SHELLS_AT`.
+    fn item(&self, i: usize) -> (&str, PaletteAction) {
+        let n = self.shells.len();
+        match i.checked_sub(SHELLS_AT) {
+            Some(s) if s < n => (&self.shells[s].0, PaletteAction::Shell(s as u16)),
+            Some(s) => (ITEMS[SHELLS_AT + s - n].label, ITEMS[SHELLS_AT + s - n].action),
+            None => (ITEMS[i].label, ITEMS[i].action),
+        }
+    }
+
+    /// The shell a `PaletteAction::Shell` names.
+    pub fn shell(&self, i: u16) -> Option<&Rc<Shell>> {
+        self.shells.get(i as usize).map(|(_, s)| s)
     }
 
     /// Scores every item again if the query changed since the last time;
@@ -283,24 +318,26 @@ impl Palette {
             self.query[self.query_len] = fold(c);
             self.query_len += 1;
         }
-        self.matches.clear();
+        let mut matches = std::mem::take(&mut self.matches);
+        matches.clear();
         if !too_long {
             let q = &self.query[..self.query_len];
-            for (i, item) in ITEMS.iter().enumerate() {
-                if let Some(s) = score(q, item.label, None) {
-                    self.matches.push((i as u16, s.clamp(i16::MIN as i32, i16::MAX as i32) as i16));
+            for i in 0..ITEMS.len() + self.shells.len() {
+                if let Some(s) = score(q, self.item(i).0, None) {
+                    matches.push((i as u16, s.clamp(i16::MIN as i32, i16::MAX as i32) as i16));
                 }
             }
         }
-        self.matches.sort_unstable_by_key(|&(i, s)| (Reverse(s), i));
+        matches.sort_unstable_by_key(|&(i, s)| (Reverse(s), i));
+        self.matches = matches;
         self.selected = 0;
         self.top = 0;
     }
 
     /// The matching items' labels, best first.
     #[cfg(test)]
-    fn labels(&self) -> Vec<&'static str> {
-        self.matches.iter().map(|&(i, _)| ITEMS[i as usize].label).collect()
+    fn labels(&self) -> Vec<String> {
+        self.matches.iter().map(|&(i, _)| self.item(i as usize).0.to_string()).collect()
     }
 
     pub fn len(&self) -> usize {
@@ -309,12 +346,19 @@ impl Palette {
 
     /// The heap bytes the palette holds besides itself (`bench:palette`).
     pub fn heap_bytes(&self) -> usize {
-        self.matches.capacity() * size_of::<(u16, i16)>() + self.editor.text().len()
+        let shell = |(label, s): &(String, Rc<Shell>)| {
+            let args = s.args.iter().map(|a| size_of::<String>() + a.capacity()).sum::<usize>();
+            label.capacity() + size_of::<Shell>() + s.name.capacity() + s.program.capacity() + args
+        };
+        self.matches.capacity() * size_of::<(u16, i16)>()
+            + self.editor.text().len()
+            + self.shells.capacity() * size_of::<(String, Rc<Shell>)>()
+            + self.shells.iter().map(shell).sum::<usize>()
     }
 
     /// The selected item's action.
     pub fn chosen(&self) -> Option<PaletteAction> {
-        self.matches.get(self.selected).map(|&(i, _)| ITEMS[i as usize].action)
+        self.matches.get(self.selected).map(|&(i, _)| self.item(i as usize).1)
     }
 
     /// Up / Down (`by` ±1) wrap around the ends; PageUp / PageDown (a page,
@@ -369,13 +413,14 @@ impl Palette {
 /// splits a label into at most this many (matched or not).
 const RESERVED_RUNS: usize = 8;
 
-/// Grows the window's scene, on open, by what a palette frame adds to
+/// Grows the window's scene, on open, by what a frame of `p` adds to
 /// the last frame's, so no frame grows it while filtering: the panel and
 /// its query, and per row the selection, its stripe, the keys and
 /// `RESERVED_RUNS` runs of a label.
-pub fn reserve(scene: &mut Scene) {
+pub fn reserve(scene: &mut Scene, p: &Palette) {
     scene.over.reserve(8 + MAX_ROWS * (3 + RESERVED_RUNS) + 2);
-    let longest = ITEMS.iter().map(|i| i.label.len()).max().unwrap_or(0);
+    let shells = p.shells.iter().map(|(label, _)| label.len());
+    let longest = ITEMS.iter().map(|i| i.label.len()).chain(shells).max().unwrap_or(0);
     scene.text.reserve(MAX_CHARS * 4 + MAX_ROWS * (longest + KEYS_LEN));
 }
 
@@ -464,7 +509,7 @@ pub fn build(
     for r in 0..shown {
         let i = p.top + r;
         let Some(&(idx, _)) = p.matches.get(i) else { break };
-        let item = &ITEMS[idx as usize];
+        let (label, action) = p.item(idx as usize);
         let ry = p.list.y + r as f32 * row_h;
         let ty = ry + text_dy;
         if i == p.selected {
@@ -484,7 +529,7 @@ pub fn build(
         }
         // The keys at the right, the label up to them.
         let mut limit = x + w - inset;
-        if let Some(k) = keys(item.action, keymap) {
+        if let Some(k) = keys(action, keymap) {
             let kw = search::width(k) as f32 * adv;
             let kx = (x + w - inset - kw).max(qx);
             let t = scene.text(k, kx, ty, kw, theme.tab_text_inactive.0, false);
@@ -493,8 +538,7 @@ pub fn build(
         }
         // The label in runs: the matched chars in the accent.
         let mut mask = 0u64;
-        score(query, item.label, Some(&mut mask));
-        let label = item.label;
+        score(query, label, Some(&mut mask));
         let (mut start, mut col, mut run_col) = (0, 0usize, 0usize);
         let mut run_on = mask & 1 != 0;
         let mut chars = label.char_indices().enumerate().peekable();
@@ -584,8 +628,16 @@ mod tests {
         (0..64).filter(|i| (mask >> i) & 1 != 0).collect()
     }
 
-    fn filtered(query: &str) -> Vec<&'static str> {
-        let mut p = Palette::new();
+    fn filtered(query: &str) -> Vec<String> {
+        filtered_with(&[], query)
+    }
+
+    fn shells(names: &[&str]) -> Vec<Rc<Shell>> {
+        names.iter().map(|n| Rc::new(Shell { name: n.to_string(), ..Default::default() })).collect()
+    }
+
+    fn filtered_with(names: &[&str], query: &str) -> Vec<String> {
+        let mut p = Palette::new(shells(names));
         p.editor.type_text(query);
         p.refilter();
         p.labels()
@@ -635,10 +687,46 @@ mod tests {
         // Word starts first; ties keep the table's order.
         let tabs = filtered("tab");
         assert_eq!(&tabs[..2], ["New tab", "Next tab"]);
-        assert!(["Previous tab", "Go to tab 1", "Go to last tab", "Rename tab"].iter().all(|t| tabs.contains(t)));
+        let others = ["Previous tab", "Go to tab 1", "Go to last tab", "Rename tab"];
+        assert!(others.iter().all(|t| tabs.iter().any(|l| l == t)));
         assert_eq!(filtered("theme"), ["Theme: dark", "Theme: light", "Theme: system"]);
         assert_eq!(filtered("sd")[0], "Split pane down");
         assert_eq!(filtered("copy out"), ["Copy last output"]);
+    }
+
+    #[test]
+    fn shells_go_after_new_tab() {
+        let names = ["PowerShell", "Command Prompt", "Ubuntu"];
+        let all = filtered_with(&names, "");
+        assert_eq!(all.len(), ITEMS.len() + 3);
+        let first =
+            ["New tab", "New tab: PowerShell", "New tab: Command Prompt", "New tab: Ubuntu", "Split pane right"];
+        assert_eq!(&all[..5], first);
+        assert_eq!(all.last().unwrap(), ITEMS.last().unwrap().label);
+        // One query over both: the table's shorter label first.
+        assert_eq!(&filtered_with(&names, "new tab")[..2], ["New tab", "New tab: Ubuntu"]);
+        assert_eq!(filtered_with(&names, "ubu"), ["New tab: Ubuntu"]);
+        assert_eq!(filtered_with(&names, "theme").len(), 3);
+
+        // The action names the shell, whatever its row is.
+        let mut p = Palette::new(shells(&names));
+        p.editor.type_text("command prompt");
+        p.refilter();
+        let Some(PaletteAction::Shell(i)) = p.chosen() else { panic!("{:?}", p.chosen()) };
+        assert_eq!(p.shell(i).unwrap().name, "Command Prompt");
+        assert!(p.shell(3).is_none());
+        p.editor.reset();
+        p.refilter();
+        p.select(4);
+        assert_eq!(p.chosen(), Some(PaletteAction::Key(Action::SplitRight)));
+    }
+
+    #[test]
+    fn long_shell_names_are_cut() {
+        let name = "ñ".repeat(200);
+        let all = filtered_with(&[&name], "ñññ");
+        assert_eq!((all.len(), all[0].chars().count()), (1, MAX_CHARS));
+        assert_eq!(shell_label("a\tb\n"), "New tab: ab");
     }
 
     #[test]
@@ -674,7 +762,7 @@ mod tests {
 
     #[test]
     fn moves_wrap_and_pages_stop() {
-        let mut p = Palette::new();
+        let mut p = Palette::new(Vec::new());
         p.shown = 12;
         let n = p.len();
         p.move_by(-1, false);
@@ -697,14 +785,15 @@ mod tests {
         let um = UiMetrics { advance: 8, height: 16, baseline: 12 };
         let win = Rect::new(0.0, 0.0, 1400.0, 800.0);
         let mut scene = Scene::default();
-        let mut p = Palette::new();
+        let mut p = Palette::new(shells(&["Ubuntu", &"a long name ".repeat(9)]));
         let km = Keymap::default();
         let caps = p.matches.capacity();
-        reserve(&mut scene);
+        reserve(&mut scene, &p);
         let before = (scene.over.capacity(), scene.text.capacity());
         // Typed a char at a time, moving through the matches: the first
         // frame included, none grows the scene or the matches.
-        for query in ["", "t", "to", "tog", "togg", "p", "pa", "pan", "pane", "pane d", "c", "co", "cop", "copy l"] {
+        for query in ["", "t", "to", "tog", "togg", "p", "pa", "pan", "pane", "pane d", "c", "co", "cop", "copy l", "n"]
+        {
             p.editor.reset();
             p.editor.type_text(query);
             p.refilter();
@@ -725,7 +814,7 @@ mod tests {
         let um = UiMetrics { advance: 8, height: 16, baseline: 12 };
         let win = Rect::new(0.0, 0.0, 1400.0, 800.0);
         let mut scene = Scene::default();
-        let mut p = Palette::new();
+        let mut p = Palette::new(Vec::new());
         let km = Keymap::default();
         build(&mut scene, &mut p, win, &brizna_theme::DARK, um, 1.0, true, &km);
         assert_eq!(p.shown, MAX_ROWS);

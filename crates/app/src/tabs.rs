@@ -10,9 +10,11 @@ use crate::panes::{self, Divider, Metrics, PaneTree};
 use crate::scrollbar::ScrollInfo;
 use crate::search::SearchBar;
 use crate::session::Session;
+use crate::shells::Shell;
 use crate::suggest::Suggest;
 use brizna_render::{Frame, Rect};
 use brizna_term::MouseMode;
+use std::rc::Rc;
 use std::time::Instant;
 
 /// Identifies a pane in `UserEvent`s for the life of the process; never
@@ -23,6 +25,9 @@ pub struct PaneId(pub u32);
 pub struct Pane {
     pub id: PaneId,
     pub session: Session,
+    /// The shell it was opened with, which its splits get; `None` is the
+    /// config's `[shell]`.
+    pub shell: Option<Rc<Shell>>,
     /// Released (`cells` empty, 0×0) while the pane is not drawn.
     pub frame: Frame,
     /// The grid size the PTY has, also while the frame is released.
@@ -73,11 +78,12 @@ pub struct Pane {
 }
 
 impl Pane {
-    /// A pane for a new session, drawn into `frame` at a grid of
+    /// A pane for a new session of `shell`, drawn into `frame` at a grid of
     /// `cols`×`rows` with the cell of `m`.
     pub fn new(
         id: PaneId,
         session: Session,
+        shell: Option<Rc<Shell>>,
         frame: Frame,
         (cols, rows): (usize, usize),
         m: &Metrics,
@@ -86,6 +92,7 @@ impl Pane {
         Self {
             id,
             session,
+            shell,
             frame,
             cols,
             rows,

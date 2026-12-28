@@ -479,14 +479,10 @@ mod tests {
         ) -> Self {
             use std::io::Read;
             let stem = Path::new(program).file_stem().unwrap().to_string_lossy().into_owned();
-            let mut l = launch(
-                ShellKind::of(&stem),
-                &strings(args),
-                true,
-                start,
-                std::env::var_os("USERPROFILE").map(PathBuf::from),
-            );
-            assert!(l.injected);
+            let kind = ShellKind::of(&stem);
+            let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+            let mut l = launch(kind, &strings(args), true, start, home);
+            assert_eq!(l.injected, kind != ShellKind::Other);
             edit(&mut l.args);
             let conpty = live_conpty();
             let cfg = brizna_pty::PtyConfig {
@@ -851,6 +847,42 @@ mod tests {
         live_chosen("wsl.exe", &["--cd", "~"], |dir| {
             let unix = dropped_path(dir, ShellKind::Wsl);
             unix.trim_matches([' ', '\'']).trim_end_matches('/').to_string()
+        });
+    }
+
+    /// Every shell the palette would offer on this machine reaches its
+    /// prompt: with the integration's marks, or cmd's own.
+    #[test]
+    #[ignore = "starts every shell of the machine"]
+    fn live_found_shells() {
+        let found = crate::shells::list(&brizna_config::Config::default());
+        assert!(found.len() >= 2, "{found:?}");
+        let check = |s: crate::shells::Shell| {
+            println!("{}: {} {:?}", s.name, s.program, s.args);
+            let args: Vec<&str> = s.args.iter().map(String::as_str).collect();
+            let mut live = Live::spawn(&s.program, &args);
+            live.wait = std::time::Duration::from_secs(150);
+            if s.name == "Command Prompt" {
+                let home = std::env::var("USERPROFILE").unwrap();
+                live.until("cmd's prompt", |t| {
+                    (0..t.lines()).any(|r| {
+                        let Some((cells, tables)) = t.screen_line(r as u64) else { return false };
+                        let mut text = String::new();
+                        cells.iter().for_each(|&c| tables.push_text(c, &mut text));
+                        text.trim_end() == format!("{home}>")
+                    })
+                });
+            } else {
+                live.prompt();
+                assert_eq!(live.run("echo ok"), Some(0), "{}", s.name);
+            }
+        };
+        // Together: the slowest profile is waited for once.
+        std::thread::scope(|scope| {
+            for s in found {
+                let (check, s) = (&check, (*s).clone());
+                scope.spawn(move || check(s));
+            }
         });
     }
 
