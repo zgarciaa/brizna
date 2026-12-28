@@ -1,6 +1,6 @@
 # Phase 6, milestone 6 — Quick select
 
-[Phase 6](README.md) · Proposed 2026-12-27 · For 0.3.0
+[Phase 6](README.md) · Implemented 2026-12-27; the checks by hand are pending · For 0.3.0
 
 ## Goal
 
@@ -50,8 +50,9 @@ is what one usually wants. Over 26 matches every label has two letters. The same
 text twice gets the same label. A match under the editor's dock or a pinned header
 gets none.
 
-They are drawn in `over`, as the search's matches are, with colors of their own
-in both themes.
+They are written into the pane's frame, as the search's matches are, so they
+follow the text size; what each one copies is underlined. Both have a color of
+their own in each theme.
 
 ### The pane stands still
 
@@ -86,3 +87,36 @@ close, like the search bar's.
   captures of real output decide, and the rules can be tightened. Paths are the
   ones to watch: `and/or` is one.
 - Known limit: a keyboard without Latin letters cannot type a label.
+
+## Results
+
+Measured 2026-12-27 on the release build, at 125 %.
+
+| Check | Result |
+|---|---|
+| Byte-level tests (`hints.rs`, `term/hints.rs`), labels (`quick.rs`), contrast of the labels | **Pass** |
+| `mem-bench --scenario quick-select`, inbox and bundled ConPTY: 280 labels | **Pass** |
+| From the key to the labels built | 0.8 and 0.9 ms at most in 32 times; longest frame 1.6 ms |
+| Open | +0.16 and +0.34 MB (budget 0.5), of which 51 KiB are the labels and texts |
+| Closed | +0.11 and +0.26 MB after 16 rounds, +0.00 after 16 more |
+| 3 s of output while open | 0 frames, 14 ticks; frames again once closed |
+| `alloc-count` | 0 per frame while open (31 frames); only the ones that open it allocate |
+| Captures (`--sample quick-select`), both themes, and restored from minimized | `git log`, a compiler's error, `rg`, links, a quoted path, a wrap with wide characters |
+| At a pwsh prompt, in a script: Esc, a letter, a letter that pastes | **Pass**: nothing copied, copied, copied and in the editor. Esc and the first letter as keys of the window; the paste through a `bench:` title, so Shift itself is for the round by hand |
+| `mem-bench --scenario tabs`, five times | **Pass** but for the maximized pane: +0.04, +0.07, +0.09, +0.23 and +0.23 MB against 0.2. Milestone 2 had seen up to +0.21; not compared with a build of `main` |
+| By hand, 100 and 150 % | **pending** |
+
+- **The memory does not all come back the first time.** The heap grows by one
+  step of about 0.3 MB in the first 16 rounds, and stays flat through 144. The
+  scenario therefore measures two batches, as `search` does: the first within
+  the budget, the second within 0.2 MB of the first.
+- The first frame took 172 to 230 ms that day, over its 150. 12 launches
+  alternated with the installed 0.2.1 gave medians of 185.5 and 188 ms, so it is
+  the machine and not this milestone. The gate measures it again.
+- What was tightened: a relative path of two parts whose second is one character
+  is not one (`MB/s`, `n/a`, and so `a/b`), nor what has `*` or `?`, nor an
+  HTML closing tag. A hash next to a hyphen is not one, for UUIDs. Between quotes
+  only a rooted path takes spaces: `"failed to read src/main.rs"` gives
+  `src/main.rs`. `and/or` still gets a label.
+- A theme change closes it too, and so does anything that draws the pane whole.
+- A click that closes it does nothing else; the wheel closes it and scrolls.
