@@ -165,6 +165,22 @@ its prompt. It needs the shell integration.
 |---|---|---|---|---|
 | `padding` | integer | `1` | live | Blank rows above and below each command's card: 0 or 1. |
 
+## `[notices]`
+
+A pane you are not looking at (in another tab, covered by a maximized one or in
+a window without the focus) marks its tab when something happens in it: a green
+dot when a long command finishes, a red square when it fails, a blue dot when a
+program asks for attention. Without the focus, the window's taskbar button
+flashes too. Looking at the pane clears its mark.
+
+| Key | Type | Default | Applies | What it does |
+|---|---|---|---|---|
+| `after` | integer | `10` | live | Seconds a command has to run to give a notice when it finishes. `0`: none does. It needs the shell integration, so there is none from the Command Prompt. |
+| `bell` | boolean | `true` | live | A program that rings the bell (BEL) asks for attention. |
+
+Programs can also ask with `OSC 9;<text>` or `OSC 777;notify;<title>;<text>`.
+The text is not shown.
+
 ## `[keys]`
 
 Each entry is `"chord" = "action"`. Changes apply live.
