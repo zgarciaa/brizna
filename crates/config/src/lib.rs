@@ -91,6 +91,7 @@ pub struct Config {
     pub scrollback: ScrollbackConfig,
     pub editor: EditorConfig,
     pub blocks: BlocksConfig,
+    pub notices: NoticesConfig,
     pub gpu: GpuPreference,
     pub keys: Keys,
 }
@@ -148,6 +149,22 @@ pub struct BlocksConfig {
 impl Default for BlocksConfig {
     fn default() -> Self {
         Self { padding: 1 }
+    }
+}
+
+/// What marks the tab of a pane out of view.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct NoticesConfig {
+    /// A command that ran for this many seconds or more finishes; 0: never.
+    pub after: u64,
+    /// A program rings the bell (BEL).
+    pub bell: bool,
+}
+
+impl Default for NoticesConfig {
+    fn default() -> Self {
+        Self { after: 10, bell: true }
     }
 }
 
@@ -388,6 +405,13 @@ anchor = "bottom"
 [blocks]
 # Blank rows above and below every command's card: 0 or 1.
 padding = 1
+
+[notices]
+# A mark on the tab, and the taskbar button flashing, when a command that ran
+# for this many seconds finishes out of view; 0: never.
+after = 10
+# The same when a program rings the bell.
+bell = true
 
 [keys]
 # "chord" = "action". A chord is ctrl, shift and alt in any order, then a
@@ -680,6 +704,15 @@ mod tests {
         assert_eq!(parse("").unwrap().blocks.padding, 1);
         assert_eq!(parse("[blocks]\npadding = 0\n").unwrap().blocks.padding, 0);
         assert!(parse("[blocks]\npadding = -1\n").is_err());
+    }
+
+    #[test]
+    fn notices() {
+        assert_eq!(parse("").unwrap().notices, NoticesConfig { after: 10, bell: true });
+        let n = |t: &str| parse(&format!("[notices]\n{t}\n")).map(|c| c.notices);
+        assert_eq!(n("after = 0"), Ok(NoticesConfig { after: 0, bell: true }));
+        assert_eq!(n("after = 60\nbell = false"), Ok(NoticesConfig { after: 60, bell: false }));
+        assert!(n("after = -1").is_err() && n("bell = 1").is_err() && n("sound = true").is_err());
     }
 
     #[test]
