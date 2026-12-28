@@ -32,6 +32,7 @@ use unicode_width::UnicodeWidthChar;
 use vte::{Params, Perform};
 
 mod cwd;
+mod hints;
 mod links;
 mod notices;
 mod prompts;
@@ -39,6 +40,7 @@ mod search;
 mod selection;
 mod view;
 pub use cwd::{Cwd, CwdKind};
+pub use hints::{Hint, Hints};
 pub use links::{LinkHit, LinkSpan};
 pub use notices::{Finished, Notices};
 pub use prompts::PromptInfo;
