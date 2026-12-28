@@ -162,6 +162,8 @@ const SEARCH_NEXT: usize = 50;
 const SEARCH_WORD: &str = ":59:";
 const SEARCH_NONE: &str = "zqxjv";
 const PALETTE_FILTER: &str = "tab";
+/// `[[shells]]` in its config, besides the ones of the machine.
+const PALETTE_SHELLS: usize = 20;
 /// Seed of the corpus the `lines` and `links` commands print (the
 /// scrollback scenario's), and of the blocks' output, so xtask can tell
 /// what they printed.
@@ -241,7 +243,8 @@ tasks:
       gives it back.
       search: scrollback search over <n> lines (< 1 MB while open, back on
       close, < 250 ms per search, no frame over 16 ms), then the command
-      palette (< 0.5 MB, back on close).
+      palette with 20 shells of the config (< 0.5 MB, back on close, open
+      in less than a frame).
       links: <n> lines with an OSC 8 link each (< 15 MB), and whether a
       clear gives it back.
       history: 10000 entries loaded as by the first keystroke (< 1 MB,
@@ -2465,7 +2468,11 @@ fn bench_blocks(o: &Opts) -> Result<bool, String> {
 fn bench_search(o: &Opts) -> Result<bool, String> {
     let exe = terminal_exe(o)?;
     let lines = o.lines;
-    let dir = bench_setup("search", "bench-shell", &[], &format!("[scrollback]\nlines = {lines}\n\n"))?;
+    let mut extra = format!("[scrollback]\nlines = {lines}\n\n");
+    for i in 0..PALETTE_SHELLS {
+        extra += &format!("[[shells]]\nname = \"Bench shell {i}\"\nprogram = \"wsl.exe\"\nargs = [\"-d\", \"x\"]\n\n");
+    }
+    let dir = bench_setup("search", "bench-shell", &[], &extra)?;
     let mut cmds = Commands { dir: dir.clone(), next: 0 };
     let mut t = Launched::spawn(&exe, &[("APPDATA", &dir)])?;
     let first_frame = t.first_frame_ms()?;
@@ -2511,8 +2518,11 @@ fn bench_search(o: &Opts) -> Result<bool, String> {
     let closed = sample_stable(t.pid, Duration::from_secs(30));
 
     // Typed one char at a time, as from the keyboard: each a filter frame.
+    // The first opens it, which looks for the shells.
+    let mut palette_us = None;
     for n in 1..PALETTE_FILTER.len() {
-        bench_try(&mut t, &mut cmds, "palette", &PALETTE_FILTER[..n], SKIP_AFTER)?;
+        let ack = bench_try(&mut t, &mut cmds, "palette", &PALETTE_FILTER[..n], SKIP_AFTER)?;
+        palette_us = palette_us.or(ack.and_then(|a| field(&a, "open_us")));
     }
     let palette = bench_try(&mut t, &mut cmds, "palette", PALETTE_FILTER, SKIP_AFTER)?;
     let palette_open = palette.as_ref().map(|_| sample_stable(t.pid, Duration::from_secs(30)));
@@ -2612,7 +2622,17 @@ fn bench_search(o: &Opts) -> Result<bool, String> {
             let (vs, vb) = (verdict(small), verdict(back));
             println!("  palette {PALETTE_FILTER:?} open: {size:+.2} MB, budget {PALETTE_BUDGET_MB} MB: {vs}");
             println!("  palette closed: {left:+.2} MB from before it opened (within {CLOSED_SLACK_MB} MB): {vb}");
-            ok &= small && back;
+            let us = palette_us.unwrap_or(u64::MAX);
+            let (fast, matches) = (us < FRAME_BUDGET_US, palette.as_deref().and_then(|a| field(a, "matches")));
+            // "New tab: ..." matches the filter, so every shell is listed.
+            let listed = matches.is_some_and(|m| m >= PALETTE_SHELLS as u64);
+            println!(
+                "  palette opened with {PALETTE_SHELLS} shells of the config in {us} µs (budget {FRAME_BUDGET_US} µs), \
+                 {} matches: {}",
+                matches.unwrap_or(0),
+                verdict(fast && listed)
+            );
+            ok &= small && back && fast && listed;
         }
         (Some(_), None) => {
             println!("  palette-close: no ack: FAIL");
