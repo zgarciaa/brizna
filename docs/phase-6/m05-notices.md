@@ -97,3 +97,28 @@ Both live. The two OSC have no key: a program that sends them means it.
 - Assumed: that the dot in the place of the active tab's ✕, in a window without
   the focus, does not bother: a click there still closes the tab. The captures
   decide.
+
+## Results
+
+Measured 2026-12-27 on the release build, at 125 %.
+
+| Check | Result |
+|---|---|
+| Byte-level, unit and config tests | **Pass** |
+| `live_probe`: the five sequences with both ConPTYs | **Pass** |
+| Contrast of the three marks on the bar and both pills, both themes | **Pass** (3:1) |
+| `mem-bench --scenario tabs`, both ConPTYs: BEL in a hidden tab | **Pass**: the mark is on that tab; 0 frames and 0 ms of CPU in the 3 s after it |
+| The same: showing the tab clears its mark | **Pass**, both ConPTYs |
+| Memory per tab and per pane | 0.27 to 0.29 MB and 0.19 MB (budget 3 MB) |
+| Idle | 9.6 MB private (budget 35) |
+| Captures (`--sample marks`), both themes | the three marks, the hovered tab with its ✕, the active tab without the focus |
+| `alloc-count` with five marks and output | 0 per frame; only when a tab opens, a mark arrives, or the theme or the window changes |
+| By hand, 100 and 150 % | **pending** |
+
+- **The active tab can have a mark with the focus too**, from a pane covered by a
+  maximized one. It takes the place of the ✕ there as well, which the design only
+  said of a window without the focus. The ✕ comes back under the pointer, and a
+  click on the mark closes the tab in either case.
+- A command whose shell does not give an exit code counts as done.
+- The window's real focus and the flash of the taskbar have no automatic check:
+  the sample only pretends to lose the focus. They are for the round by hand.
