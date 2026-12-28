@@ -20,6 +20,7 @@ mod keymap;
 mod kitty;
 mod links;
 mod mouse;
+mod notices;
 mod palette;
 mod panes;
 mod scrollbar;

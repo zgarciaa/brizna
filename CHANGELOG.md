@@ -17,6 +17,10 @@ version can change the config or a default.
 - Shells in the palette: *New tab: PowerShell*, *Command Prompt*, *Ubuntu* and
   so on, one for each shell and WSL distribution brizna finds. `[[shells]]` in
   the config adds others.
+- Notices: a tab gets a mark when a command of 10 seconds or more finishes in
+  it, or a program asks for attention, while you are not looking; the taskbar
+  button flashes if the window does not have the focus. `[notices]` in the
+  config changes or turns them off.
 
 ### Changed
 

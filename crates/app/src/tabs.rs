@@ -6,6 +6,7 @@ use crate::chrome::TabLabel;
 use crate::dock::Dock;
 use crate::editor::Editor;
 use crate::history::Walk;
+use crate::notices::Mark;
 use crate::panes::{self, Divider, Metrics, PaneTree};
 use crate::scrollbar::ScrollInfo;
 use crate::search::SearchBar;
@@ -75,6 +76,8 @@ pub struct Pane {
     /// The palette's "Toggle the input editor in this pane": the editor is
     /// on here when `[editor] enabled` differs from this.
     pub editor_flip: bool,
+    /// What happened in it since it was last in view, for its tab to show.
+    pub mark: Option<Mark>,
 }
 
 impl Pane {
@@ -114,6 +117,7 @@ impl Pane {
             block_sel: None,
             search: None,
             editor_flip: false,
+            mark: None,
         }
     }
 
@@ -233,7 +237,11 @@ impl Tab {
 
     /// What the title bar shows for it.
     pub fn label(&self) -> TabLabel<'_> {
-        TabLabel { title: self.title(), maximized: self.maximized }
+        TabLabel {
+            title: self.title(),
+            maximized: self.maximized,
+            mark: self.panes.iter().filter_map(|p| p.mark).max(),
+        }
     }
 
     /// Its name if it has one, else the focused pane's title; while that

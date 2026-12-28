@@ -19,6 +19,7 @@
 //! and pressed buttons and asks for a redraw with `UserEvent::Chrome`.
 
 use crate::app::{UserEvent, WinKey};
+use crate::notices::Mark;
 use brizna_render::{Prim, Rect, Scene, UiMetrics};
 use brizna_theme::{Rgba, Theme};
 use std::cell::Cell;
@@ -63,7 +64,7 @@ const PILL_INSET_PX: f32 = 5.0;
 /// The ✕ slot of a tab: its side, and its gap to the tab's right end.
 const CLOSE_SLOT_PX: f32 = 16.0;
 const CLOSE_GAP_PX: f32 = 6.0;
-/// Side of the ✕ itself.
+/// Side of the ✕ itself, and of the mark of a notice in its place.
 const CLOSE_ICON_PX: f32 = 8.0;
 /// The mark of a tab with a maximized pane, before its title, and the gap
 /// between the two, logical px.
@@ -758,6 +759,8 @@ pub struct TabLabel<'a> {
     pub title: &'a str,
     /// A pane fills the tab: a mark before the title says so.
     pub maximized: bool,
+    /// The notice of a pane out of view, where the ✕ goes.
+    pub mark: Option<Mark>,
 }
 
 /// What the bar shows besides the layout and the tabs' labels.
@@ -855,9 +858,23 @@ fn maximized_mark(scene: &mut Scene, x: f32, cy: f32, color: u32, scale: f64) {
     scene.over.push(Prim::Segment { a: [x + e, ly], b: [x + k - e, ly], width: line, color });
 }
 
+/// The mark of a notice in the middle of the ✕ slot `c`, on whole pixels: a
+/// dot, or a square for a failure, so that it does not need its color.
+fn notice_mark(scene: &mut Scene, c: Rect, mark: Mark, theme: &Theme, scale: f64) {
+    let k = (CLOSE_ICON_PX * scale as f32).round();
+    let rect = Rect::new((c.x + (c.w - k) / 2.0).round(), (c.y + (c.h - k) / 2.0).round(), k, k);
+    let (fill, radius) = match mark {
+        Mark::Attention => (theme.accent, k / 2.0),
+        Mark::Done => (theme.success, k / 2.0),
+        Mark::Failed => (theme.error, (scale as f32).round().max(1.0)),
+    };
+    scene.over.push(Prim::Rounded { rect, radius, fill: fill.0, border: 0, border_width: 0.0 });
+}
+
 /// One tab with its pill's left edge at `x`: its fill (`tab_active` for the
 /// active one, `tab_hover` under the pointer), its title and, on the active
-/// and the hovered tab, its ✕. A dragged tab (`on_top`) draws its pill in
+/// and the hovered tab, its ✕, which gives way to the mark of a notice until
+/// the pointer comes. A dragged tab (`on_top`) draws its pill in
 /// `over` too, so it covers the titles of the tabs it passes.
 #[allow(clippy::too_many_arguments)]
 fn tab(
@@ -915,7 +932,9 @@ fn tab(
         let tx = tx + mark_w(content.maximized, scale);
         label(scene, um, Rect::new(tx, r.y, (c.x - tx).max(0.0), r.h), 0.0, content.title, color.0, false);
     }
-    if active || hovered {
+    if let Some(mark) = content.mark.filter(|_| !hovered) {
+        notice_mark(scene, c, mark, theme, scale);
+    } else if active || hovered {
         if hovered && bar.tab_hover.close {
             scene.over.push(Prim::Rounded {
                 rect: c,

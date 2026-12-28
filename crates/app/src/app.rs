@@ -23,6 +23,7 @@ use crate::keymap::{Action as KeyAction, Keymap};
 use crate::kitty;
 use crate::links;
 use crate::mouse::{self, Action, Button};
+use crate::notices::{self, Mark};
 use crate::palette::{self, Palette, PaletteAction};
 use crate::panes::{self, Dir, Metrics, NodeIdx};
 use crate::scrollbar::{self, ScrollInfo};
@@ -35,12 +36,12 @@ use crate::system_theme;
 use crate::tabs::{self, Pane, PaneId, Tab};
 use crate::ui_sample;
 use crate::win32key::{self, LastKeyMsg};
-use brizna_config::{Anchor, Config, GpuPreference as CfgGpu, ThemeChoice};
+use brizna_config::{Anchor, Config, GpuPreference as CfgGpu, NoticesConfig, ThemeChoice};
 use brizna_render::{
     CellMetrics, D3D11Gpu, D3D11Surface, FontId, Frame, GpuPreference, Presented, Prim, Rect, RenderError, Renderer,
     Scene, UiMetrics,
 };
-use brizna_term::{BlockEvents, Cwd, CwdKind, MouseMode, SelectionKind, Side, Term};
+use brizna_term::{BlockEvents, Cwd, CwdKind, MouseMode, Notices, SelectionKind, Side, Term};
 use brizna_theme::{DARK, LIGHT, Theme};
 use parking_lot::Mutex;
 use std::rc::Rc;
@@ -133,6 +134,8 @@ enum BenchOp {
     Key,
     Atlas,
     Select,
+    TabHover,
+    Unfocus,
 }
 
 impl BenchOp {
@@ -178,6 +181,8 @@ impl BenchOp {
             "key" => Self::Key,
             "atlas" => Self::Atlas,
             "select" => Self::Select,
+            "tab-hover" => Self::TabHover,
+            "unfocus" => Self::Unfocus,
             _ => return None,
         })
     }
@@ -219,6 +224,8 @@ impl BenchOp {
             Self::Key => "key",
             Self::Atlas => "atlas",
             Self::Select => "select",
+            Self::TabHover => "tab-hover",
+            Self::Unfocus => "unfocus",
         }
     }
 }
@@ -348,6 +355,8 @@ struct WindowState {
     restored: Option<(Instant, HiddenStats)>,
     modifiers: ModifiersState,
     focused: bool,
+    /// Its taskbar button flashes, until it gets the focus.
+    flashing: bool,
     /// The IME is allowed: the focused pane's editor is active.
     ime_allowed: bool,
     /// The editor caret the IME window was last placed at.
@@ -413,6 +422,24 @@ impl WindowState {
     /// visible window.
     fn drawn(&self, t: usize, p: usize) -> bool {
         self.visible() && t == self.active && self.tabs[t].is_shown(self.tabs[t].panes[p].id)
+    }
+
+    /// Pane `p` of tab `t` gave the notice `new`, or was looked at: its mark
+    /// is kept while it is out of view (`drawn`, in a window with the focus),
+    /// and the taskbar button flashes if the window does not have it. Returns
+    /// whether the mark changed.
+    fn notice(&mut self, t: usize, p: usize, new: Option<Mark>, bench: bool) -> bool {
+        if new.is_some() && !self.focused && !self.flashing {
+            self.flashing = true;
+            notices::flash(self.hwnd);
+        }
+        let in_view = self.focused && self.drawn(t, p);
+        let pane = &mut self.tabs[t].panes[p];
+        let changed = notices::settle(&mut pane.mark, new, in_view);
+        if bench && changed {
+            eprintln!("bench op=mark tab={t} pane={} mark={}", pane.id.0, pane.mark.map_or("none", Mark::name));
+        }
+        changed
     }
 
     /// Some pane would not be drawn in a visible window: a hidden tab's or a
@@ -720,15 +747,16 @@ fn thread_cpu() -> u64 {
 }
 
 /// What the UI takes from a pane's terminal besides the cells: the title,
-/// an OSC 52 clipboard write and, for `mem-bench`, the stats of a `bench:`
-/// title. Taken on every frame of a drawn pane and by the background tick
-/// of an undrawn one.
+/// an OSC 52 clipboard write, what may give a notice and, for `mem-bench`,
+/// the stats of a `bench:` title. Taken on every frame of a drawn pane and
+/// by the background tick of an undrawn one.
 struct Outbox {
     title: Option<String>,
     /// `BRIZNA_BENCH` only: when the reader parsed the title.
     title_at: Option<Instant>,
     stats: Option<(usize, usize, usize)>,
     clip: Option<String>,
+    notices: Notices,
     /// The last part of a new working directory (the title until the shell
     /// sets one).
     cwd: Option<String>,
@@ -755,12 +783,14 @@ impl Outbox {
         let stats = (bench && title.as_deref().is_some_and(|t| t.starts_with("bench:")))
             .then(|| (term.cols(), term.scrollback_len(), term.scrollback_heap_bytes()));
         let cwd = term.take_block_event().contains(BlockEvents::CWD).then(|| term.cwd().map(cwd_name)).flatten();
-        Self { title, title_at, stats, clip: term.take_clipboard_write(), cwd }
+        Self { title, title_at, stats, clip: term.take_clipboard_write(), notices: term.take_notices(), cwd }
     }
 
     /// Applies what came from pane `p` of tab `t` of `win`. Returns whether
-    /// a title other than a `bench:` one changed (the bar shows it).
-    fn apply(self, win: &mut WindowState, t: usize, p: usize) -> bool {
+    /// something the bar shows changed: a title other than a `bench:` one, or
+    /// the pane's mark.
+    fn apply(self, win: &mut WindowState, t: usize, p: usize, cfg: &NoticesConfig, bench: bool) -> bool {
+        let marked = win.notice(t, p, notices::mark_of(self.notices, cfg), bench);
         if let Some(text) = self.clip
             && let Err(e) = clipboard::set_text(win.hwnd, &text)
         {
@@ -780,7 +810,7 @@ impl Outbox {
                 }
             }
         }
-        let Some(title) = self.title else { return changed };
+        let Some(title) = self.title else { return changed || marked };
         if let Some((cols, lines, bytes)) = self.stats {
             eprintln!("bench title={title} cols={cols} scrollback_lines={lines} scrollback_heap_bytes={bytes}");
             if let Some(op) = BenchOp::parse(&title) {
@@ -797,7 +827,7 @@ impl Outbox {
         if focused && t == win.active {
             win.window.set_title(tab.title());
         }
-        self.stats.is_none()
+        self.stats.is_none() || marked
     }
 }
 
@@ -1452,6 +1482,7 @@ impl App {
             restored: None,
             modifiers: ModifiersState::empty(),
             focused: true,
+            flashing: false,
             ime_allowed: false,
             ime_caret: None,
             mouse: Mouse::default(),
@@ -1702,7 +1733,7 @@ impl App {
                 }
                 Outbox::take(&mut term, self.bench, pane.session.title_at.as_deref())
             };
-            outbox.apply(win, t, p);
+            outbox.apply(win, t, p, &self.cfg.notices, self.bench);
         }
         // The IME composes only into the editor; the window it opens
         // follows the caret.
@@ -1944,8 +1975,8 @@ impl App {
         let win = &mut self.windows[w];
         let session = &win.tabs[t].panes[p].session;
         let outbox = Outbox::take(&mut session.term.lock(), self.bench, session.title_at.as_deref());
-        // A hidden tab's new title shows in the bar.
-        if outbox.apply(win, t, p) {
+        // A hidden tab's new title or mark shows in the bar.
+        if outbox.apply(win, t, p, &self.cfg.notices, self.bench) {
             win.redraw();
         }
         if let Some(h) = win.hidden.as_mut() {
@@ -3186,6 +3217,19 @@ impl App {
                 win.mark_drawn_dirty();
                 win.redraw();
                 return;
+            }
+            // `<i>`: that tab is hovered as by the pointer.
+            BenchOp::TabHover => {
+                let hover = TabHover { tab: args.trim().parse().ok(), ..TabHover::default() };
+                self.set_tab_hover(w, hover);
+                return;
+            }
+            // The window draws and gives notices as without the focus, until
+            // it really gets it.
+            BenchOp::Unfocus => {
+                let win = &mut self.windows[w];
+                win.focused = false;
+                win.redraw();
             }
             BenchOp::TabNew => {
                 if let Some(id) = self.open_tab(w, None) {
@@ -4875,6 +4919,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Focused(f) => {
                 let win = &mut self.windows[w];
                 win.focused = f;
+                win.flashing = false;
                 if self.bench {
                     eprintln!("bench op=focus focused={f} window={}", win.num);
                 }
