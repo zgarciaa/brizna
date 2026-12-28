@@ -100,8 +100,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClientRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SHOW_WINDOW_CMD,
-    SW_MINIMIZE, SW_RESTORE, ShowWindow,
+    EnumWindows, GetClientRect, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, SHOW_WINDOW_CMD, SW_MINIMIZE, SW_RESTORE, ShowWindow,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -122,6 +122,8 @@ const FIRST_FRAME_BUDGET_MS: u64 = 150;
 const RESTORE_BUDGET_MS: u64 = 50;
 /// Output while minimized in the minimized scenario.
 const STREAM_MS: u64 = 3000;
+/// How long a mark stays on a hidden tab in the tabs scenario.
+const MARK_MS: u64 = 3000;
 /// Lines beside the pane it closes while minimized: far under the default
 /// scrollback, also in half the columns.
 const MINIMIZED_LINES: usize = 3000;
@@ -307,12 +309,12 @@ tasks:
       Build the Tracy build (profile `profiling`, feature `profile`) and run
       it; connect the Tracy profiler to it. --check: fail if the release
       brizna.exe or its PDB holds any Tracy symbol or string.
-  screenshot [--theme dark|light] [--sample themes|glyphs|ui|editor|dock|blocks|readme|search|palette|links|emoji]
+  screenshot [--theme dark|light] [--sample themes|glyphs|ui|editor|dock|blocks|readme|search|palette|maximized|marks|links|emoji]
              [--line-height <x>] [--fallback <family>] [--no-build]
              [--exe <path>]
       Capture a sample in each theme (default: both, switched live through
       config.toml, plus a switch while minimized) into
-      target\\screenshots\\[glyphs-|ui-|editor-|dock-|blocks-|readme-|search-|palette-|links-|emoji-]<theme>[-lh<x>]-<scale>.bmp.
+      target\\screenshots\\[glyphs-|ui-|editor-|dock-|blocks-|readme-|search-|palette-|maximized-|marks-|links-|emoji-]<theme>[-lh<x>]-<scale>.bmp.
   chrome-check [--theme dark|light] [--no-build] [--exe <path>] [--verbose]
       Drive the title bar with three tabs (hit tests, hover with the real
       cursor, the inactive state, clicks on tabs, the new-tab button, a ✕,
@@ -328,7 +330,8 @@ tasks:
       minimize, and Alt+F4, Ctrl+Shift+W and the close button closing only
       that window. Moves the mouse: leave the machine alone while it runs.
   theme-sample, glyph-sample, ui-sample, editor-sample, dock-sample, blocks-sample,
-  readme-sample, search-sample, palette-sample, links-sample, emoji-sample
+  readme-sample, search-sample, palette-sample, maximized-sample, marks-sample, links-sample,
+  emoji-sample
       Internal: the shells used by screenshot.
   emit-corpus <dir> <lines>
       Internal: the shell used by the scrollback scenario.
@@ -1276,8 +1279,8 @@ fn bench_attach(args: &[String]) -> Result<(), String> {
 /// prints `n` corpus lines (from `LINES_SEED`), `links <n>` the same lines
 /// with an OSC 8 link each, `blocks <n> <lines> [plain]` prints `n` command
 /// blocks (see `push_block`), `flood <mb>` floods the pipe (see `flood`),
-/// `emoji <n>` prints `n` lines of emoji (see `push_emoji_line`) and
-/// `clear` clears the screen and the scrollback.
+/// `emoji <n>` prints `n` lines of emoji (see `push_emoji_line`), `bell`
+/// rings the bell and `clear` clears the screen and the scrollback.
 fn run_commands(out: &mut std::fs::File, dir: &Path, corpus: &mut Corpus, buf: &mut String) -> Result<(), String> {
     let io = |e: std::io::Error| format!("write: {e}");
     for i in 0.. {
@@ -1326,6 +1329,10 @@ fn run_commands(out: &mut std::fs::File, dir: &Path, corpus: &mut Corpus, buf: &
                 };
                 let mut corpus = Corpus::new(BLOCKS_SEED);
                 emit_chunked(out, buf, n, |i, buf| push_block(buf, &mut corpus, i, lines, marks)).map_err(io)?;
+            }
+            _ if cmd == "bell" => {
+                out.write_all(b"\x07").map_err(io)?;
+                out.flush().map_err(io)?;
             }
             _ if cmd == "clear" => {
                 out.write_all(b"\x1b[H\x1b[2J\x1b[3J").map_err(io)?;
@@ -1696,6 +1703,23 @@ fn bench_tabs(o: &Opts) -> Result<bool, String> {
     let s1 = bench_stats(&mut t, &mut cmds)?;
     let window = window_of(t.pid).map(window_title).unwrap_or_default();
 
+    // It rings the bell: a mark on its tab, which then stays without a frame.
+    cmds.send("bell")?;
+    let mark = t.wait_line("bench op=mark ", Duration::from_secs(10))?;
+    // The frame that draws it, before the count starts.
+    std::thread::sleep(Duration::from_millis(300));
+    let m0 = bench_stats(&mut t, &mut cmds)?;
+    std::thread::sleep(Duration::from_millis(MARK_MS));
+    let m1 = bench_stats(&mut t, &mut cmds)?;
+    // Its tab, the first, comes after the newest. The mark goes only if the
+    // window has the focus, which another program can take meanwhile.
+    bench_step(&mut t, &mut cmds, "tab-next")?;
+    let unmark = t.wait_line("bench op=mark ", Duration::from_secs(5))?;
+    let front = window_of(t.pid).is_some_and(|h| h == unsafe { GetForegroundWindow() });
+    for _ in 0..TABS {
+        bench_step(&mut t, &mut cmds, "tab-next")?;
+    }
+
     let mut close_ms = Vec::new();
     for _ in 0..TABS + PANES {
         let ack = bench_step(&mut t, &mut cmds, "close")?;
@@ -1766,6 +1790,24 @@ fn bench_tabs(o: &Opts) -> Result<bool, String> {
         verdict(title_ok)
     );
 
+    let marked = mark.as_deref().is_some_and(|m| m.ends_with("mark=attention"));
+    let (mark_frames, mark_cpu) = (m1.frames - m0.frames, m1.cpu_ms - m0.cpu_ms);
+    // One scheduler tick (~15.6 ms) can fall in the titles that ask for it.
+    let mark_ok = marked && mark_frames == 0 && mark_cpu <= 16;
+    println!(
+        "  a mark on a hidden tab: {}; {mark_frames} frames and {mark_cpu} ms of CPU over {MARK_MS} ms: {}",
+        mark.as_deref().unwrap_or("none"),
+        verdict(mark_ok)
+    );
+    let cleared = unmark.as_deref().is_some_and(|m| m.ends_with("mark=none"));
+    let unmark_ok = cleared || !front;
+    match (cleared, front) {
+        (false, false) => {
+            println!("  the mark goes when its tab is shown: skipped, the window does not have the focus")
+        }
+        _ => println!("  the mark goes when its tab is shown: {}", verdict(cleared)),
+    }
+
     let threads_ok = threads_idle == 2 && threads_peak == 2 + 2 * (TABS + PANES) && threads_closed == threads_idle;
     println!(
         "  pty-* threads: {threads_idle} idle, {threads_peak} at the peak, {threads_closed} after closing: {}",
@@ -1795,7 +1837,8 @@ fn bench_tabs(o: &Opts) -> Result<bool, String> {
     }
     let max_ok = covered_ok && max_mem_ok && places_ok;
     println!("  spawn ms (tab-new, split): {spawn_ms:?}; close ms: {close_ms:?}");
-    Ok(tab_ok && pane_ok && returned && round_ok && frames_ok && ticks_ok && cpu_ok && title_ok && threads_ok && max_ok)
+    let hidden_ok = frames_ok && ticks_ok && cpu_ok && title_ok && mark_ok && unmark_ok;
+    Ok(tab_ok && pane_ok && returned && round_ok && hidden_ok && threads_ok && max_ok)
 }
 
 /// The visible top-level window of process `pid`.
@@ -3185,6 +3228,7 @@ fn main() -> ExitCode {
         Some("readme-sample") => screenshot::readme_sample().map(|()| true),
         Some("search-sample") => screenshot::search_sample().map(|()| true),
         Some("maximized-sample") => screenshot::maximized_sample().map(|()| true),
+        Some("marks-sample") => screenshot::marks_sample().map(|()| true),
         Some("palette-sample") => screenshot::palette_sample().map(|()| true),
         Some("links-sample") => screenshot::links_sample().map(|()| true),
         Some("emoji-sample") => screenshot::emoji_sample().map(|()| true),
