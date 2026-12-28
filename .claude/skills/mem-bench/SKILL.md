@@ -24,6 +24,7 @@ cargo xtask mem-bench --scenario fallback              # first use of the font f
 cargo xtask mem-bench --scenario blocks                # per OSC 133 block, returned on clear
 cargo xtask mem-bench --scenario search                # search and palette, open / closed
 cargo xtask mem-bench --scenario links                 # 100k lines with OSC 8 links
+cargo xtask mem-bench --scenario quick-select          # labels on a full screen of paths
 cargo xtask mem-bench --scenario history               # 10k history entries loaded
 cargo xtask mem-bench --scenario throughput            # 100 MiB flood, pings, frames
 cargo xtask mem-bench --scenario latency               # key to present at a pwsh prompt

@@ -44,6 +44,10 @@
 //!   first may keep up to the search's budget (paid once), the second
 //!   nothing more.
 //! - `links`: 100k lines with an OSC 8 link each, like `scrollback`.
+//! - `quick-select`: a full screen of paths, then `bench:quick-select` and
+//!   `bench:quick-close` a few times: the time to the labels and the memory,
+//!   open and closed. Then output while it is open, which draws no frames,
+//!   and after it closes, which does.
 //! - `throughput`: `bench-shell` floods 100 MiB of corpus text with a
 //!   `bench:ping` title in the stream every 250 ms. Reports MB/s, the
 //!   longest frame, the slowest ping and the memory after a clear.
@@ -138,6 +142,11 @@ const BLOCK_BUDGET_B: f64 = 64.0;
 const SEARCH_OPEN_BUDGET_MB: f64 = 1.0;
 const SEARCH_BUDGET_MS: u64 = 250;
 const PALETTE_BUDGET_MB: f64 = 0.5;
+const QUICK_BUDGET_MB: f64 = 0.5;
+/// Times quick select opens and closes in each of two batches: the first
+/// takes the heap to its size (one step of 0.3 MB in as many rounds, flat
+/// after it), the second shows whether anything leaks.
+const QUICK_ROUNDS: usize = 16;
 /// The history (milestone 8): 10k entries loaded take less than this, in
 /// less than `HISTORY_LOAD_BUDGET_MS`.
 const HISTORY_BUDGET_MB: f64 = 1.0;
@@ -217,7 +226,7 @@ usage: cargo xtask <task>
 
 tasks:
   mem-bench [--scenario idle|scrollback|tabs|minimized|windows|fallback|
-                        blocks|search|links|history|throughput|latency|
+                        blocks|search|links|quick-select|history|throughput|latency|
                         emoji|text-size|startup]
             [--conpty inbox|bundled] [--lines <n>] [--no-build]
             [--settle <secs>] [--exe <path>] [--budget <MB>]
@@ -249,6 +258,9 @@ tasks:
       in less than a frame).
       links: <n> lines with an OSC 8 link each (< 15 MB), and whether a
       clear gives it back.
+      quick-select: labels over a full screen of paths (< 0.5 MB, back on
+      close, open in less than a frame), and no frames for the output that
+      comes while it is open.
       history: 10000 entries loaded as by the first keystroke (< 1 MB,
       < 20 ms), nothing read before it, a suggestion looked up over them
       with a match and without one (< 1 ms each), and dropped when every
@@ -309,12 +321,12 @@ tasks:
       Build the Tracy build (profile `profiling`, feature `profile`) and run
       it; connect the Tracy profiler to it. --check: fail if the release
       brizna.exe or its PDB holds any Tracy symbol or string.
-  screenshot [--theme dark|light] [--sample themes|glyphs|ui|editor|dock|blocks|readme|search|palette|maximized|marks|links|emoji]
+  screenshot [--theme dark|light] [--sample themes|glyphs|ui|editor|dock|blocks|readme|search|palette|maximized|marks|links|quick-select|emoji]
              [--line-height <x>] [--fallback <family>] [--no-build]
              [--exe <path>]
       Capture a sample in each theme (default: both, switched live through
       config.toml, plus a switch while minimized) into
-      target\\screenshots\\[glyphs-|ui-|editor-|dock-|blocks-|readme-|search-|palette-|maximized-|marks-|links-|emoji-]<theme>[-lh<x>]-<scale>.bmp.
+      target\\screenshots\\[glyphs-|ui-|editor-|dock-|blocks-|readme-|search-|palette-|maximized-|marks-|links-|quick-select-|emoji-]<theme>[-lh<x>]-<scale>.bmp.
   chrome-check [--theme dark|light] [--no-build] [--exe <path>] [--verbose]
       Drive the title bar with three tabs (hit tests, hover with the real
       cursor, the inactive state, clicks on tabs, the new-tab button, a ✕,
@@ -331,13 +343,13 @@ tasks:
       that window. Moves the mouse: leave the machine alone while it runs.
   theme-sample, glyph-sample, ui-sample, editor-sample, dock-sample, blocks-sample,
   readme-sample, search-sample, palette-sample, maximized-sample, marks-sample, links-sample,
-  emoji-sample
+  quick-select-sample, emoji-sample
       Internal: the shells used by screenshot.
   emit-corpus <dir> <lines>
       Internal: the shell used by the scrollback scenario.
   bench-shell <dir> [ascii]
       Internal: the shell used by the tabs, minimized, windows, fallback,
-      blocks, search, links, history, throughput and emoji scenarios.
+      blocks, search, links, quick-select, history, throughput and emoji scenarios.
   bench-attach <dir> <pid>
       Internal: the latency scenario's driver, attached to pwsh's console.
 ";
@@ -353,6 +365,7 @@ enum Scenario {
     Blocks,
     Search,
     Links,
+    QuickSelect,
     History,
     Throughput,
     Latency,
@@ -457,6 +470,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                     Some("blocks") => Scenario::Blocks,
                     Some("search") => Scenario::Search,
                     Some("links") => Scenario::Links,
+                    Some("quick-select") => Scenario::QuickSelect,
                     Some("history") => Scenario::History,
                     Some("throughput") => Scenario::Throughput,
                     Some("latency") => Scenario::Latency,
@@ -465,7 +479,8 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                     Some("startup") => Scenario::Startup,
                     _ => {
                         return Err("--scenario needs idle, scrollback, tabs, minimized, windows, fallback, blocks, \
-                                    search, links, history, throughput, latency, emoji, text-size or startup"
+                                    search, links, quick-select, history, throughput, latency, emoji, \
+                                    text-size or startup"
                             .into());
                     }
                 }
@@ -1280,7 +1295,8 @@ fn bench_attach(args: &[String]) -> Result<(), String> {
 /// with an OSC 8 link each, `blocks <n> <lines> [plain]` prints `n` command
 /// blocks (see `push_block`), `flood <mb>` floods the pipe (see `flood`),
 /// `emoji <n>` prints `n` lines of emoji (see `push_emoji_line`), `bell`
-/// rings the bell and `clear` clears the screen and the scrollback.
+/// rings the bell, `paths` fills the screen with them (see `push_paths`)
+/// and `clear` clears the screen and the scrollback.
 fn run_commands(out: &mut std::fs::File, dir: &Path, corpus: &mut Corpus, buf: &mut String) -> Result<(), String> {
     let io = |e: std::io::Error| format!("write: {e}");
     for i in 0.. {
@@ -1334,6 +1350,13 @@ fn run_commands(out: &mut std::fs::File, dir: &Path, corpus: &mut Corpus, buf: &
                 out.write_all(b"\x07").map_err(io)?;
                 out.flush().map_err(io)?;
             }
+            _ if cmd == "paths" => {
+                buf.clear();
+                push_paths(buf, console_rows(out), console_cols());
+                out.write_all(buf.as_bytes()).map_err(io)?;
+                out.flush().map_err(io)?;
+                buf.clear();
+            }
             _ if cmd == "clear" => {
                 out.write_all(b"\x1b[H\x1b[2J\x1b[3J").map_err(io)?;
                 out.flush().map_err(io)?;
@@ -1356,6 +1379,21 @@ fn run_commands(out: &mut std::fs::File, dir: &Path, corpus: &mut Corpus, buf: &
         }
     }
     Ok(())
+}
+
+/// A screen full of short paths, all different, from the top-left corner.
+fn push_paths(out: &mut String, rows: usize, cols: usize) {
+    use std::fmt::Write;
+    const WIDTH: usize = "src/m000/f00.rs ".len();
+    out.push_str("\x1b[H\x1b[2J");
+    for r in 0..rows {
+        for c in 0..cols / WIDTH {
+            let _ = write!(out, "src/m{r:03}/f{c:02}.rs ");
+        }
+        if r + 1 < rows {
+            out.push_str("\r\n");
+        }
+    }
 }
 
 /// Prints `n` items, each appended to `buf` by `push(i, buf)`, in writes of
@@ -2736,6 +2774,84 @@ fn bench_links(o: &Opts) -> Result<bool, String> {
     Ok(ok && returned)
 }
 
+fn bench_quick_select(o: &Opts) -> Result<bool, String> {
+    let wait = Duration::from_secs(30);
+    let exe = terminal_exe(o)?;
+    let dir = bench_setup("quick-select", "bench-shell", &["ascii".into()], "")?;
+    let mut cmds = Commands { dir: dir.clone(), next: 0 };
+    let mut t = Launched::spawn(&exe, &[("APPDATA", &dir)])?;
+    let first_frame = t.first_frame_ms()?;
+    cmds.send("paths")?;
+    bench_sync(&mut t, &mut cmds, "filled", wait)?;
+    std::thread::sleep(Duration::from_secs(o.settle));
+    let before = sample_stable(t.pid, wait);
+    // Resets the longest frame.
+    bench_stats(&mut t, &mut cmds)?;
+    let (mut acks, mut open, mut first_closed) = (Vec::new(), before, before);
+    for i in 1..=2 * QUICK_ROUNDS {
+        acks.push(bench_step(&mut t, &mut cmds, "quick-select")?);
+        if i == QUICK_ROUNDS {
+            open = sample_stable(t.pid, wait);
+        }
+        bench_step(&mut t, &mut cmds, "quick-close")?;
+        if i == QUICK_ROUNDS {
+            first_closed = sample_stable(t.pid, wait);
+        }
+    }
+    let closed = sample_stable(t.pid, wait);
+    let opened = bench_stats(&mut t, &mut cmds)?;
+
+    // The labels stay on what they had under a flood.
+    bench_step(&mut t, &mut cmds, "quick-select")?;
+    let s0 = bench_stats(&mut t, &mut cmds)?;
+    cmds.send(&format!("stream {STREAM_MS}"))?;
+    bench_sync(&mut t, &mut cmds, "streamed", wait)?;
+    let s1 = bench_stats(&mut t, &mut cmds)?;
+    bench_step(&mut t, &mut cmds, "quick-close")?;
+    let s2 = bench_stats(&mut t, &mut cmds)?;
+    cmds.send("stream 500")?;
+    bench_sync(&mut t, &mut cmds, "drawn", wait)?;
+    let s3 = bench_stats(&mut t, &mut cmds)?;
+    let (kids, log) = t.finish();
+
+    println!("mem-bench: quick select on a full screen of paths, 2 x {QUICK_ROUNDS} times (settle {} s)", o.settle);
+    let name = exe_name(&exe);
+    print_header();
+    print_mem(&format!("{name} before"), before, "");
+    print_mem(&format!("{name} open"), open, &format!("   {:+.2} MB", delta_mb(before, open)));
+    print_mem(&format!("{name} closed"), first_closed, &format!("   {:+.2} MB", delta_mb(before, first_closed)));
+    let more = format!("   {:+.2} MB", delta_mb(first_closed, closed));
+    print_mem(&format!("{name} closed again"), closed, &more);
+    print_children(&kids);
+    print_first_frame(first_frame);
+    print_log(&log);
+    let max = |k| acks.iter().map(|a| field(a, k).unwrap_or(u64::MAX)).max().unwrap_or(u64::MAX);
+    let labels = acks.iter().map(|a| field(a, "labels").unwrap_or(0)).min().unwrap_or(0);
+    println!("  {labels} labels, {} KiB of heap, found and drawn in {} µs at most", max("heap") / 1024, max("scan_us"));
+    let mut ok = true;
+    let mut check = |what: String, pass: bool| {
+        println!("  {what}: {}", verdict(pass));
+        ok &= pass;
+    };
+    check(format!("{labels} labels, more than 26"), labels > 26);
+    let us = max("open_us");
+    check(format!("from the key to the labels {us} µs, budget {FRAME_BUDGET_US} µs"), us < FRAME_BUDGET_US);
+    let frame = opened.frame_max_us;
+    check(format!("longest frame {frame} µs, budget {FRAME_BUDGET_US} µs"), frame < FRAME_BUDGET_US);
+    let budget = o.budget.unwrap_or(QUICK_BUDGET_MB);
+    let added = delta_mb(before, open);
+    check(format!("open {added:+.2} MB, budget {budget} MB"), added < budget);
+    let first = delta_mb(before, first_closed);
+    check(format!("first {QUICK_ROUNDS} rounds {first:+.2} MB kept, budget {budget} MB"), first < budget);
+    let left = delta_mb(first_closed, closed);
+    let what = format!("{QUICK_ROUNDS} more rounds {left:+.2} MB over the first (within {CLOSED_SLACK_MB} MB)");
+    check(what, left < CLOSED_SLACK_MB);
+    let (frames, ticks) = (s1.frames - s0.frames, s1.ticks - s0.ticks);
+    check(format!("{frames} frames and {ticks} ticks under {STREAM_MS} ms of output"), frames == 0 && ticks > 0);
+    check(format!("{} frames under output once closed", s3.frames - s2.frames), s3.frames > s2.frames);
+    Ok(ok)
+}
+
 /// Writes a history file of `n` distinct commands of typical length
 /// (~40 B), one in fifty multi-line, in the app's format (`\` as `\`, a
 /// line break as `\n`).
@@ -3197,6 +3313,7 @@ fn main() -> ExitCode {
                 Scenario::Blocks => bench_blocks(&o),
                 Scenario::Search => bench_search(&o),
                 Scenario::Links => bench_links(&o),
+                Scenario::QuickSelect => bench_quick_select(&o),
                 Scenario::History => bench_history(&o),
                 Scenario::Throughput => bench_throughput(&o),
                 Scenario::Latency => bench_latency(&o),
@@ -3231,6 +3348,7 @@ fn main() -> ExitCode {
         Some("marks-sample") => screenshot::marks_sample().map(|()| true),
         Some("palette-sample") => screenshot::palette_sample().map(|()| true),
         Some("links-sample") => screenshot::links_sample().map(|()| true),
+        Some("quick-select-sample") => screenshot::quick_select_sample().map(|()| true),
         Some("emoji-sample") => screenshot::emoji_sample().map(|()| true),
         _ => {
             eprint!("{USAGE}");

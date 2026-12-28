@@ -461,6 +461,58 @@ fn links(s: &mut String) {
     let _ = write!(s, "\x1b]0;bench:hover {} {}\x07", LINK_CELL.0, LINK_CELL.1);
 }
 
+/// The shell of `screenshot --sample quick-select`: what a day's output has
+/// to copy (a `git log`, a compiler's error, `rg`, links, a path across a
+/// wrap) under quick select. The title that opens it is sent again and again:
+/// a theme change closes it. After the captures the tab's title changes every
+/// 100 ms, so frames keep coming with it open (`alloc-count` checks them).
+pub fn quick_select_sample() -> Result<(), String> {
+    let mut out = open_console().map_err(|e| format!("open CONOUT$: {e}"))?;
+    let mut put = |s: &str| out.write_all(s.as_bytes()).and_then(|()| out.flush()).map_err(|e| format!("write: {e}"));
+    let mut s = String::with_capacity(4 * 1024);
+    quick_select(&mut s);
+    put(&s)?;
+    for n in 0..75 {
+        put(&format!("\x1b]0;bench:quick-select#{n}\x07"))?;
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    for n in 0u64.. {
+        // Now and then how many frames there were, held until a tick takes it.
+        let (title, ms) = if n % 20 == 0 { ("bench:stats#", 600) } else { ("frame ", 100) };
+        put(&format!("\x1b]0;{title}{n}\x07"))?;
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+    Ok(())
+}
+
+fn quick_select(s: &mut String) {
+    use std::fmt::Write;
+    s.push_str("\x1b[H\x1b[2J$ git log --oneline\r\n");
+    for (sha, text) in [
+        ("719d159", "docs: record milestone 5 of phase 6"),
+        ("10a413e", "test(xtask): measure and capture the notices' marks"),
+        ("cc9c9be", "feat(app): mark the tab of a pane out of view that wants attention"),
+    ] {
+        let _ = write!(s, "\x1b[33m{sha}\x1b[0m {text}\r\n");
+    }
+    s.push_str(
+        "$ cargo check\r\n\
+         \x1b[1;31merror[E0425]\x1b[0;1m: cannot find value `x` in this scope\x1b[0m\r\n   \
+         \x1b[1;34m-->\x1b[0m crates\\app\\src\\quick.rs:12:5\r\n\
+         $ rg -n label\r\n\
+         \x1b[35mcrates/term/src/hints.rs\x1b[0m:\x1b[32m9\x1b[0m:// every \x1b[1;31mlabel\x1b[0m and/or a word, 2026/12/27\r\n\
+         \x1b[35mcrates/theme/src/lib.rs\x1b[0m:\x1b[32m141\x1b[0m:    pub \x1b[1;31mlabel\x1b[0m: Rgba,\r\n\
+         $ ls\r\n\
+         \x1b]8;;file:///C:/src/README.md\x1b\\README.md\x1b]8;;\x1b\\  \
+         \x1b]8;;https://example.com/docs\x1b\\the documentation\x1b]8;;\x1b\\  (https://example.com/a?x=1#top), \
+         \"C:\\Program Files\\Git\\bin\\bash.exe\"\r\n\
+         sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\r\n",
+    );
+    // A path the soft wrap cuts 12 columns in, at any width.
+    let dashes = "-".repeat(crate::console_cols().saturating_sub(13));
+    let _ = write!(s, "{dashes} ~/例え/a/long/path/that/wraps.txt\r\n$ ");
+}
+
 /// The shell of `screenshot --sample emoji`: every kind of emoji line
 /// (`emoji`), then the title `bench:search 🦀` (a search match on emoji),
 /// `bench:select` over the selection row, and last a title with emoji
@@ -816,12 +868,16 @@ pub fn screenshot(args: &[String]) -> Result<bool, String> {
                     (shot.shell, shot.prefix, shot.ready) = ("marks-sample", "marks-", "bench title=bench:marks");
                 }
                 Some("links") => (shot.shell, shot.prefix, shot.ready) = ("links-sample", "links-", "bench op=hover "),
+                Some("quick-select") => {
+                    (shot.shell, shot.prefix, shot.ready) =
+                        ("quick-select-sample", "quick-select-", "bench op=quick-select ");
+                }
                 Some("emoji") => {
                     (shot.shell, shot.prefix, shot.ready) = ("emoji-sample", "emoji-", "bench title=bench:sample ");
                 }
                 _ => {
                     return Err(
-                        "--sample needs themes, glyphs, ui, editor, dock, blocks, readme, search, palette, maximized, marks, links or emoji"
+                        "--sample needs themes, glyphs, ui, editor, dock, blocks, readme, search, palette, maximized, marks, links, quick-select or emoji"
                             .into(),
                     );
                 }
