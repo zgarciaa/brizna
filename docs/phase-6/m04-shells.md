@@ -88,3 +88,25 @@ pane. A shell that does not start leaves a line on standard error and no tab.
 - Assumed: Docker Desktop's names, which come from memory and not from a machine
   that has it; that `pwsh.exe` from the Microsoft Store, an alias on the PATH,
   starts like the other.
+
+## Results
+
+Measured 2026-12-27 on the release build, with the inbox ConPTY.
+
+| Check | Result |
+|---|---|
+| Unit and config tests | **Pass** |
+| `live_found_shells`: a session of each shell found here reaches its prompt | **Pass**: PowerShell 7, Windows PowerShell and Ubuntu with the integration's marks, cmd with its own prompt |
+| Palette with 20 shells of the config and the 4 found | **Pass**: +0.01 MB open (budget 0.5), nothing left on close |
+| Opening it | **Pass**: 1.1 ms, with the search for the shells (budget: a frame, 16 ms) |
+| Bundled ConPTY | not measured; left for the gate |
+| By hand | **pending** |
+
+- **A folder inside WSL is not given to another distribution.** The design did not
+  foresee it: `wsl.exe --cd` with a folder that is not there prints an error and
+  starts in `/`. Only the same distribution gets it, or any if it is under `/mnt/`.
+- `wsl.exe -d` with a distribution that is gone does start, says so and ends with
+  -1: that tab opens and closes, instead of never opening.
+- `pwsh.exe` from the Microsoft Store is an alias that cannot be opened as a file,
+  so the PATH is searched without following links. Here the other one comes first
+  on the PATH; starting the alias is still not checked.
