@@ -131,7 +131,11 @@ impl State {
                 self.kitty[0] = Default::default();
                 let exit = params[1..].iter().find_map(|p| std::str::from_utf8(p).ok()?.parse::<i64>().ok());
                 let now = self.now_ms();
+                let open = self.blocks.open().is_some();
                 self.blocks.end(pos, exit.map(|e| e as i32), now);
+                if open {
+                    self.command_finished();
+                }
                 // The prompt row heads the block's card (milestone 5).
                 if let Some(prompt) = self.blocks.iter().next_back().map(|b| b.prompt())
                     && let Some(row) = prompt.line.checked_sub(self.top_line)

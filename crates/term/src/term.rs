@@ -33,12 +33,14 @@ use vte::{Params, Perform};
 
 mod cwd;
 mod links;
+mod notices;
 mod prompts;
 mod search;
 mod selection;
 mod view;
 pub use cwd::{Cwd, CwdKind};
 pub use links::{LinkHit, LinkSpan};
+pub use notices::{Finished, Notices};
 pub use prompts::PromptInfo;
 pub use search::{MATCH_CAP, SearchHit, SearchStatus, SearchStep};
 pub use selection::{SelectionKind, SelectionView, Side, WORD_SEPARATORS};
@@ -239,6 +241,8 @@ struct State {
     charsets: Charsets,
     last_char: Option<char>,
     title: Option<String>,
+    /// What the UI may tell the user about (see `notices.rs`).
+    notices: Notices,
     responses: Vec<u8>,
     display_offset: usize,
     /// The view laid out by the last `Term::anchor_view` (see `view.rs`).
@@ -304,6 +308,7 @@ impl Term {
                 charsets: Charsets::default(),
                 last_char: None,
                 title: None,
+                notices: Notices::default(),
                 responses: Vec::new(),
                 display_offset: 0,
                 vt: view::ViewTable::default(),
@@ -1321,6 +1326,8 @@ impl Perform for State {
 
     fn execute(&mut self, byte: u8) {
         match byte {
+            // The end of an OSC never comes here.
+            0x07 => self.notices.bell = true,
             0x08 => {
                 self.cursor.pending_wrap = false;
                 self.cursor.col = self.cursor.col.saturating_sub(1);
@@ -1599,6 +1606,8 @@ impl Perform for State {
             [b"8", ..] => self.osc_8(params),
             [b"7", _, ..] => self.osc_7(params),
             [b"9", b"9", _, ..] => self.osc_9_9(params),
+            [b"9", rest @ ..] => self.osc_9(rest),
+            [b"777", b"notify", _, ..] => self.notices.message = true,
             // OSC 52 never gets here (see `osc52.rs`).
             _ => {}
         }
